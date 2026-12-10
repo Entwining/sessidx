@@ -64,6 +64,9 @@ CREATE INDEX IF NOT EXISTS events_time ON event_rows(ts);
 CREATE INDEX IF NOT EXISTS events_native ON event_rows(native_id,kind) WHERE native_id IS NOT NULL;
 -- Calls and results pair by call ID within a session.
 CREATE INDEX IF NOT EXISTS events_call ON event_rows(call_id) WHERE call_id IS NOT NULL;
+-- Tool calls join forward to their results via call_event_id as results join back by rowid.
+-- Rule: docs/formats.md `call_pairing`.
+CREATE INDEX IF NOT EXISTS events_call_event ON event_rows(call_event_id) WHERE call_event_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS event_texts (
  event_id INTEGER PRIMARY KEY REFERENCES event_rows(id) ON DELETE CASCADE,
  text TEXT NOT NULL, truncated INTEGER NOT NULL
@@ -86,6 +89,9 @@ CREATE TABLE IF NOT EXISTS commands (
 );
 -- Child FK indexes avoid scanning all commands/denials when a file is replaced.
 CREATE INDEX IF NOT EXISTS commands_event ON commands(event_id);
+-- Keeps search and grep in-flight sessidx checks on a tiny partial index
+-- instead of probing the full commands table. Rule: docs/formats.md `in_flight_lookup`.
+CREATE INDEX IF NOT EXISTS commands_sessidx ON commands(event_id) WHERE program='sessidx';
 CREATE TABLE IF NOT EXISTS denials (
  id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL REFERENCES event_rows(id) ON DELETE CASCADE,
  source TEXT NOT NULL, class TEXT NOT NULL, producer TEXT, reason_id TEXT NOT NULL

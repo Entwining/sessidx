@@ -472,4 +472,95 @@ fn files_another_parser_indexed_are_reindexed_after_new_records() {
         0
     );
     assert_eq!(store.refresh(&roots, false, None).unwrap().files_changed, 0);
+
+    // Upgrade case: every existing file has an older parser version (none at
+    // current PARSER_VERSION), with a new file `z.jsonl` that sorts last and
+    // two stale files where `d.jsonl` has a newer mtime than `a.jsonl`.
+    store
+        .db
+        .execute_batch(
+            "UPDATE files SET parser=parser-1;
+             UPDATE files SET mtime='1000:0:1000:0' WHERE path LIKE '%/a.jsonl';
+             UPDATE files SET mtime='1500:0:1500:0' WHERE path LIKE '%/c.jsonl';
+             UPDATE files SET mtime='2000:0:2000:0' WHERE path LIKE '%/d.jsonl';",
+        )
+        .unwrap();
+    fs::write(root.join("z.jsonl"), fixture).unwrap();
+    let spent_upgrade = store.refresh(&roots, false, Some(Duration::ZERO)).unwrap();
+    assert_eq!(
+        spent_upgrade.continuation,
+        Some(root.join("z.jsonl").to_string_lossy().into_owned())
+    );
+    // Remove `z.jsonl` so only stale-parser files remain: the most recently
+    // modified (`d.jsonl`, mtime 2000) is queued before `a.jsonl` (mtime 1000).
+    fs::remove_file(root.join("z.jsonl")).unwrap();
+    let spent_stale = store.refresh(&roots, false, Some(Duration::ZERO)).unwrap();
+    assert_eq!(
+        spent_stale.continuation,
+        Some(root.join("d.jsonl").to_string_lossy().into_owned())
+    );
+}
+
+#[test]
+fn overlapping_roots_preserve_first_root_agent_and_skip_non_sessions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let outer = dir.path().join("outer");
+    // Nine subdirectories exceed WALK_WORKERS (8), so `outer` defers its
+    // subdirectories to the worker pool while the second root discovers the
+    // overlapping subdirectory directly on the main thread.
+    for i in 0..9 {
+        fs::create_dir_all(outer.join(format!("sub-{i}"))).unwrap();
+    }
+    let inner = outer.join("sub-4");
+    let session = serde_json::json!({
+        "type": "user",
+        "uuid": "ov-1",
+        "sessionId": "overlap-sess",
+        "timestamp": "2026-10-01T00:00:00Z",
+        "message": {"role": "user", "content": "overlap hello"}
+    })
+    .to_string()
+        + "\n";
+    fs::write(inner.join("session.jsonl"), &session).unwrap();
+    fs::write(inner.join("notes.txt"), "ignored\n").unwrap();
+    let roots = [
+        Root {
+            agent: Agent::Claude,
+            path: outer,
+        },
+        Root {
+            agent: Agent::Codex,
+            path: inner,
+        },
+    ];
+    let discovered = sessidx::discovery::files(&roots).unwrap();
+    assert_eq!(discovered.files.len(), 1);
+    assert_eq!(discovered.files[0].agent, Agent::Claude);
+
+    let db = dir.path().join("index.db");
+    let mut store = Store::open(&db).unwrap();
+    store.refresh(&roots, false, None).unwrap();
+    let agent: String = store
+        .db
+        .query_row("SELECT agent FROM files", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(agent, "claude");
+
+    // An unreadable directory root fails discovery rather than falling into
+    // the NotADirectory file-root branch and silently dropping its contents.
+    let unreadable = dir.path().join("unreadable");
+    fs::create_dir(&unreadable).unwrap();
+    fs::write(unreadable.join("hidden.jsonl"), &session).unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    let err = sessidx::discovery::files(&[Root {
+        agent: Agent::Claude,
+        path: unreadable.clone(),
+    }]);
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        err.is_err(),
+        "unreadable root should error during discovery"
+    );
 }

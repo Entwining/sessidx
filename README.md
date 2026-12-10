@@ -1,10 +1,10 @@
 # Sessidx
 
-Search and count your Claude Code, Codex, and Pi history in one local SQLite index. Use it from your shell or let your agent look up earlier work.
+Search, query, and count your Claude Code, Codex, and Pi history in one local SQLite index. Use it from your shell or let your agent look up earlier work.
 
 ## Find the discussion behind a commit
 
-`search` ranks sessions and returns their best hits. Each hit points back to its source record. A test reproduces both examples from a [synthetic history](tests/fixtures/readme).
+`search` ranks sessions and returns their best hits. Each hit points back to its source record. A test reproduces the examples here from a [synthetic history](tests/fixtures/readme).
 
 ```console
 $ sessidx search 'Redis SQLite' | jq -c 'select(.type == "session") | .hits[] | {role, text}'
@@ -14,6 +14,19 @@ $ sessidx search 'Redis SQLite' | jq -c 'select(.type == "session") | .hits[] | 
 ```
 
 `sessidx show REF` opens the records around a hit's `path:line`. For exhaustive matching, [`grep` scans original logs within a scope you choose](docs/cli.md#grep-and-show).
+
+## Ask anything else in SQL
+
+`sql` runs one read-only query over the index's [relations](docs/cli.md#sql): sessions, events, tool-call outcomes, shell commands, denials, model requests, and compactions. It is the command agents use most.
+
+```console
+$ sessidx sql "SELECT s.agent, s.cwd, e.text FROM events e JOIN sessions s ON s.file_id = e.file_id WHERE e.kind = 'message' AND e.role = 'user' AND e.text <> '' ORDER BY e.ts LIMIT 5" | jq -c 'if .type == "row" then .data else {type, complete, error} end'
+{"agent":"claude","cwd":"/Users/alex/webapp","text":"The cache layer keeps timing out under load. Should we keep Redis?"}
+{"agent":"pi","cwd":"/Users/alex/ops","text":"上线后错误率升高，我们决定执行部署回滚，回到上一个稳定版本。"}
+{"type":"end","complete":true,"error":null}
+```
+
+A query stops after two seconds or 10,000 rows instead of returning part of an answer.
 
 ## Count what your agents did
 
@@ -51,6 +64,10 @@ Start a new agent session to load the skill. The [installation guide](docs/insta
 
 Queries refresh the index within a two-second budget. Nothing runs in the background. Results are JSON Lines for `jq`; check the final [`end.complete` field](docs/cli.md#output-and-exit-codes) before treating an empty result as absence.
 
+## What it covers
+
+Sessidx reads the logs on the machine it runs on. Work done on another machine is in that machine's index, so an empty result here does not show that something never happened there. It matches words and phrases, not meaning, and it indexes session logs, not agent memory files.
+
 ## Your logs stay local
 
 Sessidx makes no network connections and never writes to the source logs. The index can be rebuilt from them.
@@ -59,6 +76,6 @@ Redaction is heuristic. Keep the database as private as the logs themselves; the
 
 ## Contributing
 
-[Normalization rules](docs/formats.md) pair supported log variants with synthetic fixtures and regression tests. [AGENTS.md](AGENTS.md) defines the goals, roadmap, and required development checks.
+[Normalization rules](docs/formats.md) pair supported log variants with synthetic fixtures and regression tests. [AGENTS.md](AGENTS.md) defines the boundaries, goals, roadmap, and required development checks.
 
 Sessidx is [MIT licensed](LICENSE).

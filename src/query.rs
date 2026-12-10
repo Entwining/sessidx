@@ -20,7 +20,7 @@ pub use page::{Body, CURSOR_MISMATCH, Coverage, Cut, Hit, Position};
 use rusqlite::{Connection, types::Value};
 pub use search::{EXCERPT_BYTES, SEARCH_PAGE_SESSIONS, SearchPage, Session, fts_query, search};
 use serde::Serialize;
-pub use show::{show, show_snapshot};
+pub use show::{show, show_messages_snapshot, show_snapshot};
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Serialize, ValueEnum)]
@@ -200,10 +200,14 @@ fn all(conditions: Vec<Condition>) -> (String, Vec<Value>) {
 /// Whether the source line of event `e` holds a `sessidx` tool call whose
 /// result its transcript does not hold yet, such as the call running the
 /// lookup itself, which its own refresh indexed. Search and grep pass such a
-/// line over. Rule: docs/formats.md `in_flight_lookup`.
-pub(crate) const IN_FLIGHT_LOOKUP: &str = "EXISTS (SELECT 1 FROM event_rows c JOIN commands k ON k.event_id=c.id
+/// line over. Referencing `k.event_id=c.id` inside the inner `NOT EXISTS` is
+/// what keeps SQLite probing the covering partial index `commands_sessidx`
+/// before evaluating the correlated `events_call` subquery, keeping
+/// non-`sessidx` candidates off `events_call` and `c`'s table row. Rule:
+/// docs/formats.md `in_flight_lookup`.
+pub const IN_FLIGHT_LOOKUP: &str = "EXISTS (SELECT 1 FROM event_rows c JOIN commands k ON k.event_id=c.id
   WHERE c.file_id=e.file_id AND c.line_no=e.line_no AND k.program='sessidx'
-  AND NOT EXISTS (SELECT 1 FROM event_rows r WHERE r.call_id=c.call_id AND r.kind='tool_result' AND r.file_id=c.file_id))";
+  AND NOT EXISTS (SELECT 1 FROM event_rows r WHERE k.event_id=c.id AND r.call_id=c.call_id AND r.kind='tool_result' AND r.file_id=c.file_id))";
 
 /// The transcript a session selector names. Claude subagent IDs are unique
 /// only within their parent session, so an ID shared by several transcripts is

@@ -153,10 +153,11 @@ fn doctor_reports_stored_coverage_gaps_and_sql_bounds() {
     assert!(excess.unwrap_err().to_string().contains("10000 rows"));
     let start = std::time::Instant::now();
     let err = counting::sql(&mut store.db,"WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<100000000) SELECT sum(x) FROM n").unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "SQL exceeded two seconds; narrow it by session_id or ts, match words with `id IN (SELECT rowid FROM fts WHERE fts MATCH fts_query('WORDS'))` instead of `text LIKE`, or aggregate fewer rows"
-    );
+    let err = err.to_string();
+    let plan = err
+        .strip_prefix("SQL exceeded two seconds; narrow it by session_id or ts, match words with `id IN (SELECT rowid FROM fts WHERE fts MATCH fts_query('WORDS'))` instead of `text LIKE`, or aggregate fewer rows. Plan SQLite would choose, outermost step first, where SCAN reads a whole table or index: ")
+        .unwrap();
+    assert!(plan.contains("RECURSIVE STEP; SCAN n"), "{plan}");
     let overflow =
         counting::sql(&mut store.db, "SELECT abs(-9223372036854775808) AS n").unwrap_err();
     assert!(
@@ -164,6 +165,26 @@ fn doctor_reports_stored_coverage_gaps_and_sql_bounds() {
         "{overflow}"
     );
     assert!(start.elapsed() < std::time::Duration::from_secs(4));
+    // A query with many plan steps stays bounded inside one readable error line.
+    let branches = (0..20)
+        .map(|i| format!("SELECT {i} AS x FROM n"))
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    let long_sql = format!(
+        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<100000000) SELECT sum(x) FROM ({branches})"
+    );
+    let long_err = counting::sql(&mut store.db, &long_sql)
+        .unwrap_err()
+        .to_string();
+    let long_plan = long_err
+        .split("where SCAN reads a whole table or index: ")
+        .nth(1)
+        .unwrap();
+    assert!(long_plan.len() <= 550, "plan should be capped: {long_plan}");
+    assert!(
+        long_plan.contains('…'),
+        "long plan should mark truncation: {long_plan}"
+    );
     assert_eq!(
         counting::sql(&mut store.db, "SELECT 1 AS n").unwrap()[0]["n"],
         1
@@ -639,4 +660,156 @@ fn whole_days_are_counted_from_daily_counts_not_events() {
     assert!(doctor["events"].as_i64().unwrap() > 200_000);
     let work = steps.load(Ordering::Relaxed);
     assert!(work < 1000, "{work} hundred instructions");
+}
+
+#[test]
+fn planner_statistics_guide_join_order_without_regressing_counts() {
+    let (_dir, mut store, roots) = indexed_files(
+        Agent::Claude,
+        &[
+            ("usage", include_str!("../fixtures/usage-claude.jsonl")),
+            ("other", include_str!("../fixtures/claude.jsonl")),
+        ],
+    );
+    // Tiny indexes skip ANALYZE so single-session or tiny-table stats do not poison lookups as history grows.
+    assert!(!sessidx::store::has_statistics(&store.db).unwrap());
+    // One file alone past 10,000 lines still stays below the multi-file threshold.
+    store
+        .db
+        .execute("UPDATE files SET lines_indexed=20000 WHERE id=1", [])
+        .unwrap();
+    store.refresh(&roots, false, None).unwrap();
+    assert!(!sessidx::store::has_statistics(&store.db).unwrap());
+    // Ten tiny files with 1 line each also stay below the line threshold.
+    store
+        .db
+        .execute_batch(
+            "UPDATE files SET lines_indexed=1;
+             WITH RECURSIVE f(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM f WHERE i<10)
+             INSERT INTO files(id,path,agent,dev,inode,size,mtime,prefix_hash,prefix_len,lines_indexed,state_json,parser)
+             SELECT 50+i,'/synthetic/tiny-'||i||'.jsonl','claude',0,50+i,0,'0','',0,1,'{}',6 FROM f;",
+        )
+        .unwrap();
+    store.refresh(&roots, false, None).unwrap();
+    assert!(!sessidx::store::has_statistics(&store.db).unwrap());
+    // Populate 50,000 events, usage rows, and 2,000 historical usage_passes across 100
+    // synthetic files beside 1 denial, passing both thresholds.
+    store
+        .db
+        .execute_batch(
+            "WITH RECURSIVE f(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM f WHERE i<100)
+             INSERT INTO files(id,path,agent,dev,inode,size,mtime,prefix_hash,prefix_len,lines_indexed,state_json,parser)
+             SELECT 100+i,'/synthetic/bulk-'||i||'.jsonl','claude',0,i,0,'0','',0,500,'{}',6 FROM f;
+             INSERT INTO sessions(file_id,agent,session_id,session_kind,session_kind_source,path,cwd,started_at)
+             SELECT id,agent,'bulk-'||id,'main','synthetic',path,'/synthetic','2026-01-01T00:00:00.000Z' FROM files WHERE id>100;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50000)
+             INSERT INTO event_rows(file_id,line_no,byte_off,byte_len,ordinal,raw_hash,ts,role,role_source,kind,kind_source,model,model_source,ok_source,line_role_first,canonical)
+             SELECT 101+(i%100),i+100,0,10,0,r.raw_hash,'2026-09-15T00:00:00.000Z','assistant','message.role','message','message','claude-sonnet','message.model','none',1,1
+             FROM n JOIN event_rows r ON r.id=1;
+             INSERT INTO usage_rows(event_id,file_id,ts,model,finished,selected,input,output)
+             SELECT id,file_id,ts,model,1,1,10,5 FROM event_rows WHERE file_id>100;
+             INSERT INTO usage_passes(event_id,pass,kind,model,input,output)
+             SELECT event_id,0,'message',model,8,4 FROM usage_rows WHERE file_id>100 LIMIT 2000;
+             INSERT INTO denials(event_id,source,class,producer,reason_id)
+             SELECT min(id),'hook','policy','agent-guard','test-rule' FROM event_rows WHERE file_id<=100;",
+        )
+        .unwrap();
+    // An unbudgeted refresh now stores planner statistics.
+    store.refresh(&roots, false, None).unwrap();
+    assert!(sessidx::store::has_statistics(&store.db).unwrap());
+    // A no-op unbudgeted refresh (neither compaction nor changed indexes, and
+    // statistics already present) does not re-run ANALYZE, whereas rebuilding a
+    // missing index does refresh statistics even without compaction.
+    store
+        .db
+        .execute(
+            "UPDATE sqlite_stat1 SET stat='999999 1' WHERE idx='events_call_event'",
+            [],
+        )
+        .unwrap();
+    store.refresh(&roots, false, None).unwrap();
+    let sentinel: String = store
+        .db
+        .query_row(
+            "SELECT stat FROM sqlite_stat1 WHERE idx='events_call_event'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(sentinel, "999999 1");
+    store
+        .db
+        .execute("DROP INDEX events_call_event", [])
+        .unwrap();
+    store.refresh(&roots, false, None).unwrap();
+    let refreshed: String = store
+        .db
+        .query_row(
+            "SELECT stat FROM sqlite_stat1 WHERE idx='events_call_event'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_ne!(refreshed, "999999 1");
+    // Clearing sqlite_stat1 (as happens if ANALYZE fails after compaction resets written=0)
+    // leaves has_statistics false so the next unbudgeted refresh runs ANALYZE again.
+    store.db.execute("DELETE FROM sqlite_stat1", []).unwrap();
+    assert!(!sessidx::store::has_statistics(&store.db).unwrap());
+    store.refresh(&roots, false, None).unwrap();
+    assert!(sessidx::store::has_statistics(&store.db).unwrap());
+    let denial_plan: Vec<String> = store
+        .db
+        .prepare("EXPLAIN QUERY PLAN SELECT d.reason_id, count(*) FROM denials d JOIN events e ON e.id=d.event_id WHERE e.ts>='2026-01-01' GROUP BY d.reason_id")
+        .unwrap()
+        .query_map([], |r| r.get(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        denial_plan.first().is_some_and(|s| s.starts_with("SCAN d")),
+        "denials join should drive from denials after ANALYZE: {denial_plan:?}"
+    );
+    // Windowed, session-scoped, and empty-window usage counts stay bounded with statistics
+    // present even when thousands of historical usage_passes exist outside the window.
+    let steps = Arc::new(AtomicUsize::new(0));
+    let counter = steps.clone();
+    store
+        .db
+        .progress_handler(
+            100,
+            Some(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+    for (filters, expect_empty) in [
+        (
+            Filters {
+                since: Some("2026-10-01T00:00:00Z".parse().unwrap()),
+                ..Filters::default()
+            },
+            false,
+        ),
+        (
+            Filters {
+                session: Some("usage".into()),
+                ..Filters::default()
+            },
+            false,
+        ),
+        (
+            Filters {
+                since: Some("2027-01-01T00:00:00Z".parse().unwrap()),
+                ..Filters::default()
+            },
+            true,
+        ),
+    ] {
+        steps.store(0, Ordering::Relaxed);
+        let rows = counting::count(&store.db, Metric::Usage, &[By::Model], None, &filters).unwrap();
+        assert_eq!(rows.is_empty(), expect_empty);
+        let work = steps.load(Ordering::Relaxed);
+        assert!(work < 500, "{filters:?}: {work} progress steps");
+    }
 }

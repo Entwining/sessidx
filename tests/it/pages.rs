@@ -313,6 +313,14 @@ fn a_page_of_exactly_24_kib_stays_whole() {
     assert_eq!(exact, PAGE);
     assert_eq!(filled.len(), rows.len());
     assert!(filled.iter().all(|r| r.get("cut").is_none()));
+    // One `show --messages` record also stays whole at exactly PAGE bytes.
+    let show_msgs = ["show", &target, "--messages", "--around", "0"];
+    let (short_m, rows_m) = page(&show_msgs, &[1000]);
+    let (exact_m, filled_m) = page(&show_msgs, &[1000 + PAGE - short_m]);
+    assert_eq!(exact_m, PAGE);
+    assert_eq!(filled_m.len(), rows_m.len());
+    assert!(filled_m.iter().all(|r| r.get("cut").is_none()));
+    assert!(filled_m[0]["text"].is_string());
     // Grep hits fill it, each shown whole up to a full excerpt.
     let grep = ["grep", "fitneedle", "--session", &path, "--limit", "1000"];
     let room = EXCERPT_BYTES - displayed(&record(0, 0)).len();
@@ -433,4 +441,340 @@ fn a_lookup_cut_to_its_first_line_still_states_its_status() {
         assert_eq!(first["returned"], 1, "{args:?}");
         assert!(text.len() > text.lines().next().unwrap().len() + 1);
     }
+}
+
+#[test]
+fn show_messages_pages_filters_roles_and_splits_long_messages_without_reading_source() {
+    let serial = serial();
+    let long_body = format!("longstart {} longend", "w".repeat(PAGE + 4000));
+    let lines = [
+        json!({"type":"user","uuid":"m1","sessionId":"msg-session","timestamp":"2026-10-01T00:00:01Z","message":{"role":"user","content":"first user question"}}),
+        json!({"type":"assistant","uuid":"m2","sessionId":"msg-session","timestamp":"2026-10-01T00:00:02Z","message":{"role":"assistant","model":"claude-sonnet","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}),
+        json!({"type":"user","uuid":"m3","sessionId":"msg-session","timestamp":"2026-10-01T00:00:03Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"tool output ignored by messages"}]}}),
+        json!({"type":"assistant","uuid":"m4","sessionId":"msg-session","timestamp":"2026-10-01T00:00:04Z","message":{"role":"assistant","model":"claude-sonnet","content":long_body}}),
+        json!({"type":"user","uuid":"m5","sessionId":"msg-session","timestamp":"2026-10-01T00:00:05Z","message":{"role":"user","content":"closing follow-up"}}),
+    ]
+    .map(|v| format!("{v}\n"))
+    .concat();
+    let (_dir, store, roots) = indexed_files(Agent::Claude, &[("msg-session", &lines)]);
+    let path = roots[0].path.join("msg-session.jsonl");
+    let path_str = path.display().to_string();
+
+    // --role without --messages fails before refresh with exit 2.
+    let err = stream(
+        &sessidx(
+            &serial,
+            &store.path,
+            &roots,
+            &["show", "msg-session", "--role", "user"],
+        )
+        .output()
+        .unwrap(),
+        2,
+    );
+    assert!(
+        err.last().unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .contains("--role applies to show --messages")
+    );
+
+    // Paging through the whole conversation skips tool-only records, splits the
+    // >24 KiB message into parts, and counts each part's delivered bytes once.
+    let mut cursor: Option<String> = None;
+    let mut texts = Vec::new();
+    let mut joined_parts = String::new();
+    let mut part_bytes = 0u64;
+    let mut page_count = 0;
+    loop {
+        let mut args = vec!["show", "msg-session", "--messages"];
+        if let Some(ref c) = cursor {
+            args.extend(["--cursor", c.as_str()]);
+        }
+        let out = sessidx(&serial, &store.path, &roots, &args)
+            .output()
+            .unwrap();
+        assert!(within_page(&out.stdout) <= PAGE);
+        let rows = stream(&out, 0);
+        page_count += 1;
+        let mut page_bytes = 0u64;
+        for row in &rows[..rows.len() - 1] {
+            assert_eq!(row["type"], "message");
+            assert!(row.get("truncated").is_none(), "{row}");
+            if let Some(text) = row["text"].as_str() {
+                texts.push((
+                    row["line_no"].as_u64().unwrap(),
+                    row["role"].as_str().unwrap().to_owned(),
+                    text.to_owned(),
+                ));
+                page_bytes += text.len() as u64;
+            } else {
+                assert_eq!(row["cut"][0]["field"], "/part");
+                let piece = row["part"].as_str().unwrap();
+                joined_parts.push_str(piece);
+                part_bytes += piece.len() as u64;
+                page_bytes += piece.len() as u64;
+            }
+        }
+        let end = rows.last().unwrap();
+        assert_eq!(end["searched"]["unit"], "messages");
+        assert_eq!(end["unavailable_ranges"], 0);
+        assert_eq!(end["searched"]["bytes"].as_u64().unwrap(), page_bytes);
+        cursor = end["next"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            assert_eq!(end["complete"], true);
+            break;
+        }
+    }
+    assert!(page_count >= 3, "expected >=3 pages, got {page_count}");
+    assert_eq!(
+        texts,
+        vec![
+            (1, "user".into(), "first user question".into()),
+            (5, "user".into(), "closing follow-up".into()),
+        ]
+    );
+    assert_eq!(joined_parts, long_body);
+    assert_eq!(part_bytes, long_body.len() as u64);
+
+    // Changing --role with an existing cursor is rejected.
+    let first_page = stream(
+        &sessidx(
+            &serial,
+            &store.path,
+            &roots,
+            &["show", "msg-session", "--messages"],
+        )
+        .output()
+        .unwrap(),
+        0,
+    );
+    let page1_cursor = first_page.last().unwrap()["next"].as_str().unwrap();
+    let role_mismatch = stream(
+        &sessidx(
+            &serial,
+            &store.path,
+            &roots,
+            &[
+                "show",
+                "msg-session",
+                "--messages",
+                "--role",
+                "user",
+                "--cursor",
+                page1_cursor,
+            ],
+        )
+        .output()
+        .unwrap(),
+        2,
+    );
+    assert!(
+        role_mismatch.last().unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .contains("cursor belongs to another query")
+    );
+
+    // --role filters speakers, and path:line --around 0 reads a single message.
+    let user_only = stream(
+        &sessidx(
+            &serial,
+            &store.path,
+            &roots,
+            &["show", "msg-session", "--messages", "--role", "user"],
+        )
+        .output()
+        .unwrap(),
+        0,
+    );
+    assert_eq!(user_only.len(), 3); // 2 user messages + end
+    assert_eq!(user_only[0]["text"], "first user question");
+    assert_eq!(user_only[1]["text"], "closing follow-up");
+    // `--limit 1` over two user messages returns 1 row with complete=false and a cursor.
+    let user_limited = stream(
+        &sessidx(
+            &serial,
+            &store.path,
+            &roots,
+            &[
+                "show",
+                "msg-session",
+                "--messages",
+                "--role",
+                "user",
+                "--limit",
+                "1",
+            ],
+        )
+        .output()
+        .unwrap(),
+        0,
+    );
+    assert_eq!(user_limited.len(), 2);
+    assert_eq!(user_limited[0]["text"], "first user question");
+    assert_eq!(user_limited[1]["complete"], false);
+    assert!(user_limited[1]["next"].is_string());
+
+    // Ambiguous session ID shared by two transcripts is refused with both paths.
+    let dup = json!({"type":"user","uuid":"dup1","sessionId":"msg-session","timestamp":"2026-10-01T00:00:06Z","message":{"role":"user","content":"second transcript"}}).to_string() + "\n";
+    let dup_dir = roots[0].path.join("sub");
+    fs::create_dir(&dup_dir).unwrap();
+    let dup_path = dup_dir.join("msg-session.jsonl");
+    fs::write(&dup_path, dup).unwrap();
+    let ambig = stream(
+        &sessidx(
+            &serial,
+            &store.path,
+            &roots,
+            &["show", "msg-session", "--messages"],
+        )
+        .output()
+        .unwrap(),
+        2,
+    );
+    let ambig_err = ambig.last().unwrap()["error"].as_str().unwrap();
+    assert!(ambig_err.contains(&path_str), "{ambig_err}");
+    assert!(
+        ambig_err.contains(&dup_path.display().to_string()),
+        "{ambig_err}"
+    );
+    fs::remove_dir_all(&dup_dir).unwrap();
+
+    // A stored prefix (`event_texts.truncated = 1`) carries `truncated: true`
+    // both on a whole message (`Body::Message`) and on every split `Body::Part`
+    // when the prefix itself exceeds a page.
+    store
+        .db
+        .execute(
+            "UPDATE event_texts SET truncated=1 WHERE event_id IN (SELECT id FROM event_rows WHERE line_no IN (4, 5))",
+            [],
+        )
+        .unwrap();
+    let single_ref = format!("{path_str}:5");
+    let (trunc_hits, _) = sessidx::query::show_messages_snapshot(
+        &store.db,
+        &single_ref,
+        0,
+        None,
+        100,
+        None,
+        None,
+        i64::MAX,
+    )
+    .unwrap();
+    assert_eq!(trunc_hits.len(), 1);
+    assert_eq!(
+        serde_json::to_value(&trunc_hits[0]).unwrap()["truncated"],
+        true
+    );
+    let long_ref = format!("{path_str}:4");
+    let mut part_after = None;
+    let mut part_offset = None;
+    let mut part_pages = 0usize;
+    loop {
+        let (part_hits, part_cov) = sessidx::query::show_messages_snapshot(
+            &store.db,
+            &long_ref,
+            0,
+            None,
+            100,
+            part_after,
+            part_offset,
+            i64::MAX,
+        )
+        .unwrap();
+        assert_eq!(part_hits.len(), 1);
+        let row_json = serde_json::to_value(&part_hits[0]).unwrap();
+        assert!(row_json["part"].as_str().is_some(), "{row_json}");
+        assert_eq!(row_json["truncated"], true, "{row_json}");
+        part_pages += 1;
+        if !part_cov.incomplete {
+            break;
+        }
+        part_after = part_cov.continuation;
+        part_offset = part_cov.within;
+    }
+    assert!(part_pages >= 2, "expected >=2 part pages, got {part_pages}");
+    store
+        .db
+        .execute("UPDATE event_texts SET truncated=0", [])
+        .unwrap();
+
+    // Streaming stop at the 24 KiB page boundary: with 200 messages, page 1 does
+    // not materialize all `limit + 1` rows from event_texts.
+    let many: String = (1..=200)
+        .map(|i| {
+            json!({
+                "type": "user",
+                "uuid": format!("stream-{i}"),
+                "sessionId": "stream-sess",
+                "timestamp": "2026-10-01T00:00:00Z",
+                "message": {"role": "user", "content": format!("msg {i} {}", "x".repeat(3000))}
+            })
+            .to_string()
+                + "\n"
+        })
+        .collect();
+    let (_sdir, sstore, _) = indexed_files(Agent::Claude, &[("stream", &many)]);
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = reads.clone();
+    sstore
+        .db
+        .create_scalar_function(
+            "count_text",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |ctx| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ctx.get::<String>(0)
+            },
+        )
+        .unwrap();
+    sstore
+        .db
+        .execute_batch(
+            "CREATE TEMP VIEW event_texts AS SELECT event_id, count_text(text) AS text, truncated FROM main.event_texts",
+        )
+        .unwrap();
+    let (page1, cov1) = sessidx::query::show_messages_snapshot(
+        &sstore.db,
+        "stream",
+        0,
+        None,
+        100,
+        None,
+        None,
+        i64::MAX,
+    )
+    .unwrap();
+    assert!(cov1.incomplete);
+    assert!(page1.len() < 15, "got {} messages on page 1", page1.len());
+    // Stops immediately on the first row that overflows PAGE_BYTES; `t.text` is
+    // evaluated twice per examined row (`WHERE t.text<>''` and `SELECT t.text`),
+    // so at most `(page1.len() + 1) * 2` evaluations occur instead of 202.
+    assert!(
+        reads.load(std::sync::atomic::Ordering::Relaxed) <= (page1.len() + 1) * 2,
+        "read {} text evaluations for {} returned messages",
+        reads.load(std::sync::atomic::Ordering::Relaxed),
+        page1.len()
+    );
+
+    // Removed source file: show_messages_snapshot serves stored message text
+    // directly from the index with zero disk reads.
+    fs::remove_file(&path).unwrap();
+    let (hits, coverage) = sessidx::query::show_messages_snapshot(
+        &store.db,
+        &single_ref,
+        0,
+        None,
+        100,
+        None,
+        None,
+        i64::MAX,
+    )
+    .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(crate::common::body(&hits[0]), "closing follow-up");
+    assert_eq!(coverage.unavailable_ranges, 0);
 }

@@ -5,7 +5,6 @@ use std::{
     ffi::OsString,
     fs::{File, Metadata},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
-    os::unix::fs::FileExt,
     path::{Path, PathBuf},
 };
 
@@ -99,42 +98,87 @@ impl Source {
     }
 
     pub fn ranges(self) -> Ranges {
-        Ranges {
-            file: self.file,
-            compressed: self.compressed,
-            decoder: None,
-        }
+        let reader = if self.compressed {
+            RangeReader::Compressed {
+                file: self.file,
+                decoder: None,
+            }
+        } else {
+            RangeReader::Plain {
+                reader: BufReader::with_capacity(PLAIN_READ_BUF, self.file),
+                pos: None,
+            }
+        };
+        Ranges { reader }
     }
 }
 
 type Decoder = BufReader<zstd::stream::read::Decoder<'static, BufReader<File>>>;
 
+const PLAIN_READ_BUF: usize = 64 * 1024;
+
+enum RangeReader {
+    Plain {
+        reader: BufReader<File>,
+        pos: Option<u64>,
+    },
+    Compressed {
+        file: File,
+        decoder: Option<(u64, Decoder)>,
+    },
+}
+
 /// Reads record ranges of one source. A compressed source is decoded forward
 /// once for ranges in increasing order; a range behind the decoder restarts it
-/// from the first frame.
+/// from the first frame. A plain source uses a 64 KiB `BufReader` so
+/// sequential reads reuse buffered bytes and `read_exact` handles short reads
+/// and `Interrupted` retries.
 pub struct Ranges {
-    file: File,
-    compressed: bool,
-    decoder: Option<(u64, Decoder)>,
+    reader: RangeReader,
 }
 
 impl Ranges {
-    pub fn read_exact_at(&mut self, buf: &mut [u8], offset: u64) -> io::Result<()> {
-        if !self.compressed {
-            return self.file.read_exact_at(buf, offset);
+    pub fn is_compressed(&self) -> bool {
+        matches!(self.reader, RangeReader::Compressed { .. })
+    }
+
+    pub fn invalidate_plain_buf(&mut self) {
+        if let RangeReader::Plain { pos, .. } = &mut self.reader {
+            *pos = None;
         }
-        let (position, mut decoder) = match self.decoder.take() {
-            Some((position, decoder)) if position <= offset => (position, decoder),
-            _ => {
-                let mut file = self.file.try_clone()?;
-                file.seek(SeekFrom::Start(0))?;
-                (0, BufReader::new(zstd::stream::read::Decoder::new(file)?))
+    }
+
+    pub fn read_exact_at(&mut self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        match &mut self.reader {
+            RangeReader::Plain { reader, pos } => {
+                // Clear `pos` before seeking or reading so an I/O error leaves
+                // no cached offset; `SeekFrom::Start` discards `BufReader`'s
+                // buffer unconditionally when invalidated or after an error.
+                match pos.take() {
+                    Some(cur) => reader.seek_relative(offset as i64 - cur as i64)?,
+                    None => {
+                        reader.seek(SeekFrom::Start(offset))?;
+                    }
+                }
+                reader.read_exact(buf)?;
+                *pos = Some(offset + buf.len() as u64);
+                Ok(())
             }
-        };
-        skip(&mut decoder, offset - position)?;
-        decoder.read_exact(buf)?;
-        self.decoder = Some((offset + buf.len() as u64, decoder));
-        Ok(())
+            RangeReader::Compressed { file, decoder } => {
+                let (position, mut dec) = match decoder.take() {
+                    Some((position, dec)) if position <= offset => (position, dec),
+                    _ => {
+                        let mut cloned = file.try_clone()?;
+                        cloned.seek(SeekFrom::Start(0))?;
+                        (0, BufReader::new(zstd::stream::read::Decoder::new(cloned)?))
+                    }
+                };
+                skip(&mut dec, offset - position)?;
+                dec.read_exact(buf)?;
+                *decoder = Some((offset + buf.len() as u64, dec));
+                Ok(())
+            }
+        }
     }
 }
 

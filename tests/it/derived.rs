@@ -648,3 +648,173 @@ fn a_tool_result_joins_its_call_through_the_events_view_by_primary_key() {
         "{plan:?}"
     );
 }
+
+#[test]
+fn call_event_id_and_sessidx_indexes_serve_joins_and_in_flight_lookup() {
+    let (_dir, store, _) = indexed(Agent::Claude, include_str!("../fixtures/claude.jsonl"));
+    let call_id: i64 = store
+        .db
+        .query_row(
+            "SELECT event_id FROM commands WHERE program='rg' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let forward = format!(
+        "SELECT r.id FROM events c JOIN events r ON r.call_event_id=c.id WHERE c.id={call_id}"
+    );
+    let plan: Vec<String> = store
+        .db
+        .prepare(&format!("EXPLAIN QUERY PLAN {forward}"))
+        .unwrap()
+        .query_map([], |r| r.get(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("events_call_event (call_event_id=?)")),
+        "forward call->result join should use events_call_event: {plan:?}"
+    );
+    let matched: Vec<i64> = store
+        .db
+        .prepare(&forward)
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(matched.len(), 1);
+    let in_flight_plan: Vec<String> = store
+        .db
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN SELECT e.id FROM event_rows e JOIN fts ON fts.rowid=e.id
+             WHERE fts MATCH '\"hello\"'
+              AND NOT {}",
+            sessidx::query::IN_FLIGHT_LOOKUP
+        ))
+        .unwrap()
+        .query_map([], |r| r.get(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let k_pos = in_flight_plan
+        .iter()
+        .position(|step| step.contains("commands_sessidx"))
+        .unwrap_or_else(|| {
+            panic!("in-flight lookup should use commands_sessidx: {in_flight_plan:?}")
+        });
+    let r_pos = in_flight_plan
+        .iter()
+        .position(|step| step.contains("events_call"))
+        .unwrap_or_else(|| panic!("in-flight lookup should check events_call: {in_flight_plan:?}"));
+    assert!(
+        k_pos < r_pos,
+        "commands_sessidx must run before events_call: {in_flight_plan:?}"
+    );
+
+    // 1,001 unfinished sessidx calls beside one ordinary session must never hit
+    // SQLite's expression-tree limit, and no-match / single-session searches
+    // must not scan all historical sessidx commands.
+    let unfinished: String = (0..1001)
+        .map(|i| {
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": format!("u-{i}"),
+                "sessionId": "unfinished-many",
+                "timestamp": "2026-10-01T00:00:00Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": format!("call-{i}"),
+                        "name": "Bash",
+                        "input": {"command": format!("sessidx search manyneedle{i}")}
+                    }]
+                }
+            })
+            .to_string()
+                + "\n"
+        })
+        .collect();
+    let ordinary = serde_json::json!({
+        "type": "user",
+        "uuid": "ord-1",
+        "sessionId": "ordinary-target",
+        "timestamp": "2026-10-02T00:00:00Z",
+        "message": {"role": "user", "content": "uniqueinflighttarget"}
+    })
+    .to_string()
+        + "\n";
+    let (_dir2, mut store2, _) = crate::common::indexed_files(
+        Agent::Claude,
+        &[("unfinished", &unfinished), ("ordinary", &ordinary)],
+    );
+    let found = sessidx::query::search(
+        &mut store2.db,
+        "uniqueinflighttarget",
+        &sessidx::query::Filters::default(),
+        10,
+        std::time::Duration::from_secs(2),
+    )
+    .unwrap();
+    assert_eq!(found.sessions.len(), 1);
+    let (hits, cov) = sessidx::query::scan(
+        &mut store2.db,
+        "uniqueinflighttarget",
+        &sessidx::query::Filters {
+            session: Some("ordinary".into()),
+            ..sessidx::query::Filters::default()
+        },
+        10,
+        None,
+        std::time::Duration::from_secs(2),
+    )
+    .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(!cov.incomplete);
+
+    // Work bounds: a no-match search and a single-session search built with
+    // the production `IN_FLIGHT_LOOKUP` predicate do not scan the 1,001
+    // unfinished historical sessidx calls.
+    let no_match_sql = format!(
+        "SELECT e.id FROM event_rows e JOIN sessions s ON s.file_id=e.file_id
+        JOIN fts ON fts.rowid=e.id WHERE fts MATCH '\"absentinflightneedle\"'
+         AND NOT {}",
+        sessidx::query::IN_FLIGHT_LOOKUP
+    );
+    let one_session_sql = format!(
+        "SELECT e.id FROM event_rows e JOIN sessions s ON s.file_id=e.file_id
+        JOIN fts ON fts.rowid=e.id WHERE s.session_id='ordinary' AND fts MATCH '\"uniqueinflighttarget\"'
+         AND NOT {}",
+        sessidx::query::IN_FLIGHT_LOOKUP
+    );
+    let steps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = steps.clone();
+    store2
+        .db
+        .progress_handler(
+            10,
+            Some(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+    for (label, sql, expected_rows, max_steps) in [
+        ("no_match", no_match_sql.as_str(), 0usize, 50usize),
+        ("one_session", one_session_sql.as_str(), 1usize, 100usize),
+    ] {
+        steps.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut stmt = store2.db.prepare(sql).unwrap();
+        let rows: Vec<i64> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let vm_steps = steps.load(std::sync::atomic::Ordering::Relaxed) * 10;
+        assert_eq!(rows.len(), expected_rows, "{label}");
+        assert!(vm_steps < max_steps * 10, "{label}: {vm_steps} VM steps");
+    }
+    store2.db.progress_handler(0, None::<fn() -> bool>).unwrap();
+}

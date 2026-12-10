@@ -66,13 +66,19 @@ enum Command {
         #[command(flatten)]
         page: Page,
     },
-    /// Expand a hit ref or session ID to source records
+    /// Expand a hit ref or session ID to source records, or to stored redacted messages with --messages
     Show {
         /// A hit's ref (path:line), a session ID, a transcript path, or a codex://threads/ID link
         target: String,
         /// Source lines to include on each side of a path:line target
         #[arg(long, default_value_t = 3)]
         around: usize,
+        /// Return stored redacted conversation messages instead of raw source records
+        #[arg(long)]
+        messages: bool,
+        /// With --messages, only messages from this speaker (default: user and assistant)
+        #[arg(long, value_enum)]
+        role: Option<query::Role>,
         /// Maximum records per page, 1-1000; a page also ends within 24 KiB
         #[arg(long, default_value_t = 100, value_parser = RangedU64ValueParser::<usize>::new().range(1..=1000))]
         limit: usize,
@@ -312,9 +318,20 @@ fn run(cli: Cli) -> Result<i32> {
         Command::Show {
             target,
             around,
+            messages,
+            role,
             limit,
             cursor,
-        } => show(&path, &roots, &target, around, limit, cursor.as_deref()),
+        } => show(
+            &path,
+            &roots,
+            &target,
+            around,
+            messages,
+            role,
+            limit,
+            cursor.as_deref(),
+        ),
         Command::Count {
             metric,
             by,
@@ -481,30 +498,62 @@ fn grep(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI show options pass directly to the query without a wrapper struct"
+)]
 fn show(
     path: &Path,
     roots: &[Root],
     target: &str,
     around: usize,
+    messages: bool,
+    role: Option<query::Role>,
     limit: usize,
     cursor: Option<&str>,
 ) -> Result<i32> {
+    anyhow::ensure!(
+        messages || role.is_none(),
+        "--role applies to show --messages"
+    );
     let (store, refresh) = refreshed_snapshot(path, roots)?;
     let db = &store.db;
-    let request = json!(["show", path, target, around]);
+    let request = if messages {
+        json!(["show_messages", path, target, around, role])
+    } else {
+        json!(["show", path, target, around])
+    };
     // A replaced transcript has a new file ID, which `show_snapshot` refuses.
     let snapshot = snapshot(db, cursor, &request, |_| Ok(false))?;
-    let (hits, coverage) = query::show_snapshot(
-        db,
-        target,
-        around,
-        limit,
-        snapshot.after,
-        snapshot.within,
-        snapshot.high_water,
-    )?;
+    let (hits, coverage) = if messages {
+        query::show_messages_snapshot(
+            db,
+            target,
+            around,
+            role,
+            limit,
+            snapshot.after,
+            snapshot.within,
+            snapshot.high_water,
+        )?
+    } else {
+        query::show_snapshot(
+            db,
+            target,
+            around,
+            limit,
+            snapshot.after,
+            snapshot.within,
+            snapshot.high_water,
+        )?
+    };
+    let (kind, unit) = if messages {
+        ("message", "messages")
+    } else {
+        ("record", "source_ranges")
+    };
     finish_page(
-        "record",
+        kind,
         &hits,
         &refresh,
         &coverage,
@@ -513,7 +562,7 @@ fn show(
             within: coverage.within,
             ..snapshot
         }))?,
-        "source_ranges",
+        unit,
     )
 }
 

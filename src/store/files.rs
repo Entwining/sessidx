@@ -61,6 +61,96 @@ impl FromSql for FileCoverage {
         }
     }
 }
+/// Metadata columns of a `files` row loaded in one refresh scan, omitting
+/// `state_json` and `prefix_hash` so unchanged transcripts need neither a
+/// point lookup nor JSON blob reads.
+pub(super) struct FileMeta {
+    pub(super) id: i64,
+    pub(super) agent: String,
+    pub(super) dev: u64,
+    pub(super) inode: u64,
+    pub(super) size: u64,
+    pub(super) mtime: String,
+    pub(super) index_status: FileCoverage,
+    pub(super) parser: i64,
+}
+
+impl FileMeta {
+    pub(super) fn load_all(db: &Connection) -> Result<std::collections::HashMap<String, Self>> {
+        let mut stmt =
+            db.prepare("SELECT id,path,agent,dev,inode,size,mtime,index_status,parser FROM files")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(1)?,
+                Self {
+                    id: r.get(0)?,
+                    agent: r.get(2)?,
+                    dev: r.get(3)?,
+                    inode: r.get(4)?,
+                    size: r.get(5)?,
+                    mtime: r.get(6)?,
+                    index_status: r.get(7)?,
+                    parser: r.get(8)?,
+                },
+            ))
+        })?;
+        let mut map = std::collections::HashMap::new();
+        for row in rows {
+            let (path, meta) = row?;
+            map.insert(path, meta);
+        }
+        Ok(map)
+    }
+
+    pub(super) fn mtime_secs(&self) -> i64 {
+        self.mtime
+            .split_once(':')
+            .and_then(|(s, _)| s.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// The coverage of a file these rows still describe, or None when it must
+    /// be read.
+    pub(super) fn unchanged(
+        &self,
+        agent: &str,
+        path: &Path,
+        discovered: Option<&fs::Metadata>,
+    ) -> Option<FileCoverage> {
+        // Another agent parses the same bytes differently, so neither the
+        // cached rows nor an append to them can be reused. Only a refresh that
+        // ran out of budget leaves an unchanged file's records unread. Most
+        // files a refresh visits are unchanged, so a stat decides before opening.
+        if self.agent != agent
+            || self.parser != PARSER_VERSION
+            || self.index_status == FileCoverage::BudgetExhausted
+        {
+            return None;
+        }
+        let fetched;
+        let meta = match discovered {
+            Some(meta) => meta,
+            None => {
+                fetched = source::metadata(path).ok()?;
+                &fetched
+            }
+        };
+        if self.dev == meta.dev()
+            && self.inode == meta.ino()
+            && self.size == meta.len()
+            && self.mtime == change_stamp(meta)
+        {
+            Some(if self.index_status == FileCoverage::DeferredTail {
+                FileCoverage::DeferredTail
+            } else {
+                FileCoverage::Ready
+            })
+        } else {
+            None
+        }
+    }
+}
+
 /// The files row of a previously indexed path.
 struct FileRow {
     id: i64,
@@ -74,7 +164,6 @@ struct FileRow {
     lines_indexed: u64,
     state_json: String,
     parse_errors: u64,
-    index_status: FileCoverage,
     agent: String,
     parser: i64,
 }
@@ -95,38 +184,11 @@ impl FileRow {
                     lines_indexed: r.get("lines_indexed")?,
                     state_json: r.get("state_json")?,
                     parse_errors: r.get("parse_errors")?,
-                    index_status: r.get("index_status")?,
                     agent: r.get("agent")?,
                     parser: r.get("parser")?,
                 })
             })
             .optional()?)
-    }
-
-    /// The coverage of a file these rows still describe, or None when it must
-    /// be read.
-    fn unchanged(&self, agent: &str, path: &Path) -> Option<FileCoverage> {
-        // Another agent parses the same bytes differently, so neither the
-        // cached rows nor an append to them can be reused. Only a refresh that
-        // ran out of budget leaves an unchanged file's records unread. Most
-        // files a refresh visits are unchanged, so a stat decides before opening.
-        if self.agent == agent
-            && self.parser == PARSER_VERSION
-            && self.index_status != FileCoverage::BudgetExhausted
-            && let Ok(meta) = source::metadata(path)
-            && self.dev == meta.dev()
-            && self.inode == meta.ino()
-            && self.size == meta.len()
-            && self.mtime == change_stamp(&meta)
-        {
-            Some(if self.index_status == FileCoverage::DeferredTail {
-                FileCoverage::DeferredTail
-            } else {
-                FileCoverage::Ready
-            })
-        } else {
-            None
-        }
     }
 
     /// Whether the file is the one these rows read, by its device, inode, and
@@ -193,18 +255,24 @@ impl Store {
         &mut self,
         agent: Agent,
         path: &Path,
+        discovered: Option<&fs::Metadata>,
+        cached: Option<&FileMeta>,
         deadline: Option<Instant>,
     ) -> Result<IndexedFile> {
         let path_text = path.to_string_lossy();
         let agent_name = name(agent);
-        let old = FileRow::read(&self.db, &path_text)?;
-        if let Some(coverage) = old.as_ref().and_then(|o| o.unchanged(&agent_name, path)) {
+        if let Some(coverage) = cached.and_then(|o| o.unchanged(&agent_name, path, discovered)) {
             return Ok(IndexedFile {
                 changed: false,
                 records: 0,
                 coverage,
             });
         }
+        let old = if cached.is_some() {
+            FileRow::read(&self.db, &path_text)?
+        } else {
+            None
+        };
         // The agent deleted or archived the log after discovery listed it.
         let Some(mut source) = source::open(path).context("cannot open session file")? else {
             if let Some(ref o) = old {

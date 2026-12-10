@@ -32,7 +32,7 @@ fn readme_examples_print_their_shown_output_for_the_readme_fixture() {
             shown.push('\n');
         }
     }
-    assert_eq!(examples.len(), 2, "README console examples not found");
+    assert_eq!(examples.len(), 3, "README console examples not found");
     for (command, shown) in examples {
         let out = shell(&serial, command)
             .env("HOME", home.path())

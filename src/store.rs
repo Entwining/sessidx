@@ -5,12 +5,12 @@ mod rollups;
 mod schema;
 
 use crate::{
-    discovery::{self, Root},
-    model::{Agent, name},
+    discovery::{self, DiscoveredFile, Root},
+    model::name,
 };
 use anyhow::{Context, Result};
 use derived::{delete_file, settle};
-use files::FileCoverage;
+use files::{FileCoverage, FileMeta};
 pub use lock::WriterLock;
 pub use rollups::{DAILY_COUNTS, PROGRAM_COUNTS, Rollup};
 use rusqlite::{Connection, config::DbConfig};
@@ -30,7 +30,7 @@ pub const SCHEMA_VERSION: i64 = 15;
 /// redaction, outcomes, denials and shell sites. A file indexed by another
 /// version is reindexed like a changed file, so that a parser change reaches
 /// every row without a rebuild. Rule: docs/formats.md `parser_version`.
-pub const PARSER_VERSION: i64 = 6;
+pub const PARSER_VERSION: i64 = 7;
 
 #[derive(Default, Debug, Serialize)]
 pub struct Refresh {
@@ -113,27 +113,20 @@ impl Store {
             files,
             missing_roots,
         } = discovery::files(roots)?;
-        // Read before initialize, which drops these rows on a full rebuild.
-        let indexed: Vec<(i64, String)> = if self.db.query_row(
-            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='files'",
-            [],
-            |r| r.get::<_, i64>(0),
-        )? == 1
-        {
-            self.db
-                .prepare("SELECT id,path FROM files")?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?
-        } else {
-            Vec::new()
-        };
+        let (existing, rebuild_paths) = self.load_existing(full)?;
         // A missing root that never held indexed files is one this user does not
         // have; one that did (moved, unmounted) leaves its rows unverified.
         let unverified = roots.iter().find(|r| {
             !r.path.exists()
-                && indexed
-                    .iter()
-                    .any(|(_, path)| Path::new(path).starts_with(&r.path))
+                && if full {
+                    rebuild_paths
+                        .iter()
+                        .any(|path| Path::new(path).starts_with(&r.path))
+                } else {
+                    existing
+                        .keys()
+                        .any(|path| Path::new(path).starts_with(&r.path))
+                }
         });
         // A rebuild would drop the rows that keep later refreshes stale.
         if let (true, Some(root)) = (full, unverified) {
@@ -148,7 +141,8 @@ impl Store {
         // the writer's upserts name unique indexes as their conflict targets;
         // it reports the work left like a spent budget, and `index` builds
         // the indexes.
-        let deadline = if self.reconcile_definitions(budget.is_none())? {
+        let reconciled = self.reconcile_definitions(budget.is_none())?;
+        let deadline = if reconciled.pending_indexes {
             Some(Instant::now())
         } else {
             deadline
@@ -158,62 +152,86 @@ impl Store {
             stale: unverified.is_some(),
             ..Refresh::default()
         };
-        let existing = if full { Vec::new() } else { indexed };
-        let discovered: HashSet<_> = files.iter().map(|(_, p)| p.as_path()).collect();
+        let discovered: HashSet<&Path> = files.iter().map(|f| f.path.as_path()).collect();
         let present: Vec<&Path> = roots
             .iter()
             .map(|r| r.path.as_path())
             .filter(|root| root.exists())
             .collect();
-        let vanished: Vec<(i64, String)> = existing
-            .into_iter()
-            .filter(|(_, path)| {
+        let mut vanished: Vec<(i64, String)> = existing
+            .iter()
+            .filter(|(path, _)| {
                 present.iter().any(|root| Path::new(path).starts_with(root))
                     && !discovered.contains(Path::new(path))
             })
+            .map(|(path, meta)| (meta.id, path.clone()))
             .collect();
-        // Files another parser indexed are reindexed after new records and
-        // deletions, the most recently changed first. Rule: docs/formats.md
-        // `parser_version`.
-        let reparse: Vec<String> = self
-            .db
-            .prepare("SELECT path FROM files WHERE parser<>? ORDER BY CAST(substr(mtime,1,instr(mtime,':')-1) AS INTEGER) DESC,path")?
-            .query_map([PARSER_VERSION], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        let rank: HashMap<&Path, usize> = reparse
-            .iter()
-            .enumerate()
-            .map(|(i, path)| (Path::new(path), i))
-            .collect();
-        let (mut stale_files, files): (Vec<_>, Vec<_>) = files
-            .into_iter()
-            .partition(|(_, path)| rank.contains_key(path.as_path()));
-        stale_files.sort_by_key(|(_, path)| rank[path.as_path()]);
-        self.index_files(files, deadline, &mut report)?;
+        vanished.sort_by_key(|(id, _)| *id);
+        let (stale_files, files) = partition_stale_parser(files, &existing);
+        self.index_files(files, &existing, deadline, &mut report)?;
         // Rows of vanished files go after new records, which lookups need
         // first, and within the same budget, because each deletion is a
         // transaction that cannot be interrupted. Rule: docs/formats.md
         // `refresh_budget`.
-        if report.continuation.is_none() {
+        if report.continuation.is_none() && !vanished.is_empty() {
             self.delete_files(vanished, deadline, &mut report)?;
         }
-        if report.continuation.is_none() {
-            self.index_files(stale_files, deadline, &mut report)?;
+        if report.continuation.is_none() && !stale_files.is_empty() {
+            self.index_files(stale_files, &existing, deadline, &mut report)?;
         }
-        // Indexing interleaves the pages of every table, one transaction per
-        // file, so cold reads are bound by scattered pages once most of the
-        // index was written since it was last compacted, as after a first
-        // index, a rebuild, or a parser change; VACUUM rewrites each table into
-        // a run of its own. Only an unbudgeted `index` takes that time. Rule:
-        // docs/formats.md `index_compaction`.
-        if budget.is_none() && compaction_due(&self.db)? {
+        if budget.is_none() {
+            self.maintenance(reconciled.changed_indexes)?;
+        }
+        report.parse_errors = parse_errors(&self.db)?;
+        Ok(report)
+    }
+
+    fn load_existing(&self, full: bool) -> Result<(HashMap<String, FileMeta>, Vec<String>)> {
+        let has_files_table = self.db.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='files'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? == 1;
+        if !has_files_table {
+            return Ok((HashMap::new(), Vec::new()));
+        }
+        // A full rebuild may open an older schema whose `files` table lacks
+        // newer columns, so it reads only `path` to check missing roots.
+        if full {
+            let paths = self
+                .db
+                .prepare("SELECT path FROM files")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            return Ok((HashMap::new(), paths));
+        }
+        Ok((FileMeta::load_all(&self.db)?, Vec::new()))
+    }
+
+    /// Compacts the database when due and refreshes planner statistics on
+    /// unbudgeted `index` runs. Rules: docs/formats.md `index_compaction`,
+    /// `planner_statistics`.
+    fn maintenance(&mut self, changed_indexes: bool) -> Result<()> {
+        let compact = compaction_due(&self.db)?;
+        if compact {
             self.db
                 .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
                 .context("the index is built and answers queries, but compacting it failed; compaction needs free disk space up to twice the database size, and `sessidx index` runs it again")?;
             self.db.execute("UPDATE index_identity SET written=0", [])?;
         }
-        report.parse_errors = parse_errors(&self.db)?;
-        Ok(report)
+        // Full `ANALYZE` (without a low `analysis_limit`) avoids prefix-sampling
+        // bias on `usage_file`. Clearing any existing `sqlite_stat1` rows first
+        // ensures a failed `ANALYZE` after compaction runs again on the next
+        // `sessidx index` without repeating `VACUUM`.
+        if (compact || changed_indexes || !has_statistics(&self.db)?) && should_analyze(&self.db)? {
+            if has_stat_table(&self.db)? {
+                self.db.execute("DELETE FROM sqlite_stat1", [])?;
+            }
+            self.db
+                .execute_batch("ANALYZE;")
+                .context("the index is built and answers queries, but updating planner statistics failed; `sessidx index` runs it again")?;
+        }
+        Ok(())
     }
 
     /// Deletes the rows of `files` in order until the deadline, recording where
@@ -241,17 +259,20 @@ impl Store {
     /// Indexes `files` in order until the deadline, recording where it stopped.
     fn index_files(
         &mut self,
-        files: Vec<(Agent, PathBuf)>,
+        files: Vec<DiscoveredFile>,
+        existing: &HashMap<String, FileMeta>,
         deadline: Option<Instant>,
         report: &mut Refresh,
     ) -> Result<()> {
-        for (agent, path) in files {
+        for file in files {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 report.stale = true;
-                report.continuation = Some(path.to_string_lossy().into_owned());
+                report.continuation = Some(file.path.to_string_lossy().into_owned());
                 break;
             }
-            let result = self.index_file(agent, &path, deadline)?;
+            let cached = existing.get(file.path.to_string_lossy().as_ref());
+            let result =
+                self.index_file(file.agent, &file.path, file.meta.as_ref(), cached, deadline)?;
             report.files_changed += usize::from(result.changed);
             report.records += result.records;
             if result.coverage == FileCoverage::DeferredTail {
@@ -259,12 +280,75 @@ impl Store {
             }
             if result.coverage == FileCoverage::BudgetExhausted {
                 report.stale = true;
-                report.continuation = Some(path.to_string_lossy().into_owned());
+                report.continuation = Some(file.path.to_string_lossy().into_owned());
                 break;
             }
         }
         Ok(())
     }
+}
+
+/// Splits out files indexed by an older parser version so they reindex after
+/// new records and deletions, most recently changed first. Rule:
+/// docs/formats.md `parser_version`.
+fn partition_stale_parser(
+    files: Vec<DiscoveredFile>,
+    existing: &HashMap<String, FileMeta>,
+) -> (Vec<DiscoveredFile>, Vec<DiscoveredFile>) {
+    if !existing.values().any(|m| m.parser != PARSER_VERSION) {
+        return (Vec::new(), files);
+    }
+    let (mut stale, current): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| {
+        existing
+            .get(f.path.to_string_lossy().as_ref())
+            .is_some_and(|meta| meta.parser != PARSER_VERSION)
+    });
+    stale.sort_by(|a, b| {
+        let a_ts = existing
+            .get(a.path.to_string_lossy().as_ref())
+            .map_or(0, FileMeta::mtime_secs);
+        let b_ts = existing
+            .get(b.path.to_string_lossy().as_ref())
+            .map_or(0, FileMeta::mtime_secs);
+        b_ts.cmp(&a_ts).then_with(|| a.path.cmp(&b.path))
+    });
+    (stale, current)
+}
+
+/// Minimum indexed files and lines before `ANALYZE` stores planner statistics:
+/// larger delays statistics on small histories, smaller lets tiny-table or
+/// single-session counts in `sqlite_stat1` turn indexed lookups into table
+/// scans as history grows. Rule: docs/formats.md `planner_statistics`.
+const MIN_ANALYZE_FILES: i64 = 10;
+const MIN_ANALYZE_LINES: i64 = 10_000;
+
+fn should_analyze(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT count(*)>=? AND coalesce(sum(lines_indexed),0)>=? FROM files",
+        [MIN_ANALYZE_FILES, MIN_ANALYZE_LINES],
+        |r| r.get(0),
+    )?)
+}
+
+fn has_stat_table(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name='sqlite_stat1')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether `ANALYZE` has stored non-empty planner statistics. Rule:
+/// docs/formats.md `planner_statistics`.
+pub fn has_statistics(db: &Connection) -> Result<bool> {
+    if !has_stat_table(db)? {
+        return Ok(false);
+    }
+    Ok(
+        db.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_stat1)", [], |r| {
+            r.get(0)
+        })?,
+    )
 }
 
 fn parse_errors(db: &Connection) -> Result<u64> {

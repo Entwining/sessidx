@@ -502,9 +502,12 @@ pub fn sql(db: &mut Connection, sql: &str) -> Result<Vec<Json>> {
         let mut rows = stmt.query([])?;
         let mut result = Vec::new();
         while let Some(row) = rows.next()? {
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
             anyhow::ensure!(
-                result.len() < 10_000 && Instant::now() < deadline,
-                "SQL result exceeded 10000 rows or two seconds; add LIMIT or narrower predicates"
+                result.len() < 10_000,
+                "SQL result exceeded 10000 rows; add LIMIT or narrower predicates"
             );
             let mut obj = serde_json::Map::new();
             for (i, name) in names.iter().enumerate() {
@@ -519,12 +522,57 @@ pub fn sql(db: &mut Connection, sql: &str) -> Result<Vec<Json>> {
             }
             result.push(Json::Object(obj));
         }
-        Ok(result)
+        Ok(Some(result))
     });
+    let outcome = match result {
+        Ok(Some(Some(rows))) => Ok(rows),
+        Ok(_) => Err(anyhow::anyhow!(
+            "SQL exceeded two seconds; narrow it by session_id or ts, match words with `id IN (SELECT rowid FROM fts WHERE fts MATCH fts_query('WORDS'))` instead of `text LIKE`, or aggregate fewer rows{}",
+            plan(db, sql)
+        )),
+        Err(e) => Err(e),
+    };
     db.execute_batch("PRAGMA query_only=OFF;")?;
-    result?.ok_or_else(|| {
-        anyhow::anyhow!(
-            "SQL exceeded two seconds; narrow it by session_id or ts, match words with `id IN (SELECT rowid FROM fts WHERE fts MATCH fts_query('WORDS'))` instead of `text LIKE`, or aggregate fewer rows"
-        )
-    })
+    outcome
+}
+
+/// Upper bounds on the timeout plan text so a large query plan stays readable
+/// inside a single `end.error` string.
+const MAX_PLAN_STEPS: usize = 12;
+const MAX_PLAN_BYTES: usize = 512;
+
+/// The plan SQLite would choose for `sql`, for the error of a query that ran
+/// out of time: the caller cannot run `EXPLAIN` itself, and without the plan
+/// it can only guess which step to narrow. Empty when SQLite cannot explain
+/// it; bounded so a complex query cannot turn the error into pages. Rule:
+/// docs/formats.md `sql_deadline`.
+fn plan(db: &Connection, sql: &str) -> String {
+    let steps = db
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| r.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap_or_default();
+    if steps.is_empty() {
+        return String::new();
+    }
+    let truncated_steps = steps.len() > MAX_PLAN_STEPS;
+    let joined = steps
+        .iter()
+        .take(MAX_PLAN_STEPS)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("; ");
+    let summary = if joined.len() > MAX_PLAN_BYTES {
+        let cut = joined.floor_char_boundary(MAX_PLAN_BYTES);
+        format!("{}…", &joined[..cut])
+    } else if truncated_steps {
+        format!("{joined}; … ({} steps total)", steps.len())
+    } else {
+        joined
+    };
+    format!(
+        ". Plan SQLite would choose, outermost step first, where SCAN reads a whole table or index: {summary}"
+    )
 }

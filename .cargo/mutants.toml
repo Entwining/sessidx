@@ -53,11 +53,40 @@ exclude_re = [
   'src/query/search\.rs:\d+:\d+: replace < with <= in pieces',
   # The handle is reused only when the path names its inode, so reopening the
   # path for every range reads the same file; reuse only saves an open per row.
-  'src/query/ranges\.rs:\d+:\d+: replace match guard \*identity == \(named\.dev\(\), named\.ino\(\)\) with false in read_range',
+  'src/query/ranges\.rs:\d+:\d+: replace match guard cached\.identity == named_id with false in read_verified_into',
+  # Plain BufReader capacity only changes read syscall batching, never bytes
+  # read or error semantics.
+  'src/source\.rs:\d+:\d+: replace \* with (\+|/)$',
+  # Both branches walk the same subdirectories with follow_links(false) and the
+  # same root_order before sorting and deduplicating; these thresholds only
+  # change how subdirectories are scheduled across worker threads.
+  'src/discovery\.rs:\d+:\d+: replace <= with > in files',
+  # Grep chunk size, batch worker count, serial-prefix switch, and compressed
+  # decoder carry-over only affect batching and parallelism; serial and chunked
+  # paths share eval_row and commit_row and verify metadata/SHA-256 per range.
+  'src/query/grep\.rs:\d+:\d+: replace \* with (\+|/)$',
+  'src/query/grep\.rs:\d+:\d+: replace SelectedFile::is_compressed -> bool with (true|false)',
+  'src/query/grep\.rs:\d+:\d+: delete ! in SelectedFile::is_compressed',
+  'src/query/grep\.rs:\d+:\d+: replace -= with (\+=|/=) in scan_files',
+  'src/query/grep\.rs:\d+:\d+: delete ! in scan_files',
+  'src/query/grep\.rs:\d+:\d+: replace > with (==|<|>=) in load_chunk_batch',
+  # Two chunks of one compressed file in a batch: the second opens a decoder
+  # that restarts from the first frame. Rows, order, coverage, and cursors come
+  # from the ordered commit.
+  'src/query/grep\.rs:\d+:\d+: replace decoder_busy -> bool with false',
+  'src/query/grep\.rs:\d+:\d+: replace == with != in decoder_busy',
+  # The batch's worker bound joined to the decoder check: a batch that only
+  # stops at a busy decoder holds more chunks and starts more threads.
+  'src/query/grep\.rs:\d+:\d+: replace \|\| with && in load_chunk_batch',
+  'src/query/grep\.rs:\d+:\d+: replace == with != in scan_chunk',
   # `fts_query`'s flags share no bit, so `^` gives the same flags; `&` gives 0,
   # which SQLite registers as UTF-8 and which only stops it from evaluating a
   # constant call once per statement, changing work, not results.
   'src/counting\.rs:\d+:\d+: replace \| with (&|\^) in sql$',
+  # Defensive 12-step and 512-byte caps on the diagnostic plan summary inside a
+  # SQL timeout error: these only move where the error string truncates, never
+  # changing any query answer, completeness, coverage, or cursor.
+  'src/counting\.rs:\d+:\d+: replace > with (==|<|>=) in plan$',
   # A reader that never reports end of input hangs; the timeout is the detection.
   'replace read_record -> (io::)?Result<\(u64, bool, bool\)> with Ok\(\(1, true, (true|false)\)\)',
   # Sessidx never spawns a process and opens the lock file close-on-exec, so

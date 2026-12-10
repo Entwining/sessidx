@@ -62,7 +62,7 @@ pub fn stream(out: &Output, exit: i32) -> Vec<Value> {
     if end.get("error").is_none()
         && matches!(
             end["searched"]["unit"].as_str(),
-            Some("session_hits" | "source_ranges")
+            Some("session_hits" | "source_ranges" | "messages")
         )
     {
         let begin = records.remove(0);
@@ -95,7 +95,9 @@ pub fn stream(out: &Output, exit: i32) -> Vec<Value> {
     let searched = &end["searched"];
     let returned = searched["returned"].as_u64().unwrap();
     match searched["unit"].as_str() {
-        Some("sql_rows" | "aggregate_rows") => assert_eq!(searched["records"], returned),
+        Some("sql_rows" | "aggregate_rows" | "messages") => {
+            assert_eq!(searched["records"], returned)
+        }
         Some("source_records") => assert_eq!(searched["records"], records[0]["records"]),
         Some("source_ranges") => {
             assert!(searched["records"].as_u64().unwrap() >= returned);
@@ -191,9 +193,11 @@ pub fn events(h: Agent, fixture: &str) -> (State, Vec<Event>) {
 /// A hit's body as one string: its indexed text, or its source record's JSON text.
 pub fn body(hit: &query::Hit) -> String {
     match &hit.body {
-        query::Body::Text { text, .. } | query::Body::Excerpt { text, .. } => text.clone(),
+        query::Body::Text { text, .. }
+        | query::Body::Message { text, .. }
+        | query::Body::Excerpt { text, .. } => text.clone(),
         query::Body::Record { record } => record.to_string(),
-        query::Body::Part { part } => part.clone(),
+        query::Body::Part { part, .. } => part.clone(),
         query::Body::Unavailable { unavailable } => unavailable.clone(),
     }
 }

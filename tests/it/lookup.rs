@@ -335,20 +335,9 @@ fn lookup_cjk_latin_filters_and_show_references() {
 
 #[test]
 fn a_range_read_reuses_its_prepared_lookup() {
-    let (_dir, mut store, _) = indexed(Agent::Claude, include_str!("../fixtures/claude.jsonl"));
-    let (hits, coverage) = query::scan(
-        &mut store.db,
-        "absent",
-        &Filters {
-            agent: vec![Agent::Claude],
-            ..Filters::default()
-        },
-        20,
-        None,
-        Duration::from_secs(2),
-    )
-    .unwrap();
-    assert!(hits.is_empty());
+    let (_dir, store, _) = indexed(Agent::Claude, include_str!("../fixtures/claude.jsonl"));
+    let (hits, coverage) = query::show(&store.db, "session", 3, 100, None).unwrap();
+    assert!(!hits.is_empty());
     assert!(coverage.records > 1);
     // The statement `read_range` caches, fetched back from the cache.
     let lookup = store
@@ -1321,4 +1310,448 @@ fn a_filtered_search_without_sessions_counts_what_its_filters_hid() {
     .unwrap();
     assert!(later.sessions.is_empty());
     assert_eq!(later.filtered_out, None);
+}
+
+#[test]
+fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit_work() {
+    use rusqlite::functions::FunctionFlags;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    // 1. display_range error propagation: a valid synthetic Claude record with
+    // normal matching text plus a deeply nested ignored image block indexes
+    // cleanly, while serde_json in display_range hits its recursion limit. Both
+    // single-file (serial prefix) and multi-file/chunked paths must propagate
+    // the error (exit 2, complete=false) instead of reporting complete=true.
+    let serial = serial();
+    let deep_open = "[".repeat(140);
+    let deep_close = "]".repeat(140);
+    let deep_line = format!(
+        r#"{{"type":"assistant","uuid":"deep-1","sessionId":"deep-sess","timestamp":"2026-10-01T00:00:01Z","message":{{"role":"assistant","content":[{{"type":"text","text":"deepfixture match"}},{{"type":"image","source":{deep_open}1{deep_close}}}]}}}}"#
+    ) + "\n";
+    let pad_lines: String = (0..80)
+        .map(|i| {
+            serde_json::json!({
+                "type": "user",
+                "uuid": format!("pad-{i}"),
+                "sessionId": "pad-sess",
+                "timestamp": "2026-10-01T00:00:00Z",
+                "message": {"role": "user", "content": format!("ordinary filler {i}")}
+            })
+            .to_string()
+                + "\n"
+        })
+        .collect();
+    for files in [
+        vec![("deep", deep_line.as_str())],
+        vec![
+            ("a-pad", pad_lines.as_str()),
+            ("b-deep", deep_line.as_str()),
+        ],
+    ] {
+        let (_dir, store, roots) = indexed_files(Agent::Claude, &files);
+        let rows = stream(
+            &sessidx(
+                &serial,
+                &store.path,
+                &roots,
+                &["grep", "deepfixture", "--agent", "claude"],
+            )
+            .output()
+            .unwrap(),
+            2,
+        );
+        let end = rows.last().unwrap();
+        assert_eq!(end["complete"], false);
+        assert!(end["error"].as_str().is_some(), "{end}");
+    }
+
+    // 2. Mid-scan source replacement (new inode) in grep and mid-scan
+    // same-inode truncation in raw show must both report unavailable_ranges and
+    // incomplete=true instead of serving stale descriptors or buffered bytes.
+    let three_lines: String = (1..=3)
+        .map(|i| {
+            serde_json::json!({
+                "type": "user",
+                "uuid": format!("mid-{i}"),
+                "sessionId": "mid-change",
+                "timestamp": format!("2026-10-01T00:00:0{i}Z"),
+                "message": {"role": "user", "content": format!("midchange match line {i}")}
+            })
+            .to_string()
+                + "\n"
+        })
+        .collect();
+    {
+        let (_dir, mut store, roots) = indexed_files(Agent::Claude, &[("mid", &three_lines)]);
+        let path = roots[0].path.join("mid.jsonl");
+        let backup = roots[0].path.join("mid.old");
+        let replaced = Arc::new(AtomicBool::new(false));
+        let flag = replaced.clone();
+        let path_for_hook = path.clone();
+        store
+            .db
+            .create_scalar_function(
+                "replace_on_row2",
+                2,
+                FunctionFlags::SQLITE_UTF8,
+                move |ctx| {
+                    let line_no: i64 = ctx.get(0)?;
+                    let byte_len: i64 = ctx.get(1)?;
+                    if line_no == 2 && !flag.swap(true, Ordering::SeqCst) {
+                        std::fs::rename(&path_for_hook, &backup).unwrap();
+                        std::fs::write(&path_for_hook, "replacement with new inode\n").unwrap();
+                    }
+                    Ok(byte_len)
+                },
+            )
+            .unwrap();
+        store
+            .db
+            .execute_batch(
+                "CREATE TEMP VIEW event_rows AS
+                 SELECT id,file_id,line_no,byte_off,replace_on_row2(line_no,byte_len) AS byte_len,ordinal,
+                        raw_hash,native_id,ts,role,role_source,kind,kind_source,model,model_source,
+                        tool,call_id,ok,ok_source,exit_code,line_role_first,canonical,call_ok,
+                        call_ok_source,call_event_id
+                 FROM main.event_rows",
+            )
+            .unwrap();
+        let (hits, cov) = query::scan(
+            &mut store.db,
+            "midchange",
+            &Filters {
+                agent: vec![Agent::Claude],
+                ..Filters::default()
+            },
+            10,
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(replaced.load(Ordering::SeqCst));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(cov.records, 3);
+        assert_eq!(cov.unavailable_ranges, 2);
+        assert!(cov.incomplete);
+    }
+    // 2b & 2c. Mid-scan same-inode truncation AND same-length in-place rewrite
+    // in raw `show`, triggered deterministically after range 1 populates the
+    // 64 KiB plain read buffer and before range 2 is read. Both must report
+    // exactly 2 unavailable ranges (lines 2 and 3) and incomplete=true.
+    for (label, mutate) in [
+        (
+            "truncate",
+            Box::new(|p: &std::path::Path| {
+                let file = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+                file.set_len(3).unwrap();
+            }) as Box<dyn Fn(&std::path::Path) + Send + Sync>,
+        ),
+        (
+            "same_len_rewrite",
+            Box::new(|p: &std::path::Path| {
+                use std::io::{Seek, SeekFrom, Write};
+                let orig = std::fs::read_to_string(p).unwrap();
+                let rewritten = orig.replace("midchange", "rewritten");
+                assert_eq!(rewritten.len(), orig.len());
+                let mut file = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+                file.seek(SeekFrom::Start(0)).unwrap();
+                file.write_all(rewritten.as_bytes()).unwrap();
+                file.flush().unwrap();
+            }) as Box<dyn Fn(&std::path::Path) + Send + Sync>,
+        ),
+    ] {
+        let (_dir, store, roots) = indexed_files(Agent::Claude, &[(label, &three_lines)]);
+        let path = roots[0].path.join(format!("{label}.jsonl"));
+        let mutated = Arc::new(AtomicBool::new(false));
+        let flag = mutated.clone();
+        let path_for_hook = path.clone();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reads_hook = reads.clone();
+        // `show_snapshot` fetches event_rows once, then `read_range` queries
+        // `files` once per range. Call 1 reads range 1 and fills the 64 KiB
+        // plain read buffer; call 2 mutates the file before range 2 is read.
+        store
+            .db
+            .create_scalar_function(
+                "mutate_on_range2",
+                1,
+                FunctionFlags::SQLITE_UTF8,
+                move |ctx| {
+                    let dev: i64 = ctx.get(0)?;
+                    if reads_hook.fetch_add(1, Ordering::SeqCst) == 1
+                        && !flag.swap(true, Ordering::SeqCst)
+                    {
+                        mutate(&path_for_hook);
+                    }
+                    Ok(dev)
+                },
+            )
+            .unwrap();
+        store
+            .db
+            .execute_batch(
+                "CREATE TEMP VIEW files AS
+                 SELECT id,path,agent,mutate_on_range2(dev) AS dev,inode,size,mtime,prefix_hash,
+                        prefix_len,bytes_indexed,lines_indexed,state_json,parse_errors,
+                        index_status,parser
+                 FROM main.files",
+            )
+            .unwrap();
+        let (hits, cov) = query::show(&store.db, label, 0, 10, None).unwrap();
+        assert!(mutated.load(Ordering::SeqCst), "{label}");
+        assert_eq!(hits.len(), 3, "{label}");
+        assert_eq!(cov.records, 3, "{label}");
+        assert_eq!(cov.unavailable_ranges, 2, "{label}: cov={cov:?}");
+        assert!(cov.incomplete, "{label}");
+    }
+
+    // 3. Early-hit work bound: file 1 misses on line 1 and matches on line 2
+    // while file 2 holds 50,000 non-matching rows; `--limit 1` stays in the
+    // serial prefix and stops on row 2 without loading file 2's ranges.
+    {
+        let hit_lines = [
+            serde_json::json!({
+                "type": "user",
+                "uuid": "h0",
+                "sessionId": "first-hit",
+                "timestamp": "2026-10-01T00:00:00Z",
+                "message": {"role": "user", "content": "opening miss before hit"}
+            }),
+            serde_json::json!({
+                "type": "user",
+                "uuid": "h1",
+                "sessionId": "first-hit",
+                "timestamp": "2026-10-01T00:00:00Z",
+                "message": {"role": "user", "content": "matchfixture early"}
+            }),
+        ]
+        .map(|v| format!("{v}\n"))
+        .concat();
+        let other_line = serde_json::json!({
+            "type": "user",
+            "uuid": "o1",
+            "sessionId": "huge-second",
+            "timestamp": "2026-10-01T00:00:01Z",
+            "message": {"role": "user", "content": "unrelated second file"}
+        })
+        .to_string()
+            + "\n";
+        let (_dir, mut store, _) = indexed_files(
+            Agent::Claude,
+            &[("01-hit", &hit_lines), ("02-huge", &other_line)],
+        );
+        store
+            .db
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50000)
+                 INSERT INTO event_rows(file_id,line_no,byte_off,byte_len,ordinal,raw_hash,ts,role,role_source,kind,kind_source,model_source,ok_source,line_role_first,canonical)
+                 SELECT r.file_id,n.i+1,r.byte_off,r.byte_len,0,r.raw_hash,r.ts,r.role,r.role_source,r.kind,r.kind_source,r.model_source,r.ok_source,1,1
+                 FROM n JOIN event_rows r ON r.file_id=2 AND r.line_no=1",
+            )
+            .unwrap();
+        let fetched = Arc::new(AtomicUsize::new(0));
+        let counter = fetched.clone();
+        store
+            .db
+            .create_scalar_function("count_row", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                ctx.get::<i64>(0)
+            })
+            .unwrap();
+        store
+            .db
+            .execute_batch(
+                "CREATE TEMP VIEW event_rows AS
+                 SELECT id,file_id,line_no,byte_off,count_row(byte_len) AS byte_len,ordinal,
+                        raw_hash,native_id,ts,role,role_source,kind,kind_source,model,model_source,
+                        tool,call_id,ok,ok_source,exit_code,line_role_first,canonical,call_ok,
+                        call_ok_source,call_event_id
+                 FROM main.event_rows",
+            )
+            .unwrap();
+        let (hits, cov) = query::scan(
+            &mut store.db,
+            "matchfixture",
+            &Filters {
+                agent: vec![Agent::Claude],
+                ..Filters::default()
+            },
+            1,
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(cov.records, 2);
+        assert_eq!(cov.continuation, Some((1, 2, 0)));
+        assert_eq!(fetched.load(Ordering::Relaxed), 2);
+    }
+
+    // 4. Bounded parallel chunk scan (>64 serial prefix + >256 chunk size across
+    // two files) preserves deterministic file/line order and exact cursor paging.
+    {
+        let make_file = |sid: &str, count: usize, hit_at: &[usize]| -> String {
+            (1..=count)
+                .map(|i| {
+                    let body = if hit_at.contains(&i) {
+                        format!("chunkneedle {sid} line {i}")
+                    } else {
+                        format!("filler {sid} line {i}")
+                    };
+                    serde_json::json!({
+                        "type": "user",
+                        "uuid": format!("{sid}-{i}"),
+                        "sessionId": sid,
+                        "timestamp": "2026-10-01T00:00:00Z",
+                        "message": {"role": "user", "content": body}
+                    })
+                    .to_string()
+                        + "\n"
+                })
+                .collect()
+        };
+        let f1 = make_file("chunk-a", 200, &[10, 180]);
+        let f2 = make_file("chunk-b", 200, &[50, 190]);
+        let (_dir, mut store, _) = indexed_files(Agent::Claude, &[("01-a", &f1), ("02-b", &f2)]);
+        let filters = Filters {
+            agent: vec![Agent::Claude],
+            ..Filters::default()
+        };
+        let mut after = None;
+        let mut got = Vec::new();
+        loop {
+            let (hits, cov) = query::scan(
+                &mut store.db,
+                "chunkneedle",
+                &filters,
+                2,
+                after,
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            for h in hits {
+                got.push((h.session_id, h.line_no));
+            }
+            if !cov.incomplete {
+                break;
+            }
+            assert_ne!(cov.continuation, after, "a page moves its cursor");
+            after = cov.continuation;
+        }
+        assert_eq!(
+            got,
+            vec![
+                ("01-a".into(), 10),
+                ("01-a".into(), 180),
+                ("02-b".into(), 50),
+                ("02-b".into(), 190),
+            ]
+        );
+        // A single scan finishing past the 64-row serial prefix inside the
+        // chunk loop must end complete=true.
+        let (all_hits, all_cov) = query::scan(
+            &mut store.db,
+            "chunkneedle",
+            &filters,
+            100,
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(all_hits.len(), 4);
+        assert!(!all_cov.incomplete);
+    }
+
+    // 5. A single record larger than CHUNK_BYTES (2 MiB) right after the
+    // 64-row serial prefix starts an empty chunk and still runs alone.
+    {
+        let mut big: String = (0..64)
+            .map(|i| {
+                serde_json::json!({
+                    "type": "user",
+                    "uuid": format!("big-pad-{i}"),
+                    "sessionId": "big-chunk",
+                    "timestamp": "2026-10-01T00:00:00Z",
+                    "message": {"role": "user", "content": format!("ordinary filler {i}")}
+                })
+                .to_string()
+                    + "\n"
+            })
+            .collect();
+        let big_line = serde_json::json!({
+            "type": "user",
+            "uuid": "big-1",
+            "sessionId": "big-chunk",
+            "timestamp": "2026-10-01T00:00:02Z",
+            "message": {"role": "user", "content": format!("hugechunkneedle {}", "z".repeat(2_200_000))}
+        })
+        .to_string()
+            + "\n";
+        big.push_str(&big_line);
+        let (_dir, mut store, _) = indexed_files(Agent::Claude, &[("big", &big)]);
+        let (hits, cov) = query::scan(
+            &mut store.db,
+            "hugechunkneedle",
+            &Filters {
+                agent: vec![Agent::Claude],
+                ..Filters::default()
+            },
+            10,
+            None,
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(!cov.incomplete);
+    }
+
+    // 6. A compressed `.jsonl.zst` file extending past the 64-row serial
+    // prefix completes in the chunk loop without empty-batch early exit.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("codex");
+        std::fs::create_dir(&root).unwrap();
+        let mut raw = String::new();
+        for i in 1..=80 {
+            let body = if i == 75 {
+                "zstchunkneedle match"
+            } else {
+                "zst filler line"
+            };
+            raw.push_str(
+                &serde_json::json!({
+                    "type": "response_item",
+                    "timestamp": "2026-10-01T00:00:00Z",
+                    "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": body}]}
+                })
+                .to_string(),
+            );
+            raw.push('\n');
+        }
+        let compressed = zstd::stream::encode_all(raw.as_bytes(), 1).unwrap();
+        std::fs::write(root.join("rollout.jsonl.zst"), compressed).unwrap();
+        let roots = [Root {
+            agent: Agent::Codex,
+            path: root,
+        }];
+        let mut store = sessidx::store::Store::open(&dir.path().join("index.db")).unwrap();
+        store.refresh(&roots, false, None).unwrap();
+        let (hits, cov) = query::scan(
+            &mut store.db,
+            "zstchunkneedle",
+            &Filters {
+                agent: vec![Agent::Codex],
+                ..Filters::default()
+            },
+            10,
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(!cov.incomplete);
+    }
 }

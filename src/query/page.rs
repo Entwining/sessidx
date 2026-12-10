@@ -37,13 +37,19 @@ pub type Position = (i64, i64, i64);
 /// What a hit carries of its event: the indexed text for ranked lookup; for
 /// grep, the redacted source record's JSON text or the part of it around the
 /// first match, with `match_located` false when the match is not in that text;
-/// for show, the whole source record, parsed and redacted, or part of its JSON
-/// text when it does not fit a page alone.
+/// for show, the whole source record, parsed and redacted, the stored redacted
+/// message text with `--messages`, or part of its text when it does not fit a
+/// page alone.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum Body {
     Text {
         text: String,
+        truncated: bool,
+    },
+    Message {
+        text: String,
+        #[serde(skip_serializing_if = "is_false")]
         truncated: bool,
     },
     Excerpt {
@@ -56,6 +62,8 @@ pub enum Body {
     },
     Part {
         part: String,
+        #[serde(skip_serializing_if = "is_false")]
+        truncated: bool,
     },
     Unavailable {
         unavailable: String,
@@ -66,19 +74,27 @@ fn is_true(value: &bool) -> bool {
     *value
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 impl Hit {
-    /// Replaces a record that does not fit a page alone with the part of its
-    /// JSON text from `offset` that does, and returns where the next part
-    /// starts while any is left.
+    /// Replaces a record or message that does not fit a page alone with the
+    /// part of its text from `offset` that does, and returns where the next
+    /// part starts while any is left.
     pub(super) fn fit(&mut self, kind: &str, offset: usize) -> Result<Option<usize>> {
-        let Body::Record { record } = &self.body else {
-            return Ok(None);
+        let (text, truncated) = match &self.body {
+            Body::Record { record } => (record.to_string(), false),
+            Body::Message { text, truncated } => (text.clone(), *truncated),
+            _ => return Ok(None),
         };
-        let text = record.to_string();
         anyhow::ensure!(text.is_char_boundary(offset), CURSOR_MISMATCH);
-        self.body = Body::Part { part: text };
+        self.body = Body::Part {
+            part: text,
+            truncated,
+        };
         let line = line_len(self, kind);
-        if let Body::Part { part } = &mut self.body {
+        if let Body::Part { part, .. } = &mut self.body {
             self.cut = vec![fit(line, "/part", part, offset)];
         }
         Ok(self

@@ -3,14 +3,20 @@ use anyhow::Result;
 use rusqlite::Connection;
 use std::collections::BTreeMap;
 
+pub(super) struct Reconciled {
+    /// Indexes still differ because this budgeted refresh could not build them.
+    pub(super) pending_indexes: bool,
+    /// Indexes were created or dropped during this unbudgeted reconcile.
+    pub(super) changed_indexes: bool,
+}
+
 impl Store {
     /// Brings views and indexes to the definitions in `schema.sql`, which
     /// change without a schema version. Views are recreated at once, because
     /// the query that follows reads them; indexes only when `build_indexes`,
     /// because building one reads a whole table and cannot stop at a deadline.
-    /// Returns whether indexes remain to be built. Rule: docs/formats.md
-    /// `schema_definitions`.
-    pub(super) fn reconcile_definitions(&mut self, build_indexes: bool) -> Result<bool> {
+    /// Rule: docs/formats.md `schema_definitions`.
+    pub(super) fn reconcile_definitions(&mut self, build_indexes: bool) -> Result<Reconciled> {
         let expected = expected_schema()?;
         let tx = self.db.transaction()?;
         if definitions(&tx, "view")? != definitions(&expected, "view")? {
@@ -22,7 +28,8 @@ impl Store {
             }
         }
         let (have, want) = (definitions(&tx, "index")?, definitions(&expected, "index")?);
-        if build_indexes {
+        let differ = have != want;
+        if build_indexes && differ {
             for (name, sql) in &have {
                 if want.get(name) != Some(sql) {
                     tx.execute_batch(&format!("DROP INDEX \"{name}\";"))?;
@@ -35,7 +42,10 @@ impl Store {
             }
         }
         tx.commit()?;
-        Ok(!build_indexes && have != want)
+        Ok(Reconciled {
+            pending_indexes: !build_indexes && differ,
+            changed_indexes: build_indexes && differ,
+        })
     }
 
     pub(super) fn initialize(&mut self, _lock: &WriterLock, full: bool) -> Result<()> {
