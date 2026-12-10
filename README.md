@@ -76,6 +76,6 @@ Redaction is heuristic. Keep the database as private as the logs themselves; the
 
 ## Contributing
 
-[Normalization rules](docs/formats.md) pair supported log variants with synthetic fixtures and regression tests. [AGENTS.md](AGENTS.md) defines the boundaries, goals, roadmap, and required development checks.
+[Normalization rules](docs/formats.md) pair supported log variants with synthetic fixtures and regression tests. [AGENTS.md](AGENTS.md) defines how a change is judged, the roadmap, and the required development checks, and [docs/decisions.md](docs/decisions.md) records the choices made with their evidence.
 
 Sessidx is [MIT licensed](LICENSE).
