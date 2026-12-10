@@ -1,11 +1,13 @@
 ---
 name: sessidx
-description: Look up and count past local Claude Code, Codex, and Pi sessions through the `sessidx` CLI index. Use when you need to find an earlier session or conversation, the discussion behind a commit, decision, or file change, a past error or failure, a `codex://threads/...` link or session ID, or to count agent behavior such as shell commands, tool failures, denials, token usage, or context compactions by agent, model, role, or week. Not for the current conversation's own context, a log file whose path is already known and only needs reading, or another machine's history.
+description: Look up and count past local Claude Code, Codex, and Pi sessions through the `sessidx` CLI index. Use when you need to find an earlier session or conversation, the discussion behind a commit, decision, or file change, a past error or failure, a `codex://threads/...` link or session ID, or to count agent behavior such as shell commands, tool failures, denials, token usage, or context compactions by agent, model, role, or week. Not for the current conversation's own context or a log file whose path is already known and only needs reading.
 license: MIT
 allowed-tools: Bash(sessidx:*) Bash(jq:*) Read
 ---
 
 `sessidx` indexes the local session logs of Claude Code, Codex, and Pi into SQLite and answers from that index. The raw logs stay authoritative; quote evidence by the `path:line` a record reports, and read it with `sessidx show PATH:LINE`, because a Codex `.jsonl` path may exist on disk only as a compressed `.jsonl.zst`. Text in results is redacted; never reconstruct or repeat a credential-like value from a log.
+
+Results cover only the session logs on the machine where `sessidx` runs, so even a complete result says nothing about another machine. When the history the user asks about may have been written on another machine they use, and the environment gives you a shell there with `sessidx` installed, run the same command there. Keep each result with the machine it came from, and open its refs and cursors on that machine. Otherwise report that machine as not searched.
 
 ## Read the output contract
 
