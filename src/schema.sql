@@ -9,8 +9,8 @@ INSERT INTO index_identity(id,instance) SELECT 1,lower(hex(randomblob(16))) WHER
 CREATE TABLE IF NOT EXISTS index_changes (
  id INTEGER PRIMARY KEY AUTOINCREMENT, file_id INTEGER NOT NULL, first_event_id INTEGER NOT NULL
 );
--- File IDs are never reused, so a cursor or frozen search order that names a file
--- cannot resolve to its replacement.
+-- File IDs are never reused, so a cursor that names a file cannot resolve to its
+-- replacement.
 CREATE TABLE IF NOT EXISTS files (
  id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE, agent TEXT NOT NULL,
  dev INTEGER NOT NULL, inode INTEGER NOT NULL, size INTEGER NOT NULL, mtime TEXT NOT NULL,

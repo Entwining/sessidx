@@ -342,7 +342,7 @@ fn a_page_of_exactly_24_kib_stays_whole() {
 }
 
 #[test]
-fn search_moves_a_session_that_does_not_fit_and_keeps_an_exact_page_whole() {
+fn search_leaves_out_a_session_that_does_not_fit_and_keeps_an_exact_page_whole() {
     let serial = serial();
     // One long token keeps every session's BM25 score equal, so a longer
     // filler changes the page's size but not the order: newest first.
@@ -367,13 +367,16 @@ fn search_moves_a_session_that_does_not_fit_and_keeps_an_exact_page_whole() {
     sessions.push(("exact", ""));
     let (_dir, store, roots) = indexed_files(Agent::Claude, &sessions);
     let file = roots[0].path.join("exact.jsonl");
-    let search = |filler: usize, cursor: Option<&str>| {
+    let search = |filler: usize| {
         fs::write(&file, message("exact", "2026-10-02T00:00:00Z", filler)).unwrap();
-        let mut args = vec!["search", "fitneedle", "--limit", "1000"];
-        args.extend(cursor.iter().flat_map(|c| ["--cursor", *c]));
-        let out = sessidx(&serial, &store.path, &roots, &args)
-            .output()
-            .unwrap();
+        let out = sessidx(
+            &serial,
+            &store.path,
+            &roots,
+            &["search", "fitneedle", "--limit", "1000"],
+        )
+        .output()
+        .unwrap();
         (within_page(&out.stdout), stream(&out, 0))
     };
     let ids = |rows: &[Value]| -> Vec<String> {
@@ -381,18 +384,27 @@ fn search_moves_a_session_that_does_not_fit_and_keeps_an_exact_page_whole() {
             .filter_map(|r| r["session_id"].as_str().map(str::to_owned))
             .collect()
     };
-    let (short, first) = search(1, None);
-    let next = first.last().unwrap()["next"].as_str().unwrap().to_owned();
-    let (_, second) = search(1, Some(&next));
-    assert_eq!(second.last().unwrap()["complete"], true);
-    let mut all = [ids(&first), ids(&second)].concat();
-    assert_eq!(all[0], "exact");
-    all.sort();
-    all.dedup();
-    assert_eq!(all.len(), 81);
-    // The session that did not fit opens the next page whole.
-    assert!(first.iter().chain(&second).all(|r| r.get("cut").is_none()));
-    let (exact, filled) = search(1 + PAGE - short, None);
+    let (short, first) = search(1);
+    let end = first.last().unwrap();
+    assert_eq!(ids(&first)[0], "exact");
+    assert!(ids(&first).len() < 81);
+    assert_eq!(end["matched_sessions"], 81);
+    assert_eq!(end["ended_by"], "page_size");
+    assert_eq!(end["complete"], false);
+    assert!(first.iter().all(|r| r.get("cut").is_none()));
+    // At a limit of exactly the sessions that fit, a higher one would return
+    // the same page, so the page size still ended it.
+    let fit = ids(&first).len().to_string();
+    let out = sessidx(
+        &serial,
+        &store.path,
+        &roots,
+        &["search", "fitneedle", "--limit", &fit],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(stream(&out, 0).last().unwrap()["ended_by"], "page_size");
+    let (exact, filled) = search(1 + PAGE - short);
     assert_eq!(exact, PAGE);
     assert_eq!(ids(&filled), ids(&first));
     assert!(filled.iter().all(|r| r.get("cut").is_none()));
@@ -424,10 +436,11 @@ fn a_lookup_cut_to_its_first_line_still_states_its_status() {
     for (args, more) in [
         (
             vec!["grep", "searchneedle", "--session", &path, "--limit", "1"],
-            true,
+            json!(true),
         ),
-        (vec!["show", &path, "--limit", "1"], true),
-        (vec!["search", "short"], false),
+        (vec!["show", &path, "--limit", "1"], json!(true)),
+        // search has no cursor.
+        (vec!["search", "short"], Value::Null),
     ] {
         let out = sessidx(&serial, &store.path, &roots, &args)
             .output()
@@ -436,7 +449,7 @@ fn a_lookup_cut_to_its_first_line_still_states_its_status() {
         let text = String::from_utf8_lossy(&out.stdout);
         let first: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
         assert_eq!(first["type"], "begin", "{args:?}");
-        assert_eq!(first["complete"], !more, "{args:?}");
+        assert_eq!(first["complete"], more.is_null(), "{args:?}");
         assert_eq!(first["more"], more, "{args:?}");
         assert_eq!(first["returned"], 1, "{args:?}");
         assert!(text.len() > text.lines().next().unwrap().len() + 1);

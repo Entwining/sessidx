@@ -54,8 +54,9 @@ enum Command {
         query: String,
         #[command(flatten)]
         filters: Filters,
-        #[command(flatten)]
-        page: Page,
+        /// Maximum sessions, 1-1000; the result also ends within 24 KiB
+        #[arg(long, default_value_t = 20, value_parser = RangedU64ValueParser::<usize>::new().range(1..=1000))]
+        limit: usize,
     },
     /// Regex match over original indexed source ranges; requires narrowing
     Grep {
@@ -149,21 +150,15 @@ struct Cursor {
     scope: String,
     high_water: i64,
     revision: i64,
-    /// grep and show: the last event examined.
+    /// The last event examined.
     after: Option<query::Position>,
-    /// search: how many sessions of the frozen ranking were passed, returned
-    /// or no longer matching, the file IDs of that ranking, and how many
-    /// sessions matched.
-    offset: usize,
-    search_order: Option<Vec<i64>>,
-    search_matched: usize,
     /// show: where the record at `after` resumes in its JSON text, as
     /// `Coverage::within`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     within: Option<usize>,
 }
 
-const CURSOR_VERSION: u8 = 5;
+const CURSOR_VERSION: u8 = 6;
 
 fn scope(db: &rusqlite::Connection, request: &Value) -> Result<String> {
     let mut hash = Sha256::new();
@@ -197,9 +192,6 @@ fn snapshot(
             })?,
             revision,
             after: None,
-            offset: 0,
-            search_order: None,
-            search_matched: 0,
             within: None,
         });
     };
@@ -236,6 +228,16 @@ fn emit(kind: &str, value: Value) -> Result<()> {
     Ok(())
 }
 
+/// Adds the fields of `extra` to the object `record`.
+fn merge(record: &mut Value, extra: &impl Serialize) -> Result<()> {
+    if let (Some(record), Value::Object(extra)) =
+        (record.as_object_mut(), serde_json::to_value(extra)?)
+    {
+        record.extend(extra);
+    }
+    Ok(())
+}
+
 fn complete(refresh: Option<&Refresh>, coverage: &Coverage) -> bool {
     !coverage.incomplete && refresh.is_none_or(|r| !r.stale)
 }
@@ -255,6 +257,9 @@ fn end(
     }
     if let Some(filtered_out) = &coverage.filtered_out {
         record["filtered_out"] = json!(filtered_out);
+    }
+    if let Some(ranked) = &coverage.ranked {
+        merge(&mut record, ranked)?;
     }
     emit("end", record)
 }
@@ -287,10 +292,12 @@ fn finish_page<T: Serialize>(
     cursor: Option<String>,
     unit: &str,
 ) -> Result<i32> {
-    emit(
-        "begin",
-        json!({"complete": complete(Some(refresh), coverage), "stale": refresh.stale, "more": cursor.is_some(), "returned": records.len()}),
-    )?;
+    let mut begin = json!({"complete": complete(Some(refresh), coverage), "stale": refresh.stale, "returned": records.len()});
+    match &coverage.ranked {
+        Some(ranked) => merge(&mut begin, ranked)?,
+        None => begin["more"] = json!(cursor.is_some()),
+    }
+    emit("begin", begin)?;
     finish(kind, records, Some(refresh), coverage, cursor, unit)
 }
 
@@ -308,8 +315,8 @@ fn run(cli: Cli) -> Result<i32> {
         Command::Search {
             query,
             filters,
-            page,
-        } => search(&path, &roots, &query, filters, page),
+            limit,
+        } => search(&path, &roots, &query, filters, limit),
         Command::Grep {
             pattern,
             filters,
@@ -377,78 +384,22 @@ fn refreshed_snapshot(path: &Path, roots: &[Root]) -> Result<(Store, Refresh)> {
     Ok((store, refresh))
 }
 
-fn search(
-    path: &Path,
-    roots: &[Root],
-    query: &str,
-    mut filters: Filters,
-    page: Page,
-) -> Result<i32> {
+fn search(path: &Path, roots: &[Root], query: &str, filters: Filters, limit: usize) -> Result<i32> {
     let (mut store, refresh) = refreshed_snapshot(path, roots)?;
-    let db = &mut store.db;
-    let request = json!(["search_sessions", path, query, filters]);
-    // Only the frozen sessions not yet returned matter to later pages.
-    let mut snapshot = snapshot(db, page.cursor.as_deref(), &request, |c| {
-        let unvisited = c
-            .search_order
-            .as_deref()
-            .and_then(|order| order.get(c.offset..))
-            .unwrap_or_default();
-        Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM index_changes WHERE id>? AND file_id IN (SELECT value FROM json_each(?)))",
-            rusqlite::params![c.revision, serde_json::to_string(unvisited)?],
-            |r| r.get(0),
-        )?)
-    })?;
-    let offset = snapshot.offset;
-    filters.high_water = Some(snapshot.high_water);
-    let remaining: Option<Vec<i64>> = snapshot
-        .search_order
-        .as_ref()
-        .map(|order| order.iter().skip(offset).copied().collect());
-    filters.search_order = remaining.clone();
-    let found = query::search(db, query, &filters, page.limit, sessidx::BUDGET)?;
-    if snapshot.search_order.is_none() {
-        snapshot.search_order = found.order;
-        snapshot.search_matched = found.matched_sessions;
-    }
-    let sessions = found.sessions;
-    let records = sessions.iter().map(|s| s.hits.len()).sum();
-    // A frozen session that stopped matching, as when an append changed its
-    // kind, is passed over rather than read again. Rule: docs/formats.md
-    // `search_page_progress`.
-    let reached = match remaining {
-        None => offset + sessions.len(),
-        Some(remaining) if sessions.len() == found.matched_sessions => offset + remaining.len(),
-        Some(remaining) => {
-            let last = sessions.last().map(|s| s.file_id);
-            offset
-                + remaining
-                    .iter()
-                    .position(|&id| Some(id) == last)
-                    .map_or(remaining.len(), |i| i + 1)
-        }
-    };
-    let more = reached < snapshot.search_matched;
-    // Past the frozen prefix the end stays incomplete without a cursor.
+    let found = query::search(&mut store.db, query, &filters, limit, sessidx::BUDGET)?;
     let coverage = Coverage {
-        incomplete: more,
-        records,
+        incomplete: found.ranked.ended_by.is_some(),
+        records: found.sessions.iter().map(|s| s.hits.len()).sum(),
         filtered_out: found.filtered_out,
+        ranked: Some(found.ranked),
         ..Coverage::default()
     };
-    let cursor = encode(
-        (more && reached < query::SEARCH_PAGE_SESSIONS).then_some(Cursor {
-            offset: reached,
-            ..snapshot
-        }),
-    )?;
     finish_page(
         "session",
-        &sessions,
+        &found.sessions,
         &refresh,
         &coverage,
-        cursor,
+        None,
         "session_hits",
     )
 }

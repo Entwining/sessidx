@@ -68,10 +68,6 @@ pub fn fts_query(query: &str) -> Result<String> {
     Ok(fts_phrases(query)?.join(" AND "))
 }
 
-/// Sessions reachable through search pagination: larger allows deeper paging
-/// and lengthens the cursor by about one integer per session.
-pub const SEARCH_PAGE_SESSIONS: usize = 100;
-
 #[derive(Debug, Serialize)]
 pub struct Session {
     pub agent: String,
@@ -115,13 +111,27 @@ fn ranked_hits<S: serde::Serializer>(hits: &[Hit], serializer: S) -> Result<S::O
 
 pub struct SearchPage {
     pub sessions: Vec<Session>,
-    /// Matching sessions at or below the high-water mark, ranked or not, among
-    /// all sessions or those a frozen order lists.
-    pub matched_sessions: usize,
-    /// The file IDs of the first ranked sessions, which never name another
-    /// transcript, when no order was supplied.
-    pub order: Option<Vec<i64>>,
+    pub ranked: Ranked,
     pub filtered_out: Option<FilteredOut>,
+}
+
+/// How many sessions a search matched, and what returned fewer. Rule:
+/// docs/formats.md `search_matched_sessions`.
+#[derive(Debug, Serialize)]
+pub struct Ranked {
+    /// Sessions the terms and filters match, ranked or not.
+    pub matched_sessions: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_by: Option<EndedBy>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndedBy {
+    /// `--limit` sessions were returned and the next one fits the page too.
+    Limit,
+    /// The 24 KiB page filled first; a higher `--limit` returns the same.
+    PageSize,
 }
 
 /// What the filters of a search that returned no session hid. Rule:
@@ -135,9 +145,8 @@ pub struct FilteredOut {
     pub without: BTreeMap<&'static str, usize>,
 }
 
-/// Ranks matching sessions and returns the first `limit` of them; with a
-/// frozen order in `filters.search_order`, ranks only the transcripts it
-/// lists, in that order. The query stops at `budget`.
+/// Ranks matching sessions and returns the first `limit` of them that fit a
+/// page. The query stops at `budget`.
 pub fn search(
     db: &mut Connection,
     query: &str,
@@ -149,8 +158,7 @@ pub fn search(
     if let Some(mut page) =
         with_deadline(db, deadline, |db| rank(db, query, filters, limit, deadline))?
     {
-        // A later page follows one that returned sessions.
-        if page.sessions.is_empty() && filters.search_order.is_none() {
+        if page.sessions.is_empty() {
             // Out of time, the empty page still answers, without the hint.
             page.filtered_out =
                 with_deadline(db, deadline, |db| filtered_out(db, query, filters))?.flatten();
@@ -176,68 +184,44 @@ fn rank(
     deadline: Instant,
 ) -> Result<SearchPage> {
     let (clause, mut args) = filters.sql(db)?;
-    let frozen = filters
-        .search_order
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()?;
-    let (listed, order) = match &frozen {
-        Some(order) => {
-            args.push(Value::Text(order.clone()));
-            (
-                "AND e.file_id IN (SELECT value FROM json_each(?))",
-                "(SELECT key FROM json_each(?) WHERE value=file_id)",
-            )
-        }
-        None => ("", "0"),
-    };
     args.push(Value::Text(fts_query(query)?));
-    if let Some(order) = &frozen {
-        args.push(Value::Text(order.clone()));
-    }
-    args.push(Value::Integer(limit as i64));
-    args.push(Value::Integer(SEARCH_PAGE_SESSIONS as i64));
+    // One session past the limit tells whether a higher limit returns more.
+    args.push(Value::Integer(limit as i64 + 1));
     // Materialize FTS scores before grouping: bm25 requires the original FTS cursor.
-    // The final join starts from the ranked hits. Rules: docs/formats.md
-    // `search_hit_lookup` and `cursor_search_order`.
+    // The final join starts from the ranked hits. Rule: docs/formats.md
+    // `search_hit_lookup`.
     let sql = format!(
         "WITH matches AS MATERIALIZED (
           SELECT e.file_id,e.id,e.ts,bm25(fts) AS score
           FROM event_rows e JOIN sessions s ON s.file_id=e.file_id
-          JOIN fts ON fts.rowid=e.id WHERE {clause} {listed} AND fts MATCH ?
+          JOIN fts ON fts.rowid=e.id WHERE {clause} AND fts MATCH ?
             AND NOT {IN_FLIGHT_LOOKUP}
         ), all_heads AS MATERIALIZED (
-          SELECT file_id,min(score) AS score,max(ts) AS ts,count(*) AS n,{order} AS position
+          SELECT file_id,min(score) AS score,max(ts) AS ts,count(*) AS n
           FROM matches GROUP BY file_id
         ), heads AS MATERIALIZED (
-          SELECT * FROM all_heads ORDER BY position,score,ts DESC,file_id LIMIT ?
+          SELECT * FROM all_heads ORDER BY score,ts DESC,file_id LIMIT ?
         ), ranked AS (
           SELECT m.id,row_number() OVER (
             PARTITION BY m.file_id ORDER BY m.score,m.ts DESC,m.id DESC
           ) AS n FROM matches m JOIN heads h USING(file_id)
         )
         SELECT {COLUMNS},h.n,(SELECT count(*) FROM all_heads),
-          (SELECT json_group_array(file_id)
-            FROM (SELECT file_id FROM all_heads ORDER BY score,ts DESC,file_id LIMIT ?)),
           coalesce(t.text,''),coalesce(t.truncated,0),s.session_kind,s.parent_id,s.cwd,s.started_at
         FROM ranked r CROSS JOIN event_rows e ON e.id=r.id CROSS JOIN sessions s ON s.file_id=e.file_id
         LEFT JOIN event_texts t ON t.event_id=e.id JOIN heads h ON h.file_id=e.file_id
-        WHERE r.n<=3 ORDER BY h.position,h.score,h.ts DESC,h.file_id,r.n"
+        WHERE r.n<=3 ORDER BY h.score,h.ts DESC,h.file_id,r.n"
     );
     let mut stmt = db.prepare(&sql)?;
     let mut matched_sessions = 0;
-    let mut order = None;
     let mut sessions: Vec<Session> = Vec::new();
     let mut rows = stmt.query(params_from_iter(args))?;
     while let Some(r) = rows.next()? {
         matched_sessions = r.get(13)?;
-        if order.is_none() {
-            order = Some(r.get::<_, String>(14)?);
-        }
         let mut hit = hit(r)?;
         hit.body = Body::Text {
-            text: r.get(15)?,
-            truncated: r.get(16)?,
+            text: r.get(14)?,
+            truncated: r.get(15)?,
         };
         let file_id = hit.position.0;
         match sessions.last_mut() {
@@ -245,11 +229,11 @@ fn rank(
             _ => sessions.push(Session {
                 agent: hit.agent.clone(),
                 session_id: hit.session_id.clone(),
-                session_kind: r.get(17)?,
-                parent_id: r.get(18)?,
+                session_kind: r.get(16)?,
+                parent_id: r.get(17)?,
                 path: hit.path.clone(),
-                cwd: r.get(19)?,
-                started_at: r.get(20)?,
+                cwd: r.get(18)?,
+                started_at: r.get(19)?,
                 matched_hits: r.get(12)?,
                 hits: vec![hit],
                 cut: Vec::new(),
@@ -259,12 +243,17 @@ fn rank(
     }
     excerpt(db, &fts_phrases(query)?, &mut sessions, deadline)?;
     paginate(&mut sessions);
+    let ended_by = if sessions.len() > limit {
+        sessions.truncate(limit);
+        Some(EndedBy::Limit)
+    } else {
+        (sessions.len() < matched_sessions).then_some(EndedBy::PageSize)
+    };
     Ok(SearchPage {
         sessions,
-        matched_sessions,
-        order: match order {
-            Some(order) if frozen.is_none() => Some(serde_json::from_str(&order)?),
-            _ => None,
+        ranked: Ranked {
+            matched_sessions,
+            ended_by,
         },
         filtered_out: None,
     })
@@ -311,9 +300,10 @@ fn filtered_out(db: &Connection, query: &str, filters: &Filters) -> Result<Optio
 }
 
 /// Keeps the sessions that fit a page; a session that does not fit after
-/// others starts the next page. Excerpts keep a session's line to a few KiB, so
-/// one that fills a page alone, which only a session field the log supplies,
-/// such as a `cwd` of kilobytes, could make, is kept whole rather than cut.
+/// others is left out with those ranked below it. Excerpts keep a session's
+/// line to a few KiB, so one that fills a page alone, which only a session
+/// field the log supplies, such as a `cwd` of kilobytes, could make, is kept
+/// whole rather than cut.
 fn paginate(sessions: &mut Vec<Session>) {
     let mut used = 0;
     let fitting = sessions

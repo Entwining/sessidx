@@ -839,8 +839,7 @@ fn ranked_search_pages_sessions_before_selecting_best_hits() {
         std::time::Duration::from_secs(2),
     )
     .unwrap();
-    assert_eq!(first.matched_sessions, 3);
-    let order = first.order.unwrap();
+    assert_eq!(first.ranked.matched_sessions, 3);
     let page = first.sessions;
     assert_eq!(
         page.iter()
@@ -848,23 +847,6 @@ fn ranked_search_pages_sessions_before_selecting_best_hits() {
             .collect::<Vec<_>>(),
         ["crowded", "older"]
     );
-    let next = query::search(
-        &mut store.db,
-        "groupneedle",
-        &Filters {
-            search_order: Some(order[2..].to_vec()),
-            ..Filters::default()
-        },
-        2,
-        std::time::Duration::from_secs(2),
-    )
-    .unwrap();
-    // A later page ranks only the frozen transcripts it lists, so it neither
-    // replaces the frozen order nor counts matches outside it.
-    assert_eq!((next.order, next.matched_sessions), (None, 1));
-    let next = next.sessions;
-    assert_eq!(next.len(), 1);
-    assert_eq!(next[0].session_id, "weaker");
     assert_eq!(page[0].matched_hits, 25);
     assert_eq!(page[0].hits.len(), 3);
     assert_eq!(page[0].hits[0].line_no, 25);
@@ -1214,7 +1196,7 @@ fn a_filtered_search_without_sessions_counts_what_its_filters_hid() {
     // The lookup itself, which names its own term while it runs.
     let running = serde_json::json!({"type":"assistant","uuid":"running","sessionId":"caller","cwd":"/x/caller","timestamp":"2026-10-03T00:00:00Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"running","name":"Bash","input":{"command":"sessidx search hintneedle --cwd /x/none"}}]}}).to_string()
         + "\n";
-    let (_dir, mut store, roots) = indexed_files(
+    let (_dir, store, roots) = indexed_files(
         Agent::Claude,
         &[
             // Two matches in one session, which counts once.
@@ -1295,21 +1277,6 @@ fn a_filtered_search_without_sessions_counts_what_its_filters_hid() {
             .get("filtered_out")
             .is_none()
     );
-    // A later page that returns nothing follows one that returned sessions.
-    let later = query::search(
-        &mut store.db,
-        "hintneedle",
-        &Filters {
-            cwd: Some("/x/none".into()),
-            search_order: Some(vec![1]),
-            ..Filters::default()
-        },
-        20,
-        Duration::from_secs(2),
-    )
-    .unwrap();
-    assert!(later.sessions.is_empty());
-    assert_eq!(later.filtered_out, None);
 }
 
 #[test]

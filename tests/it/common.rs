@@ -69,8 +69,15 @@ pub fn stream(out: &Output, exit: i32) -> Vec<Value> {
         assert_eq!(begin["type"], "begin", "{begin}");
         assert_eq!(begin["complete"], end["complete"]);
         assert_eq!(begin["stale"], end["stale"]);
-        assert_eq!(begin["more"], !end["next"].is_null());
         assert_eq!(begin["returned"], end["searched"]["returned"]);
+        if end["searched"]["unit"] == "session_hits" {
+            assert!(begin.get("more").is_none());
+            assert_eq!(end.get("next"), Some(&Value::Null));
+            assert_eq!(begin["matched_sessions"], end["matched_sessions"]);
+            assert_eq!(begin.get("ended_by"), end.get("ended_by"));
+        } else {
+            assert_eq!(begin["more"], !end["next"].is_null());
+        }
     }
     assert!(records.iter().all(|v| v["type"] != "begin"));
     assert!(records.iter().all(|v| v["type"].is_string()));
@@ -99,6 +106,12 @@ pub fn stream(out: &Output, exit: i32) -> Vec<Value> {
             assert_eq!(searched["records"], returned)
         }
         Some("source_records") => assert_eq!(searched["records"], records[0]["records"]),
+        Some("session_hits") => {
+            let hits: usize = (records.iter().filter(|v| v["type"] == "session"))
+                .map(|v| v["hits"].as_array().unwrap().len())
+                .sum();
+            assert_eq!(searched["records"], hits);
+        }
         Some("source_ranges") => {
             assert!(searched["records"].as_u64().unwrap() >= returned);
             if returned > end["unavailable_ranges"].as_u64().unwrap() {

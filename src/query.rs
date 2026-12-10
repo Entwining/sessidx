@@ -18,7 +18,7 @@ use jiff::{
 };
 pub use page::{Body, CURSOR_MISMATCH, Coverage, Cut, Hit, Position};
 use rusqlite::{Connection, types::Value};
-pub use search::{EXCERPT_BYTES, SEARCH_PAGE_SESSIONS, SearchPage, Session, fts_query, search};
+pub use search::{EXCERPT_BYTES, SearchPage, Session, fts_query, search};
 use serde::Serialize;
 pub use show::{show, show_messages_snapshot, show_snapshot};
 use std::time::Instant;
@@ -61,11 +61,6 @@ pub struct Filters {
     #[arg(skip)]
     #[serde(skip)]
     pub high_water: Option<i64>,
-    /// The transcripts of the frozen search ranking that a later page shows,
-    /// in ranked order.
-    #[arg(skip)]
-    #[serde(skip)]
-    pub search_order: Option<Vec<i64>>,
 }
 
 impl Filters {

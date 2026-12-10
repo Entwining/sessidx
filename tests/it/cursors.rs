@@ -1,10 +1,6 @@
 use crate::common::{indexed_files, serial, sessidx, stream, three_agents};
 use serde_json::json;
-use sessidx::{
-    discovery::Root,
-    model::{Agent, name},
-    store::Store,
-};
+use sessidx::model::Agent;
 use std::fs;
 
 #[test]
@@ -46,8 +42,28 @@ fn cli_streams_end_coverage_and_query_bound_cursors() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["complete"], true);
     assert!(rows[0]["next"].is_null());
+    assert_eq!(rows[0]["matched_sessions"], 0);
+    // search has no cursor: its end counts the sessions it matched and names
+    // what returned fewer. Rule: docs/formats.md `search_matched_sessions`.
+    for (limit, returned, ended_by) in [("3", 3, None), ("1", 1, Some("limit"))] {
+        let rows = stream(
+            &sessidx(
+                &serial,
+                &store.path,
+                &roots,
+                &["search", "sharedneedle", "--limit", limit],
+            )
+            .output()
+            .unwrap(),
+            0,
+        );
+        let end = rows.last().unwrap();
+        assert_eq!(rows.len() - 1, returned);
+        assert_eq!(end["matched_sessions"], 3);
+        assert_eq!(end.get("ended_by"), ended_by.map(|e| json!(e)).as_ref());
+        assert_eq!(end["complete"], ended_by.is_none());
+    }
     for args in [
-        vec!["search", "sharedneedle"],
         vec!["grep", "sharedneedle", "--agent", "claude"],
         vec!["show", "claude-session"],
     ] {
@@ -69,18 +85,8 @@ fn cli_streams_end_coverage_and_query_bound_cursors() {
                 .unwrap(),
             0,
         );
-        let reference = if args[0] == "search" {
-            &page[0]["hits"][0]["ref"]
-        } else {
-            &page[0]["ref"]
-        };
-        let previous = if args[0] == "search" {
-            &rows[0]["hits"][0]["ref"]
-        } else {
-            &rows[0]["ref"]
-        };
-        assert_ne!(reference, previous);
-        if args[0] != "show" {
+        assert_ne!(page[0]["ref"], rows[0]["ref"]);
+        if args[0] == "grep" {
             second[1] = "changedneedle";
             stream(
                 &sessidx(&serial, &store.path, &roots, &second)
@@ -103,11 +109,10 @@ fn cli_streams_end_coverage_and_query_bound_cursors() {
         2,
     );
     let mut final_cursor = String::new();
-    for verb in ["search", "grep", "show"] {
+    for verb in ["grep", "show"] {
         let mut args = match verb {
             "show" => vec!["show", "claude-session"],
-            "grep" => vec!["grep", "sharedneedle", "--agent", "claude"],
-            _ => vec!["search", "sharedneedle"],
+            _ => vec!["grep", "sharedneedle", "--agent", "claude"],
         };
         args.extend(["--limit", "1"]);
         let first = stream(
@@ -125,29 +130,10 @@ fn cli_streams_end_coverage_and_query_bound_cursors() {
                 .unwrap(),
             0,
         );
-        let root = if verb == "search" {
-            roots
-                .iter()
-                .find(|r| name(r.agent) == expected[0]["agent"])
-                .unwrap()
-        } else {
-            &roots[0]
-        };
-        let id = format!("added-{verb}");
-        let record = match root.agent {
-            Agent::Claude => {
-                json!({"type":"user","uuid":id,"sessionId":"claude-session","timestamp":"2030-01-01T00:00:00Z","message":{"role":"user","content":"sharedneedle"}})
-            }
-            Agent::Codex => {
-                json!({"type":"response_item","timestamp":"2030-01-01T00:00:00Z","payload":{"type":"message","id":id,"role":"user","content":[{"type":"input_text","text":"sharedneedle"}]}})
-            }
-            Agent::Pi => {
-                json!({"type":"message","id":id,"timestamp":"2030-01-01T00:00:00Z","message":{"role":"user","content":"sharedneedle"}})
-            }
-        };
-        let mut data = fs::read_to_string(&root.path).unwrap();
+        let record = json!({"type":"user","uuid":format!("added-{verb}"),"sessionId":"claude-session","timestamp":"2030-01-01T00:00:00Z","message":{"role":"user","content":"sharedneedle"}});
+        let mut data = fs::read_to_string(&roots[0].path).unwrap();
         data.push_str(&format!("{record}\n"));
-        fs::write(&root.path, data).unwrap();
+        fs::write(&roots[0].path, data).unwrap();
         let appended = stream(
             &sessidx(&serial, &store.path, &roots, &args)
                 .output()
@@ -185,15 +171,18 @@ fn cli_streams_end_coverage_and_query_bound_cursors() {
             .unwrap()
             .contains("restart without --cursor")
     );
+    let grep = [
+        "grep",
+        "sharedneedle",
+        "--since",
+        "2000-01-01",
+        "--limit",
+        "1",
+    ];
     let fresh = stream(
-        &sessidx(
-            &serial,
-            &store.path,
-            &roots,
-            &["search", "sharedneedle", "--limit", "1"],
-        )
-        .output()
-        .unwrap(),
+        &sessidx(&serial, &store.path, &roots, &grep)
+            .output()
+            .unwrap(),
         0,
     );
     let cursor = fresh.last().unwrap()["next"].as_str().unwrap();
@@ -208,7 +197,7 @@ fn cli_streams_end_coverage_and_query_bound_cursors() {
             &serial,
             &store.path,
             &roots,
-            &["search", "sharedneedle", "--limit", "1", "--cursor", cursor],
+            &[&grep[..], &["--cursor", cursor]].concat(),
         )
         .output()
         .unwrap(),
@@ -223,173 +212,36 @@ fn cli_streams_end_coverage_and_query_bound_cursors() {
 }
 
 #[test]
-fn search_pagination_is_bounded_by_a_frozen_session_prefix() {
-    let serial = serial();
-    let dir = tempfile::tempdir().unwrap();
-    let logs = dir.path().join("logs");
-    fs::create_dir(&logs).unwrap();
-    let reachable = sessidx::query::SEARCH_PAGE_SESSIONS;
-    for i in 0..2 * reachable {
-        fs::write(
-            logs.join(format!("bound-{i:04}.jsonl")),
-            format!("{}\n", json!({"type":"message","id":format!("m-{i}"),"message":{"role":"user","content":"boundneedle"}})),
-        )
-        .unwrap();
-    }
-    let store = Store::open(&dir.path().join("index.db")).unwrap();
-    let roots = [Root {
-        agent: Agent::Pi,
-        path: logs,
-    }];
-    let half = (reachable / 2).to_string();
-    let mut sessions = std::collections::HashSet::new();
-    let mut cursor: Option<String> = None;
-    let mut pages = 0;
-    let end = loop {
-        pages += 1;
-        assert!(
-            sessions.len() <= reachable && pages <= reachable,
-            "search does not stop"
-        );
-        let mut args = vec!["search", "boundneedle", "--limit", &half];
-        args.extend(cursor.iter().flat_map(|c| ["--cursor", c.as_str()]));
-        let page = stream(
-            &sessidx(&serial, &store.path, &roots, &args)
-                .output()
-                .unwrap(),
-            0,
-        );
-        sessions.extend(
-            page.iter()
-                .filter(|r| r["type"] == "session")
-                .map(|r| r["session_id"].clone()),
-        );
-        let end = page.last().unwrap().clone();
-        match end["next"].as_str() {
-            // The cursor carries one integer per reachable session, never one per match.
-            Some(next) => {
-                assert!(next.len() < 16 * reachable, "{} bytes", next.len());
-                cursor = Some(next.to_owned());
-            }
-            None => break end,
-        }
-    };
-    assert_eq!(end["complete"], false);
-    assert_eq!(sessions.len(), reachable);
-}
-
-#[test]
-fn search_cursor_freezes_order_when_append_changes_fts_statistics() {
-    let serial = serial();
-    let (dir, store, mut roots) = three_agents();
-    for (name, text, year) in [
-        ("rank-a", "alpha alpha alpha alpha beta", 2030),
-        ("rank-b", "alpha beta beta beta beta", 2029),
-    ] {
-        let path = dir.path().join(format!("{name}.jsonl"));
-        fs::write(&path, format!("{}\n", json!({"type":"message","id":name,"timestamp":format!("{year}-01-01T00:00:00Z"),"message":{"role":"user","content":text}}))).unwrap();
-        roots.push(Root {
-            agent: Agent::Pi,
-            path,
-        });
-    }
-    let first = stream(
-        &sessidx(
-            &serial,
-            &store.path,
-            &roots,
-            &["search", "alpha beta", "--limit", "1"],
-        )
-        .output()
-        .unwrap(),
-        0,
-    );
-    assert_eq!(first[0]["session_id"], "rank-a");
-    let cursor = first.last().unwrap()["next"].as_str().unwrap();
-    let mut data = fs::read_to_string(&roots[0].path).unwrap();
-    for i in 0..100 {
-        data.push_str(&format!("{}\n",json!({"type":"user","uuid":format!("idf-{i}"),"sessionId":"claude-session","message":{"role":"user","content":"alpha"}})));
-    }
-    fs::write(&roots[0].path, data).unwrap();
-    let second = stream(
-        &sessidx(
-            &serial,
-            &store.path,
-            &roots,
-            &["search", "alpha beta", "--limit", "1", "--cursor", cursor],
-        )
-        .output()
-        .unwrap(),
-        0,
-    );
-    assert_eq!(second[0]["session_id"], "rank-b");
-    let fresh = stream(
-        &sessidx(
-            &serial,
-            &store.path,
-            &roots,
-            &["search", "alpha beta", "--limit", "1"],
-        )
-        .output()
-        .unwrap(),
-        0,
-    );
-    assert_eq!(fresh[0]["session_id"], "rank-b");
-    let newer = dir.path().join("newer.jsonl");
-    fs::write(&newer,"{\"type\":\"message\",\"id\":\"newer\",\"message\":{\"role\":\"user\",\"content\":\"ordinary\"}}\n").unwrap();
-    roots.push(Root {
-        agent: Agent::Pi,
-        path: newer.clone(),
-    });
-    stream(
-        &sessidx(&serial, &store.path, &roots, &["index"])
-            .output()
-            .unwrap(),
-        0,
-    );
-    fs::write(newer,"{\"type\":\"message\",\"id\":\"replaced-newer\",\"message\":{\"role\":\"user\",\"content\":\"different\"}}\n").unwrap();
-    let valid = stream(
-        &sessidx(
-            &serial,
-            &store.path,
-            &roots,
-            &["search", "alpha beta", "--limit", "1", "--cursor", cursor],
-        )
-        .output()
-        .unwrap(),
-        0,
-    );
-    assert_eq!(valid[0]["session_id"], "rank-b");
-}
-
-#[test]
 fn garbage_and_edited_cursor_fields_are_rejected() {
     let serial = serial();
     let (_dir, store, roots) = three_agents();
-    let search = |cursor: &str, exit| {
+    let grep = [
+        "grep",
+        "sharedneedle",
+        "--since",
+        "2000-01-01",
+        "--limit",
+        "1",
+    ];
+    let resume = |cursor: &str, exit| {
         let out = sessidx(
             &serial,
             &store.path,
             &roots,
-            &["search", "sharedneedle", "--limit", "1", "--cursor", cursor],
+            &[&grep[..], &["--cursor", cursor]].concat(),
         )
         .output()
         .unwrap();
         stream(&out, exit)
     };
     let first = stream(
-        &sessidx(
-            &serial,
-            &store.path,
-            &roots,
-            &["search", "sharedneedle", "--limit", "1"],
-        )
-        .output()
-        .unwrap(),
+        &sessidx(&serial, &store.path, &roots, &grep)
+            .output()
+            .unwrap(),
         0,
     );
     let cursor = first.last().unwrap()["next"].as_str().unwrap();
-    let garbage = search("not-a-cursor", 2);
+    let garbage = resume("not-a-cursor", 2);
     assert!(
         garbage[0]["error"]
             .as_str()
@@ -397,11 +249,10 @@ fn garbage_and_edited_cursor_fields_are_rejected() {
             .contains("invalid cursor")
     );
     let original: serde_json::Value = serde_json::from_str(cursor).unwrap();
-    search(&original.to_string(), 0);
+    resume(&original.to_string(), 0);
     let revision = original["revision"].as_i64().unwrap();
     for (field, value) in [
         ("version", json!(3)),
-        ("offset", json!(-1)),
         ("after", json!([-1, 0, 0])),
         ("position", json!(0)),
         ("high_water", json!(-1)),
@@ -411,7 +262,7 @@ fn garbage_and_edited_cursor_fields_are_rejected() {
         let label = format!("{field}={value}");
         let mut edited = original.clone();
         edited[field] = value;
-        let rows = search(&edited.to_string(), 2);
+        let rows = resume(&edited.to_string(), 2);
         assert!(
             rows[0]["error"]
                 .as_str()
@@ -466,87 +317,4 @@ fn cursors_survive_changes_to_files_they_already_read() {
         &[&grep[..], &["1", "--cursor", &cursor]].concat(),
         2
     )));
-
-    // A search cursor names the transcripts of its frozen ranking.
-    for session in ["a", "c"] {
-        fs::write(root.join(format!("{session}.jsonl")), line(session)).unwrap();
-    }
-    let search = ["search", "pageneedle", "--limit", "1"];
-    let first = run(&search, 0);
-    let cursor = first.last().unwrap()["next"].as_str().unwrap().to_owned();
-    let shown = first[0]["path"].as_str().unwrap().to_owned();
-    fs::remove_file(&shown).unwrap();
-    let second = run(&[&search[..], &["--cursor", &cursor]].concat(), 0);
-    let cursor = second.last().unwrap()["next"].as_str().unwrap().to_owned();
-    let unread = ["a", "b", "c"]
-        .map(|s| root.join(format!("{s}.jsonl")))
-        .into_iter()
-        .find(|p| p.to_str() != Some(&shown) && p.to_str() != second[0]["path"].as_str())
-        .unwrap();
-    fs::remove_file(unread).unwrap();
-    assert!(refused(&run(
-        &[&search[..], &["--cursor", &cursor]].concat(),
-        2
-    )));
-}
-
-#[test]
-fn search_pages_pass_over_frozen_sessions_that_stopped_matching() {
-    let serial = serial();
-    let line = |session: &str, day: u32| {
-        format!(
-            "{}\n",
-            json!({"type":"user","uuid":format!("{session}-1"),"sessionId":session,"timestamp":format!("2026-10-0{day}T00:00:00Z"),"message":{"role":"user","content":"pageneedle"}})
-        )
-    };
-    let sessions: Vec<(String, String)> = (1..=5)
-        .map(|day| (format!("s{day}"), line(&format!("s{day}"), day)))
-        .collect();
-    let named: Vec<(&str, &str)> = sessions
-        .iter()
-        .map(|(s, l)| (s.as_str(), l.as_str()))
-        .collect();
-    let (_dir, store, roots) = indexed_files(Agent::Claude, &named);
-    let page = |cursor: Option<&str>| {
-        let mut args = vec![
-            "search",
-            "pageneedle",
-            "--session-kind",
-            "unknown",
-            "--limit",
-            "1",
-        ];
-        args.extend(cursor.iter().flat_map(|c| ["--cursor", c]));
-        let rows = stream(
-            &sessidx(&serial, &store.path, &roots, &args)
-                .output()
-                .unwrap(),
-            0,
-        );
-        let ids: Vec<String> = rows
-            .iter()
-            .filter(|r| r["type"] == "session")
-            .map(|r| r["session_id"].as_str().unwrap().to_owned())
-            .collect();
-        (ids, rows.last().unwrap().clone())
-    };
-    let (first, mut end) = page(None);
-    let mut pages = vec![first];
-    // s4, next in the frozen order, and s1, the last, become main sessions.
-    for (session, day) in [("s4", 4), ("s1", 1)] {
-        let path = roots[0].path.join(format!("{session}.jsonl"));
-        let mut text = fs::read_to_string(&path).unwrap();
-        text.push_str(&format!("{}\n", json!({"type":"user","uuid":format!("{session}-2"),"sessionId":session,"isSidechain":false,"timestamp":format!("2026-10-0{day}T00:00:01Z"),"message":{"role":"user","content":"later"}})));
-        fs::write(&path, text).unwrap();
-    }
-    while let Some(cursor) = end["next"].as_str().map(str::to_owned) {
-        assert!(pages.len() < 6, "search does not advance: {pages:?}");
-        let (ids, next) = page(Some(&cursor));
-        pages.push(ids);
-        end = next;
-    }
-    // A partial page resumes after the session it returned; a page that
-    // returns every remaining match is the last.
-    assert_eq!(pages, [["s5"], ["s3"], ["s2"]]);
-    assert_eq!(end["complete"], true);
 }

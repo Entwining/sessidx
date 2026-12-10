@@ -1,4 +1,4 @@
-use super::search::FilteredOut;
+use super::search::{FilteredOut, Ranked};
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value as Json;
@@ -117,6 +117,9 @@ pub struct Coverage {
     pub bytes: u64,
     /// search: what the filters of a page without sessions hid.
     pub filtered_out: Option<FilteredOut>,
+    /// search, which has no cursor: the sessions it matched and what returned
+    /// fewer.
+    pub ranked: Option<Ranked>,
 }
 
 /// Data lines per page, in bytes. Rule: docs/formats.md `display_page`.
