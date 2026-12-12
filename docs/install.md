@@ -24,7 +24,7 @@ Build the index once:
 sessidx index
 ```
 
-It reads `~/.claude/projects`, `~/.codex/sessions`, `~/.codex/archived_sessions`, and `~/.pi/agent/sessions`. A long history takes several minutes. An interrupted build resumes from the files it finished.
+It reads `~/.claude/projects`, `~/.codex/sessions`, `~/.codex/archived_sessions`, and `~/.pi/agent/sessions`, and, when a shell hook writes one, the log of [commands you type](cli.md#typed-commands) at `~/.local/state/zsh/commands.tsv`; pass a log elsewhere with `--root shell=PATH` and a `--root` for each session directory, because `--root` replaces every default. A long history takes several minutes. An interrupted build resumes from the files it finished.
 
 Each query first indexes new and changed logs within a two-second budget. Nothing runs in the background. Before the first build finishes, two seconds per query cannot cover a long history, so results stay incomplete.
 

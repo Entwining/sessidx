@@ -28,7 +28,14 @@
 //! budget ran out of it, so its command is kept and timed. A refresh that
 //! spends its own budget first, as when another process writes session logs,
 //! can make a refused invocation look like one that ran out; `exit_2` then
-//! shows it.
+//! shows it. Every binary reads only the roots that all of them accept,
+//! because a binary from before a source existed, such as the `shell` log,
+//! rejects its `--root` even when the path is absent; the header's
+//! `sources_left_out` names what a comparison left out, which the candidate
+//! measured alone or against a baseline that reads it covers. The candidate
+//! must accept every root, so a malformed `--root` fails the run before the
+//! report starts, and a candidate older than a default source, as when the
+//! binaries are swapped, needs `--root` for each other source.
 //!
 //! Each verb times up to 32 commands, each `--runs` times per binary, the
 //! binaries alternating so that drift falls on both. A percentile pooled over
@@ -45,8 +52,8 @@
 //! The JSON Lines report never holds a command's text, a path, or a session ID,
 //! so it can be pasted into a pull request:
 //!
-//! - `header`: the machine, the run's settings, and each binary's version and
-//!   SHA-256.
+//! - `header`: the machine, the run's settings, the sources left out, and each
+//!   binary's version and SHA-256.
 //! - `build` per binary: transcripts, records, database bytes, and the wall
 //!   seconds and peak RSS of one full build. The transcripts and records differ
 //!   between the binaries only by what was written in between, unless one
@@ -54,7 +61,8 @@
 //!   against the targets, not against each other: the second build runs on a
 //!   page cache the first warmed, and peak RSS counts resident file pages, so
 //!   the same binary's can differ widely between two builds. Swap `--candidate`
-//!   and `--baseline` to see the order's effect.
+//!   and `--baseline` to see the order's effect. Records include the lines of
+//!   a shell log.
 //! - `workload` per verb: the commands timed, one per transcript; the
 //!   transcripts and invocations recorded in the window, of which `unreplayable`
 //!   invocations cannot be replayed faithfully; and how many commands each
@@ -137,8 +145,8 @@ struct Args {
     /// Take commands recorded before this UTC date or RFC 3339 timestamp, such as a window a change was not tuned on
     #[arg(long, value_name = "TIME", value_parser = sessidx::query::date)]
     until: Option<Timestamp>,
-    /// Session root to index instead of the defaults; repeat for each root
-    #[arg(long = "root", value_name = "AGENT=PATH")]
+    /// Root to index instead of the defaults, as `sessidx --root` takes it; repeat for each root
+    #[arg(long = "root", value_name = "SOURCE=PATH")]
     roots: Vec<String>,
 }
 
@@ -166,7 +174,6 @@ fn main() -> Result<()> {
     let transcript = synthetic.join("measure.jsonl");
     let mut appended = 0;
     append(&transcript, &mut appended, 1)?;
-    let roots = roots(&args.roots, &synthetic)?;
 
     let mut binaries = vec![Binary {
         name: "candidate",
@@ -180,8 +187,9 @@ fn main() -> Result<()> {
             db: args.scratch.join("baseline.db"),
         });
     }
+    let (roots, left_out) = shared_roots(&binaries, roots(&args.roots, &synthetic)?)?;
     let started = Instant::now();
-    emit(header(&args, &binaries)?);
+    emit(header(&args, &binaries, &left_out)?);
 
     for b in &binaries {
         emit(build(b, &roots)?);
@@ -273,7 +281,7 @@ fn roots(given: &[String], synthetic: &Path) -> Result<Vec<String>> {
         let home = std::env::home_dir().context("home directory unknown")?;
         sessidx::discovery::defaults(&home)
             .into_iter()
-            .map(|r| format!("{}={}", sessidx::model::name(r.agent), r.path.display()))
+            .map(|r| format!("{}={}", sessidx::model::name(r.source), r.path.display()))
             .collect()
     } else {
         given.to_vec()
@@ -282,7 +290,42 @@ fn roots(given: &[String], synthetic: &Path) -> Result<Vec<String>> {
     Ok(roots)
 }
 
-fn header(args: &Args, binaries: &[Binary]) -> Result<Value> {
+/// The roots every binary accepts, and the sources of the others. The
+/// candidate, the first binary, must accept every root, so a malformed one
+/// fails the run instead of being left out.
+fn shared_roots(binaries: &[Binary], roots: Vec<String>) -> Result<(Vec<String>, Vec<String>)> {
+    let probe = |b: &Binary, root: &str| {
+        command(&b.path)
+            .args(["--root", root, "--version"])
+            .output()
+    };
+    let (candidate, others) = binaries.split_first().context("no binary")?;
+    for root in &roots {
+        let out = probe(candidate, root)?;
+        ensure!(
+            out.status.success(),
+            "the candidate rejects --root {root}: {}",
+            String::from_utf8_lossy(&out.stdout).trim()
+        );
+    }
+    let mut shared = Vec::new();
+    let mut left_out = Vec::new();
+    'roots: for root in roots {
+        for b in others {
+            if !probe(b, &root)?.status.success() {
+                let (source, _) = root.split_once('=').context("the candidate accepted it")?;
+                if !left_out.iter().any(|s| s == source) {
+                    left_out.push(source.to_owned());
+                }
+                continue 'roots;
+            }
+        }
+        shared.push(root);
+    }
+    Ok((shared, left_out))
+}
+
+fn header(args: &Args, binaries: &[Binary], left_out: &[String]) -> Result<Value> {
     let mut identities = serde_json::Map::new();
     for b in binaries {
         identities.insert(
@@ -306,6 +349,7 @@ fn header(args: &Args, binaries: &[Binary]) -> Result<Value> {
         "until": args.until,
         "runs": args.runs,
         "appended_per_pair": APPENDED,
+        "sources_left_out": left_out,
     }))
 }
 
@@ -389,7 +433,7 @@ fn build(binary: &Binary, roots: &[String]) -> Result<Value> {
     Ok(json!({
         "type": "build",
         "binary": binary.name,
-        "transcripts": doctor["files"],
+        "transcripts": doctor["sessions"],
         "records": doctor["records"],
         "database_bytes": fs::metadata(&binary.db)?.len(),
         "seconds": wall,
@@ -574,6 +618,63 @@ mod tests {
             recovery(&end(json!("deadline exceeded"), Value::Null)),
             None
         );
+    }
+
+    #[test]
+    fn a_binary_that_rejects_a_source_leaves_its_roots_out_for_every_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = |name: &'static str, script: &str| {
+            let path = dir.path().join(name);
+            fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            Binary {
+                name,
+                path,
+                db: "unused.db".into(),
+            }
+        };
+        // Older binaries reject an unknown source while parsing arguments.
+        let old = binary("baseline", r#"case "$2" in shell=*) exit 2;; esac"#);
+        let new = binary("candidate", "exit 0");
+        let roots = || vec!["claude=/c".to_owned(), "shell=/s".to_owned()];
+        assert_eq!(
+            shared_roots(&[new, old], roots()).unwrap(),
+            (vec!["claude=/c".to_owned()], vec!["shell".to_owned()])
+        );
+        let new = binary("candidate", "exit 0");
+        assert_eq!(shared_roots(&[new], roots()).unwrap(), (roots(), vec![]));
+        // A root the candidate rejects is malformed, not a source to leave out.
+        for malformed in ["/s", "bogus=/s"] {
+            let new = binary(
+                "candidate",
+                r#"case "$2" in shell=*) exit 0;; esac; exit 2"#,
+            );
+            let old = binary("baseline", "exit 2");
+            assert!(shared_roots(&[new, old], vec![malformed.to_owned()]).is_err());
+        }
+    }
+
+    #[test]
+    fn the_candidate_rejects_an_empty_root_path_before_the_report() {
+        // Cargo builds the binary beside the tests that need it, but names it
+        // only to integration tests.
+        let exe = std::env::current_exe().unwrap();
+        let path = exe
+            .ancestors()
+            .map(|dir| dir.join("sessidx"))
+            .find(|path| path.is_file())
+            .expect("build the sessidx binary, as cargo test does");
+        let candidate = Binary {
+            name: "candidate",
+            path,
+            db: "unused.db".into(),
+        };
+        // An unset variable expanded into the flag.
+        let error = shared_roots(&[candidate], vec!["shell=".to_owned()])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("PATH in SOURCE=PATH is empty"), "{error}");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use crate::common::{indexed, indexed_files, serial, sessidx, snapshot, stream};
 use sessidx::{
     discovery::Root,
-    model::Agent,
+    model::{Agent, Source},
     query::{self, Filters},
     store::Store,
 };
@@ -15,7 +15,7 @@ fn incremental_append_truncate_replace_equals_rebuild_and_exact_pointers() {
     let path = root.join("s.jsonl");
     let fixture = include_str!("../fixtures/codex.jsonl");
     let roots = [Root {
-        agent: Agent::Codex,
+        source: Source::Codex,
         path: root,
     }];
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
@@ -98,7 +98,7 @@ fn same_size_rewrite_with_preserved_mtime_equals_clean_rebuild() {
     );
     fs::write(&path, &data).unwrap();
     let roots = [Root {
-        agent: Agent::Pi,
+        source: Source::Pi,
         path: dir.path().into(),
     }];
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
@@ -129,7 +129,7 @@ fn partial_tail_is_deferred_without_staleness_and_resumes_once() {
     let tail = "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"second\"}}";
     fs::write(&path, format!("{first}{tail}")).unwrap();
     let roots = [Root {
-        agent: Agent::Pi,
+        source: Source::Pi,
         path: dir.path().into(),
     }];
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
@@ -186,7 +186,7 @@ fn writer_lock_budget_missing_root_and_scan_cursor_are_visible() {
         &format!("{}{{unparsable\n", include_str!("../fixtures/codex.jsonl")),
     );
     let absent = Root {
-        agent: Agent::Pi,
+        source: Source::Pi,
         path: roots[0].path.join("absent"),
     };
     let lock = store.lock(None).unwrap().unwrap();
@@ -213,7 +213,7 @@ fn writer_lock_budget_missing_root_and_scan_cursor_are_visible() {
     let missing = store
         .refresh(
             &[Root {
-                agent: Agent::Pi,
+                source: Source::Pi,
                 path: roots[0].path.join("absent"),
             }],
             false,
@@ -292,10 +292,14 @@ fn an_archived_codex_thread_stays_findable_under_its_new_path() {
         |args: &[&str], exit| stream(&sessidx(&serial, &db, &[], args).output().unwrap(), exit);
     let claude = format!("claude={}", dir.path().join(".claude/projects").display());
     let pi = format!("pi={}", dir.path().join(".pi/agent/sessions").display());
+    let shell = format!(
+        "shell={}",
+        dir.path().join(".local/state/zsh/commands.tsv").display()
+    );
     let index = run(&["index"], 0);
     assert_eq!(
         index[0]["missing_roots"],
-        serde_json::json!([claude, format!("codex={}", archived.display()), pi])
+        serde_json::json!([claude, format!("codex={}", archived.display()), pi, shell])
     );
     assert_eq!(index[0]["stale"], false);
     let before = run(&["show", "codex-fixture"], 0).len();
@@ -303,7 +307,10 @@ fn an_archived_codex_thread_stays_findable_under_its_new_path() {
     fs::create_dir_all(&archived).unwrap();
     fs::rename(sessions.join("rollout.jsonl"), &moved).unwrap();
     let index = run(&["index"], 0);
-    assert_eq!(index[0]["missing_roots"], serde_json::json!([claude, pi]));
+    assert_eq!(
+        index[0]["missing_roots"],
+        serde_json::json!([claude, pi, shell])
+    );
     let shown = run(&["show", "codex-fixture"], 0);
     assert_eq!(shown.len(), before);
     for record in shown.iter().filter(|r| r["type"] == "record") {
@@ -319,7 +326,7 @@ fn an_archived_codex_thread_stays_findable_under_its_new_path() {
 fn a_path_reindexed_under_another_agent_is_parsed_again() {
     let (_dir, mut store, roots) = indexed(Agent::Claude, include_str!("../fixtures/pi.jsonl"));
     let pi = [Root {
-        agent: Agent::Pi,
+        source: Source::Pi,
         path: roots[0].path.clone(),
     }];
     assert_eq!(store.refresh(&pi, false, None).unwrap().files_changed, 1);
@@ -377,7 +384,7 @@ fn an_index_that_wrote_most_records_stores_each_table_contiguously() {
         }
     };
     let roots = [Root {
-        agent: Agent::Claude,
+        source: Source::Claude,
         path: root.clone(),
     }];
     // Each b-tree's root page is allocated when its schema is created, before
@@ -423,7 +430,7 @@ fn files_another_parser_indexed_are_reindexed_after_new_records() {
     // Unchanged and indexed by this parser, so never reindexed.
     fs::write(root.join("d.jsonl"), fixture).unwrap();
     let roots = [Root {
-        agent: Agent::Codex,
+        source: Source::Codex,
         path: root.clone(),
     }];
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
@@ -527,17 +534,17 @@ fn overlapping_roots_preserve_first_root_agent_and_skip_non_sessions() {
     fs::write(inner.join("notes.txt"), "ignored\n").unwrap();
     let roots = [
         Root {
-            agent: Agent::Claude,
+            source: Source::Claude,
             path: outer,
         },
         Root {
-            agent: Agent::Codex,
+            source: Source::Codex,
             path: inner,
         },
     ];
     let discovered = sessidx::discovery::files(&roots).unwrap();
     assert_eq!(discovered.files.len(), 1);
-    assert_eq!(discovered.files[0].agent, Agent::Claude);
+    assert_eq!(discovered.files[0].source, Source::Claude);
 
     let db = dir.path().join("index.db");
     let mut store = Store::open(&db).unwrap();
@@ -555,7 +562,7 @@ fn overlapping_roots_preserve_first_root_agent_and_skip_non_sessions() {
     fs::write(unreadable.join("hidden.jsonl"), &session).unwrap();
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
     let err = sessidx::discovery::files(&[Root {
-        agent: Agent::Claude,
+        source: Source::Claude,
         path: unreadable.clone(),
     }]);
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o700)).unwrap();

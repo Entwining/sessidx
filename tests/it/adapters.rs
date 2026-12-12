@@ -2,7 +2,7 @@ use crate::common::events;
 use sessidx::{
     adapters,
     discovery::Root,
-    model::{Agent, EventKind, State},
+    model::{Agent, EventKind, Source, State},
     store::Store,
 };
 use std::fs;
@@ -308,7 +308,7 @@ fn opaque_blocks_are_not_materialized_and_normalized_counts_are_preserved() {
     let large = record("large", 2 << 20) + &record("oversized", sessidx::store::MAX_RECORD + 1);
     fs::write(dir.path().join("large.jsonl"), large).unwrap();
     let roots = [Root {
-        agent: Agent::Pi,
+        source: Source::Pi,
         path: dir.path().into(),
     }];
     let r = Store::open(&dir.path().join("index.db"))

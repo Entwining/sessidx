@@ -231,14 +231,19 @@ fn cli_rejects_malformed_values_in_one_end_record_naming_the_flag() {
         (
             vec!["--root", "claude_code=/synthetic", "sql", "SELECT 1"],
             vec![
-                "'--root <AGENT=PATH>'",
+                "'--root <SOURCE=PATH>'",
                 "'claude_code'",
-                "claude, codex, pi",
+                "claude, codex, pi, shell",
             ],
         ),
         (
             vec!["--root", "/synthetic", "index"],
-            vec!["'--root <AGENT=PATH>'", "AGENT=PATH"],
+            vec!["'--root <SOURCE=PATH>'", "SOURCE=PATH"],
+        ),
+        // An unset variable expanded into the flag.
+        (
+            vec!["--root", "shell=", "sql", "SELECT 1"],
+            vec!["'--root <SOURCE=PATH>'", "PATH in SOURCE=PATH is empty"],
         ),
         (
             vec!["grep", "x", "--since", "2026-13-01"],

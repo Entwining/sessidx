@@ -1,6 +1,10 @@
 use crate::common::indexed;
 use rusqlite::OptionalExtension;
-use sessidx::{discovery::Root, model::Agent, store::Store};
+use sessidx::{
+    discovery::Root,
+    model::{Agent, Source},
+    store::Store,
+};
 use std::{
     fs,
     path::Path,
@@ -230,15 +234,15 @@ fn derived_columns_equal_their_definitions_after_every_commit() {
     );
     let roots = [
         Root {
-            agent: Agent::Claude,
+            source: Source::Claude,
             path: claude.clone(),
         },
         Root {
-            agent: Agent::Codex,
+            source: Source::Codex,
             path: codex.clone(),
         },
         Root {
-            agent: Agent::Pi,
+            source: Source::Pi,
             path: pi.clone(),
         },
     ];
@@ -450,7 +454,7 @@ fn deriving_a_new_file_reads_only_the_keys_it_touches() {
         &[ORIG_CALL, ORIG_FAILURE, PARTIAL_REQUEST],
     );
     let roots = [Root {
-        agent: Agent::Claude,
+        source: Source::Claude,
         path: root.clone(),
     }];
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
@@ -535,7 +539,7 @@ fn appended_rows_enter_the_rollups_once() {
         ],
     );
     let roots = [Root {
-        agent: Agent::Claude,
+        source: Source::Claude,
         path: root.clone(),
     }];
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
