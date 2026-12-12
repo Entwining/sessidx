@@ -2,6 +2,7 @@ name: Mutants
 
 on:
   pull_request:
+  merge_group:
   # A pull request restores its own caches and main's but not another pull
   # request's, so a merge that changes the cargo-mutants version saves its
   # build on main, without testing mutants.
@@ -47,9 +48,11 @@ jobs:
           # renovate: datasource=crate depName=cargo-mutants
           CARGO_MUTANTS_VERSION: 27.1.0
       - name: Test mutants in the changed lines
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
-          git diff "origin/$GITHUB_BASE_REF..." > git.diff
+          git diff "$BASE..." > git.diff
           cargo mutants --no-shuffle -j 2 --in-diff git.diff
       - name: Test every mutant
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
