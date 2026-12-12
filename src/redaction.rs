@@ -120,6 +120,21 @@ impl Label {
         let redacted = redact(raw);
         (redacted == raw).then_some(Self(redacted))
     }
+
+    /// A word cut out of a command line that is never stored, kept only when
+    /// full redaction leaves it and each of its `/`-separated parts unchanged,
+    /// the parts' runs judged without the hexadecimal exemption. Rule:
+    /// docs/formats.md `typed_commands`.
+    pub fn word(raw: &str) -> Option<Self> {
+        Self::verbatim(raw).filter(|_| {
+            raw.split('/').all(|part| {
+                redact(part) == part
+                    && RUNS
+                        .find_iter(part)
+                        .all(|run| redact_run(run.as_str(), false) == run.as_str())
+            })
+        })
+    }
 }
 
 impl Deref for Label {
@@ -420,7 +435,7 @@ fn redact_runs(text: &str) -> String {
         if EMAIL.is_match(identifier) || absolute_path(identifier) {
             return run.to_owned();
         }
-        redact_run(run)
+        redact_run(run, true)
     })
     .into_owned()
 }
@@ -458,8 +473,10 @@ fn redact_url(run: &str) -> String {
         .split_once('?')
         .map_or((&run[end..], None), |(path, query)| (path, Some(query)));
     let component = |text: &str| {
-        RUNS.replace_all(text, |caps: &regex::Captures<'_>| redact_run(&caps[0]))
-            .into_owned()
+        RUNS.replace_all(text, |caps: &regex::Captures<'_>| {
+            redact_run(&caps[0], true)
+        })
+        .into_owned()
     };
     for (i, segment) in path.split('/').enumerate() {
         if i > 0 {
@@ -485,8 +502,8 @@ fn redact_url(run: &str) -> String {
     out
 }
 
-fn redact_run(run: &str) -> String {
-    if identifier_atoms(run.trim_end_matches(['.', '!', '?', ':'])) {
+fn redact_run(run: &str, hex: bool) -> String {
+    if identifier_atoms(run.trim_end_matches(['.', '!', '?', ':']), hex) {
         return run.to_owned();
     }
     let mut counts = HashMap::new();
@@ -508,7 +525,7 @@ fn redact_run(run: &str) -> String {
 }
 
 // Rule: docs/formats.md `identifier_atoms`.
-fn identifier_atoms(run: &str) -> bool {
+fn identifier_atoms(run: &str, hex: bool) -> bool {
     let run = TIMESTAMP.replace_all(run, "t${end}");
     let mut letter = false;
     let shaped = run.split(['/', '.', '-', '@', ':', '=', '_']).all(|atom| {
@@ -520,7 +537,7 @@ fn identifier_atoms(run: &str) -> bool {
         atom.trim_start_matches(|c: char| c.is_ascii_alphabetic())
             .bytes()
             .all(|b| b.is_ascii_digit())
-            || atom.bytes().all(|b| b.is_ascii_hexdigit())
+            || (hex && atom.bytes().all(|b| b.is_ascii_hexdigit()))
     });
     shaped && letter
 }

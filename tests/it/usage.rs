@@ -268,7 +268,10 @@ fn usage_counts_equal_the_public_views() {
         let path = dir.path().join(name);
         std::fs::create_dir(&path).unwrap();
         std::fs::write(path.join(format!("{name}.jsonl")), content).unwrap();
-        Root { agent, path }
+        Root {
+            source: agent.into(),
+            path,
+        }
     })
     .collect();
     store.refresh(&roots, false, None).unwrap();

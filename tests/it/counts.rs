@@ -2,7 +2,7 @@ use crate::common::{indexed, indexed_files};
 use sessidx::{
     counting::{self, By, Metric},
     discovery::Root,
-    model::{Agent, SessionKind, name},
+    model::{Agent, SessionKind, Source, name},
     normalize::stored_time,
     query::{Filters, Role},
     store::Store,
@@ -281,7 +281,10 @@ fn copied_history() -> (tempfile::TempDir, Store) {
         // native IDs; the copy's own context can attribute them differently.
         fs::write(root.join("a.jsonl"), fixture).unwrap();
         fs::write(root.join("b.jsonl"), copy).unwrap();
-        roots.push(Root { agent, path: root });
+        roots.push(Root {
+            source: agent.into(),
+            path: root,
+        });
     }
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
     store.refresh(&roots, false, None).unwrap();
@@ -480,7 +483,7 @@ fn failure_count_work_follows_the_selected_calls() {
     store
         .refresh(
             &[Root {
-                agent: Agent::Codex,
+                source: Source::Codex,
                 path: root,
             }],
             false,

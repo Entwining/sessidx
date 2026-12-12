@@ -1,6 +1,7 @@
 mod claude;
 mod codex;
 mod pi;
+pub(crate) mod typed;
 
 use crate::model::{Agent, Event, EventKind, State};
 use serde_json::Value;

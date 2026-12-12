@@ -30,7 +30,7 @@ pub fn sessidx(_serial: &MutexGuard<()>, db: &Path, roots: &[Root], args: &[&str
     cmd.arg("--db").arg(db);
     for r in roots {
         cmd.arg("--root")
-            .arg(format!("{}={}", name(r.agent), r.path.display()));
+            .arg(format!("{}={}", name(r.source), r.path.display()));
     }
     cmd.args(args);
     cmd
@@ -139,7 +139,10 @@ pub fn indexed_files(
         fs::write(root.join(format!("{session}.jsonl")), content).unwrap();
     }
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
-    let roots = vec![Root { agent, path: root }];
+    let roots = vec![Root {
+        source: agent.into(),
+        path: root,
+    }];
     store.refresh(&roots, false, None).unwrap();
     (dir, store, roots)
 }
@@ -168,7 +171,10 @@ pub fn three_agents() -> (tempfile::TempDir, Store, Vec<Root>) {
             records.iter().map(|v| format!("{v}\n")).collect::<String>(),
         )
         .unwrap();
-        roots.push(Root { agent, path });
+        roots.push(Root {
+            source: agent.into(),
+            path,
+        });
     }
     store.refresh(&roots, false, None).unwrap();
     (dir, store, roots)

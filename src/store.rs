@@ -5,8 +5,8 @@ mod rollups;
 mod schema;
 
 use crate::{
-    discovery::{self, DiscoveredFile, Root},
-    model::name,
+    discovery::{self, DiscoveredFile, Presence, Root, UncheckedRoot},
+    model::{Source, name},
 };
 use anyhow::{Context, Result};
 use derived::{delete_file, settle};
@@ -25,12 +25,12 @@ use std::{
 };
 
 pub const MAX_RECORD: usize = 16 * 1024 * 1024;
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 /// The version of how records become rows: adapters, normalization,
 /// redaction, outcomes, denials and shell sites. A file indexed by another
 /// version is reindexed like a changed file, so that a parser change reaches
 /// every row without a rebuild. Rule: docs/formats.md `parser_version`.
-pub const PARSER_VERSION: i64 = 7;
+pub const PARSER_VERSION: i64 = 8;
 
 #[derive(Default, Debug, Serialize)]
 pub struct Refresh {
@@ -41,6 +41,7 @@ pub struct Refresh {
     pub stale: bool,
     pub continuation: Option<String>,
     pub missing_roots: Vec<String>,
+    pub unchecked_roots: Vec<UncheckedRoot>,
     pub writer_busy: bool,
 }
 
@@ -101,41 +102,57 @@ impl Store {
             } else {
                 0
             };
+            let (missing_roots, unchecked_roots) =
+                discovery::absent(roots, &discovery::presence(roots));
             return Ok(Refresh {
                 stale: true,
                 writer_busy: true,
-                missing_roots: discovery::missing_roots(roots),
+                missing_roots,
+                unchecked_roots,
                 parse_errors,
                 ..Refresh::default()
             });
         };
-        let discovery::Discovered {
-            files,
-            missing_roots,
-        } = discovery::files(roots)?;
+        let discovery::Discovered { files, presence } = discovery::files(roots)?;
         let (existing, rebuild_paths) = self.load_existing(full)?;
-        // A missing root that never held indexed files is one this user does not
-        // have; one that did (moved, unmounted) leaves its rows unverified.
-        let unverified = roots.iter().find(|r| {
-            !r.path.exists()
-                && if full {
-                    rebuild_paths
-                        .iter()
-                        .any(|path| Path::new(path).starts_with(&r.path))
-                } else {
-                    existing
-                        .keys()
-                        .any(|path| Path::new(path).starts_with(&r.path))
-                }
-        });
+        let held = |root: &Path| {
+            if full {
+                rebuild_paths
+                    .iter()
+                    .any(|path| Path::new(path).starts_with(root))
+            } else {
+                existing
+                    .keys()
+                    .any(|path| Path::new(path).starts_with(root))
+            }
+        };
+        // A missing session directory that never held indexed files is one this
+        // user does not have; one that did (moved, unmounted) leaves its rows
+        // unverified. A shell log is one file the user owns, so one that is gone
+        // was deleted or moved and leaves nothing to verify. A root that could
+        // not be checked may hold anything. Rules: docs/formats.md
+        // `typed_commands`, `root_unchecked`.
+        let unverified = roots
+            .iter()
+            .zip(&presence)
+            .find(|(r, presence)| match presence {
+                Presence::Present => false,
+                Presence::Missing => r.source != Source::Shell && held(&r.path),
+                Presence::Unchecked(_) => true,
+            });
         // A rebuild would drop the rows that keep later refreshes stale.
-        if let (true, Some(root)) = (full, unverified) {
-            anyhow::bail!(
-                "{} root {} is missing but holds indexed sessions; restore it, or rebuild with --root for each root that remains",
-                name(root.agent),
-                root.path.display()
-            );
+        if let (true, Some((root, presence))) = (full, unverified) {
+            let (source, path) = (name(root.source), root.path.display());
+            match presence {
+                Presence::Unchecked(error) => anyhow::bail!(
+                    "{source} root {path} cannot be checked: {error}; make it readable, or rebuild with --root for each root that remains"
+                ),
+                _ => anyhow::bail!(
+                    "{source} root {path} is missing but holds indexed records; restore it, or rebuild with --root for each root that remains"
+                ),
+            }
         }
+        let (missing_roots, unchecked_roots) = discovery::absent(roots, &presence);
         self.initialize(&_lock, full)?;
         // A refresh that cannot build a changed index writes nothing, because
         // the writer's upserts name unique indexes as their conflict targets;
@@ -149,20 +166,32 @@ impl Store {
         };
         let mut report = Refresh {
             missing_roots,
+            unchecked_roots,
             stale: unverified.is_some(),
             ..Refresh::default()
         };
         let discovered: HashSet<&Path> = files.iter().map(|f| f.path.as_path()).collect();
-        let present: Vec<&Path> = roots
-            .iter()
-            .map(|r| r.path.as_path())
-            .filter(|root| root.exists())
-            .collect();
+        let roots_where = |wanted: fn(&Presence) -> bool| -> Vec<&Path> {
+            roots
+                .iter()
+                .zip(&presence)
+                .filter(|(_, p)| wanted(p))
+                .map(|(r, _)| r.path.as_path())
+                .collect()
+        };
+        let present = roots_where(|p| matches!(p, Presence::Present));
+        let unchecked = roots_where(|p| matches!(p, Presence::Unchecked(_)));
+        // Only the shell logs this refresh reads, or cannot check, keep their
+        // rows, as in a clean index of these roots, so a deleted or moved log's
+        // rows go.
+        let shell = name(Source::Shell);
         let mut vanished: Vec<(i64, String)> = existing
             .iter()
-            .filter(|(path, _)| {
-                present.iter().any(|root| Path::new(path).starts_with(root))
-                    && !discovered.contains(Path::new(path))
+            .filter(|(path, meta)| {
+                let path = Path::new(path);
+                let under = |roots: &[&Path]| roots.iter().any(|root| path.starts_with(root));
+                (under(&present) || meta.agent == shell && !under(&unchecked))
+                    && !discovered.contains(path)
             })
             .map(|(path, meta)| (meta.id, path.clone()))
             .collect();
@@ -271,8 +300,13 @@ impl Store {
                 break;
             }
             let cached = existing.get(file.path.to_string_lossy().as_ref());
-            let result =
-                self.index_file(file.agent, &file.path, file.meta.as_ref(), cached, deadline)?;
+            let result = self.index_file(
+                file.source,
+                &file.path,
+                file.meta.as_ref(),
+                cached,
+                deadline,
+            )?;
             report.files_changed += usize::from(result.changed);
             report.records += result.records;
             if result.coverage == FileCoverage::DeferredTail {

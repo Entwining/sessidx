@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use sessidx::{
     counting::{self, By, Metric},
     discovery::{self, Root},
-    model::{Agent, name},
+    model::{Source, name},
     query::{self, Coverage, Filters},
     redaction::redact,
     store::{Refresh, Store},
@@ -29,8 +29,8 @@ struct Cli {
     /// Index database to use instead of ~/.cache/sessidx/index.db
     #[arg(long, global = true, value_name = "PATH")]
     db: Option<PathBuf>,
-    /// Session root to scan instead of the defaults; repeat for each root
-    #[arg(long = "root", global = true, value_name = "AGENT=PATH", value_parser = root)]
+    /// Session directory of an agent (claude, codex, pi), or the shell log file (shell), to read instead of the defaults; repeat for each root
+    #[arg(long = "root", global = true, value_name = "SOURCE=PATH", value_parser = root)]
     roots: Vec<Root>,
     #[command(subcommand)]
     command: Command,
@@ -129,13 +129,17 @@ enum SkillCommand {
 }
 
 fn root(s: &str) -> Result<Root, String> {
-    let (agent, path) = s.split_once('=').ok_or("expected AGENT=PATH")?;
-    let agent = Agent::from_str(agent, false).map_err(|_| {
-        let names: Vec<_> = Agent::value_variants().iter().map(|h| name(*h)).collect();
-        format!("AGENT '{agent}' must be one of {}", names.join(", "))
+    let (source, path) = s.split_once('=').ok_or("expected SOURCE=PATH")?;
+    let source = Source::from_str(source, false).map_err(|_| {
+        let names: Vec<_> = Source::value_variants().iter().map(|h| name(*h)).collect();
+        format!("SOURCE '{source}' must be one of {}", names.join(", "))
     })?;
+    // Rule: docs/formats.md `root_empty_path`.
+    if path.is_empty() {
+        return Err("PATH in SOURCE=PATH is empty".into());
+    }
     Ok(Root {
-        agent,
+        source,
         path: path.into(),
     })
 }
