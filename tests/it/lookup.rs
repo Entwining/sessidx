@@ -2,7 +2,7 @@ use crate::common::{body, indexed, indexed_files, search_hits, serial, sessidx, 
 use sessidx::{
     counting,
     discovery::Root,
-    model::Agent,
+    model::{Agent, Source},
     query::{self, Filters},
 };
 use std::{
@@ -857,7 +857,7 @@ fn ranked_search_pages_sessions_before_selecting_best_hits() {
     let codex = dir.path().join("codex.jsonl");
     fs::write(&codex, "{\"type\":\"session_meta\",\"payload\":{\"id\":\"crowded\"}}\n{\"type\":\"response_item\",\"timestamp\":\"2026-10-02T00:00:00Z\",\"payload\":{\"type\":\"message\",\"id\":\"same-session-other-agent\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"groupneedle\"}]}}\n").unwrap();
     roots.push(Root {
-        agent: Agent::Codex,
+        source: Source::Codex,
         path: codex,
     });
     store.refresh(&roots, false, None).unwrap();
@@ -890,7 +890,7 @@ fn grep_reads_each_range_from_its_own_file() {
     }
     let mut store = sessidx::store::Store::open(&dir.path().join("index.db")).unwrap();
     let roots = [Root {
-        agent: Agent::Pi,
+        source: Source::Pi,
         path: root,
     }];
     store.refresh(&roots, false, None).unwrap();
@@ -937,7 +937,7 @@ fn cwd_filter_selects_the_directory_and_children_but_not_a_prefix_sibling() {
     store
         .refresh(
             &[Root {
-                agent: Agent::Claude,
+                source: Source::Claude,
                 path: logs,
             }],
             false,
@@ -1100,11 +1100,11 @@ fn grep_reads_only_the_selected_transcripts() {
         .refresh(
             &[
                 Root {
-                    agent: Agent::Claude,
+                    source: Source::Claude,
                     path: claude,
                 },
                 Root {
-                    agent: Agent::Codex,
+                    source: Source::Codex,
                     path: codex,
                 },
             ],
@@ -1701,7 +1701,7 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
         let compressed = zstd::stream::encode_all(raw.as_bytes(), 1).unwrap();
         std::fs::write(root.join("rollout.jsonl.zst"), compressed).unwrap();
         let roots = [Root {
-            agent: Agent::Codex,
+            source: Source::Codex,
             path: root,
         }];
         let mut store = sessidx::store::Store::open(&dir.path().join("index.db")).unwrap();

@@ -1,7 +1,7 @@
 use serde_json::json;
 use sessidx::{
     discovery::Root,
-    model::Agent,
+    model::{Agent, Source},
     query::{self, Filters},
     store::Store,
 };
@@ -87,11 +87,11 @@ fn transcript_identity_comes_from_its_own_header_not_copied_history() {
         dir.path(),
         &[
             Root {
-                agent: Agent::Codex,
+                source: Source::Codex,
                 path: codex,
             },
             Root {
-                agent: Agent::Claude,
+                source: Source::Claude,
                 path: claude,
             },
         ],
@@ -194,7 +194,10 @@ fn session_kind_comes_only_from_native_evidence() {
     ] {
         let root = dir.path().join(format!("{file}.root"));
         write(&root.join(file), &records);
-        roots.push(Root { agent, path: root });
+        roots.push(Root {
+            source: agent.into(),
+            path: root,
+        });
         expected.push((file, kind));
     }
     let store = store(dir.path(), &roots);
@@ -229,7 +232,7 @@ fn claude_workflow_journal_is_not_a_session() {
     let store = store(
         dir.path(),
         &[Root {
-            agent: Agent::Claude,
+            source: Source::Claude,
             path: claude,
         }],
     );
@@ -263,7 +266,7 @@ fn a_session_id_shared_by_transcripts_is_refused_with_their_paths() {
     let store = store(
         dir.path(),
         &[Root {
-            agent: Agent::Claude,
+            source: Source::Claude,
             path: claude,
         }],
     );

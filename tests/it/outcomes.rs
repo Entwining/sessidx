@@ -4,7 +4,7 @@ use sessidx::{
     adapters,
     counting::{self, Metric},
     discovery::Root,
-    model::{Agent, EventKind, State},
+    model::{Agent, EventKind, Source, State},
     outcomes,
     query::Filters,
 };
@@ -219,7 +219,7 @@ fn call_outcomes_are_isolated_by_agent() {
     store
         .refresh(
             &[Root {
-                agent: Agent::Codex,
+                source: Source::Codex,
                 path: other,
             }],
             false,
@@ -271,7 +271,7 @@ fn a_call_pairs_with_its_result_across_transcripts_of_one_session() {
     store
         .refresh(
             &[Root {
-                agent: Agent::Codex,
+                source: Source::Codex,
                 path: root,
             }],
             false,
@@ -337,7 +337,7 @@ fn a_call_reads_its_result_first_recorded_in_another_session() {
     store
         .refresh(
             &[Root {
-                agent: Agent::Codex,
+                source: Source::Codex,
                 path: root,
             }],
             false,

@@ -22,4 +22,5 @@ mod privacy;
 mod refresh;
 mod schema;
 mod skill;
+mod typed;
 mod usage;

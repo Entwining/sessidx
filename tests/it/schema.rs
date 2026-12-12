@@ -1,7 +1,7 @@
 use crate::common::{indexed, serial, sessidx, snapshot, stream};
 use sessidx::{
     discovery::Root,
-    model::Agent,
+    model::{Agent, Source},
     store::{SCHEMA_VERSION, Store},
 };
 use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
@@ -132,7 +132,7 @@ fn previous_schema_requires_explicit_locked_rebuild() {
     )
     .unwrap();
     let roots = [Root {
-        agent: Agent::Codex,
+        source: Source::Codex,
         path: root,
     }];
     let mut upgrade = Store::open_for_rebuild(&path).unwrap();
@@ -205,7 +205,7 @@ fn initial_schema_creation_respects_the_writer_lock() {
     let r = second.refresh(&[], false, None).unwrap();
     assert!(r.writer_busy && r.stale);
     let roots = [Root {
-        agent: Agent::Codex,
+        source: Source::Codex,
         path: dir.path().into(),
     }];
     let rows = stream(

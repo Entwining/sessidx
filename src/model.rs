@@ -21,6 +21,37 @@ pub enum Agent {
     Pi,
 }
 
+/// What a root holds: one agent's session logs, or the log of commands a
+/// person typed in an interactive shell. Rule: docs/formats.md `typed_commands`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Source {
+    Claude,
+    Codex,
+    Pi,
+    Shell,
+}
+
+impl Source {
+    pub fn agent(self) -> Option<Agent> {
+        match self {
+            Self::Claude => Some(Agent::Claude),
+            Self::Codex => Some(Agent::Codex),
+            Self::Pi => Some(Agent::Pi),
+            Self::Shell => None,
+        }
+    }
+}
+
+impl From<Agent> for Source {
+    fn from(agent: Agent) -> Self {
+        match agent {
+            Agent::Claude => Self::Claude,
+            Agent::Codex => Self::Codex,
+            Agent::Pi => Self::Pi,
+        }
+    }
+}
+
 /// The command-line spelling of a value, which is also the text stored and reported for it.
 pub fn name(value: impl ValueEnum) -> String {
     value

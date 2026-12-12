@@ -229,4 +229,16 @@ CREATE TABLE IF NOT EXISTS daily_program_counts (
 CREATE UNIQUE INDEX IF NOT EXISTS daily_program_counts_key ON daily_program_counts(file_id,ifnull(day,x''),kind,role,ifnull(model,x''),program);
 CREATE INDEX IF NOT EXISTS daily_program_counts_program ON daily_program_counts(program,kind,day);
 CREATE INDEX IF NOT EXISTS daily_program_counts_empty ON daily_program_counts(file_id) WHERE events=0;
-PRAGMA user_version=15;
+-- One row per line of a shell log: a command a person typed in an interactive shell, with
+-- no arguments. `command` is `?` for a word that names no command. An alias is its own
+-- `command`, with the subcommand its definition names or, when it names only a command, the
+-- word typed after it; a NULL `subcommand` means none was captured. `exit_code` is NULL for
+-- every command of a line with a pipe, list, grouping, or `!`. Rule: docs/formats.md
+-- `typed_commands`.
+CREATE TABLE IF NOT EXISTS typed_commands (
+ file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE, line_no INTEGER NOT NULL,
+ day TEXT NOT NULL, command TEXT, subcommand TEXT, exit_code INTEGER, dir TEXT,
+ PRIMARY KEY(file_id,line_no)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS typed_commands_day ON typed_commands(day);
+PRAGMA user_version=16;
