@@ -17,7 +17,7 @@ $ sessidx search 'Redis SQLite' | jq -c 'select(.type == "session") | .hits[] | 
 
 ## Ask anything else in SQL
 
-`sql` runs one read-only query over the index's [relations](docs/cli.md#sql): sessions, events, tool-call outcomes, shell commands, denials, model requests, and compactions. It is the command agents use most.
+`sql` runs one read-only query over the index's [relations](docs/cli.md#sql): sessions, events, tool-call outcomes, shell commands, denials, model requests, compactions, and the commands you typed. It is the command agents use most.
 
 ```console
 $ sessidx sql "SELECT s.agent, s.cwd, e.text FROM events e JOIN sessions s ON s.file_id = e.file_id WHERE e.kind = 'message' AND e.role = 'user' AND e.text <> '' ORDER BY e.ts LIMIT 5" | jq -c 'if .type == "row" then .data else {type, complete, error} end'
@@ -66,7 +66,7 @@ Queries refresh the index within a two-second budget. Nothing runs in the backgr
 
 ## What it covers
 
-Sessidx reads the logs on the machine it runs on. Work done on another machine is in that machine's index, so an empty result here does not show that something never happened there. It matches words and phrases, not meaning, and it indexes session logs, not agent memory files.
+Sessidx reads the logs on the machine it runs on, and the commands you type in a shell when a shell hook writes them to a [log of words without arguments](docs/cli.md#typed-commands). Work done on another machine is in that machine's index, so an empty result here does not show that something never happened there. It matches words and phrases, not meaning, and it indexes session logs, not agent memory files.
 
 ## Your logs stay local
 

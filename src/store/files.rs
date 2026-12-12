@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     adapters,
-    model::{Agent, Event, EventKind, State, name},
+    model::{Agent, Event, EventKind, Source, State, name},
     normalize::{Digest, hash},
     redaction::{Label, spaced_cjk},
     source,
@@ -242,7 +242,6 @@ struct Batch {
     records: usize,
     coverage: FileCoverage,
     first_event: Option<i64>,
-    bounds: Option<(String, String)>,
 }
 pub(super) struct IndexedFile {
     pub(super) changed: bool,
@@ -253,15 +252,15 @@ pub(super) struct IndexedFile {
 impl Store {
     pub(super) fn index_file(
         &mut self,
-        agent: Agent,
+        kind: Source,
         path: &Path,
         discovered: Option<&fs::Metadata>,
         cached: Option<&FileMeta>,
         deadline: Option<Instant>,
     ) -> Result<IndexedFile> {
         let path_text = path.to_string_lossy();
-        let agent_name = name(agent);
-        if let Some(coverage) = cached.and_then(|o| o.unchanged(&agent_name, path, discovered)) {
+        let kind_name = name(kind);
+        if let Some(coverage) = cached.and_then(|o| o.unchanged(&kind_name, path, discovered)) {
             return Ok(IndexedFile {
                 changed: false,
                 records: 0,
@@ -296,7 +295,7 @@ impl Store {
         let prefix_hash = hash(&prefix);
         let appended = old
             .as_ref()
-            .filter(|o| o.appended(&agent_name, &meta, &prefix, &mtime));
+            .filter(|o| o.appended(&kind_name, &meta, &prefix, &mtime));
         let mut cursor = match appended {
             Some(o) => o.cursor()?,
             None => Cursor::start(path),
@@ -307,40 +306,27 @@ impl Store {
         {
             delete_file(&tx, o.id)?;
         }
-        tx.execute("INSERT INTO files(path,agent,dev,inode,size,mtime,prefix_hash,prefix_len,state_json,parser) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET dev=excluded.dev,inode=excluded.inode,size=excluded.size,mtime=excluded.mtime,prefix_hash=excluded.prefix_hash,prefix_len=excluded.prefix_len", params![path_text, agent_name, meta.dev(), meta.ino(), source_size, mtime, prefix_hash, prefix_len, serde_json::to_string(&cursor.state)?, PARSER_VERSION])?;
+        tx.execute("INSERT INTO files(path,agent,dev,inode,size,mtime,prefix_hash,prefix_len,state_json,parser) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET dev=excluded.dev,inode=excluded.inode,size=excluded.size,mtime=excluded.mtime,prefix_hash=excluded.prefix_hash,prefix_len=excluded.prefix_len", params![path_text, kind_name, meta.dev(), meta.ino(), source_size, mtime, prefix_hash, prefix_len, serde_json::to_string(&cursor.state)?, PARSER_VERSION])?;
         let file_id: i64 = tx.query_row(
             "SELECT id FROM files WHERE path=?",
             [path_text.as_ref()],
             |r| r.get(0),
         )?;
-        // The committed identity and rank of an appended file's session: when
-        // the records read below change either, every row of the file derives
-        // from new keys.
-        let before: Option<(String, Option<String>)> = tx
-            .query_row(
-                "SELECT session_id,started_at FROM sessions WHERE file_id=?",
-                [file_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let batch = read_records(&tx, file_id, agent, source, &mut cursor, deadline)?;
-        let state = &cursor.state;
-        let identity_changed = before
-            .is_some_and(|(id, started)| id != *state.session_id || started != state.first_ts);
-        if identity_changed {
-            mark(&tx, "r.file_id=?", file_id)?;
-        }
-        let (min_ts, max_ts) = batch.bounds.unzip();
-        // SQLite's two-argument min and max are NULL when either side is.
-        tx.execute("INSERT INTO sessions(file_id,agent,session_id,parent_id,session_kind,session_kind_source,path,cwd,started_at,min_ts,max_ts) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(file_id) DO UPDATE SET session_id=excluded.session_id,parent_id=excluded.parent_id,session_kind=excluded.session_kind,session_kind_source=excluded.session_kind_source,cwd=excluded.cwd,started_at=excluded.started_at,min_ts=coalesce(min(min_ts,excluded.min_ts),min_ts,excluded.min_ts),max_ts=coalesce(max(max_ts,excluded.max_ts),max_ts,excluded.max_ts)", params![file_id,agent_name,state.session_id,state.parent_id,name(state.session_kind),state.session_kind_source,path_text,state.cwd,state.first_ts,min_ts,max_ts])?;
-        if identity_changed {
-            mark(&tx, "r.file_id=?", file_id)?;
-        } else if let Some(first) = batch.first_event {
-            // Event IDs only grow, so this transaction's rows are those from
-            // its first insert on.
-            mark(&tx, "r.id>=?", first)?;
-        }
-        tx.execute("UPDATE files SET bytes_indexed=?,lines_indexed=?,state_json=?,parse_errors=?,index_status=? WHERE id=?", params![cursor.offset,cursor.line,serde_json::to_string(state)?,cursor.errors,batch.coverage,file_id])?;
+        let batch = match kind.agent() {
+            Some(agent) => index_session(
+                &tx,
+                file_id,
+                agent,
+                &path_text,
+                source,
+                &mut cursor,
+                deadline,
+            )?,
+            None => read_lines(source, &mut cursor, deadline, |line, cursor| {
+                typed_command(&tx, file_id, line, cursor)
+            })?,
+        };
+        tx.execute("UPDATE files SET bytes_indexed=?,lines_indexed=?,state_json=?,parse_errors=?,index_status=? WHERE id=?", params![cursor.offset,cursor.line,serde_json::to_string(&cursor.state)?,cursor.errors,batch.coverage,file_id])?;
         tx.execute(
             "UPDATE index_identity SET written=written+?",
             [batch.records as i64],
@@ -359,21 +345,73 @@ impl Store {
     }
 }
 
-/// Reads `source`'s complete records from `cursor` until its end or the
-/// deadline, writing each record's events and advancing `cursor` past it.
-fn read_records(
+/// Reads a transcript's records from `cursor` and writes its session row,
+/// marking the derived keys its new rows or a changed identity touch.
+fn index_session(
     tx: &Transaction,
     file_id: i64,
     agent: Agent,
+    path_text: &str,
     source: source::Source,
     cursor: &mut Cursor,
     deadline: Option<Instant>,
+) -> Result<Batch> {
+    // The committed identity and rank of an appended file's session: when
+    // the records read below change either, every row of the file derives
+    // from new keys.
+    let before: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT session_id,started_at FROM sessions WHERE file_id=?",
+            [file_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let mut first_event = None;
+    let mut bounds = None;
+    let mut batch = read_lines(source, cursor, deadline, |record, cursor| {
+        session_record(
+            tx,
+            file_id,
+            agent,
+            record,
+            cursor,
+            &mut first_event,
+            &mut bounds,
+        )
+    })?;
+    batch.first_event = first_event;
+    let state = &cursor.state;
+    let identity_changed =
+        before.is_some_and(|(id, started)| id != *state.session_id || started != state.first_ts);
+    if identity_changed {
+        mark(tx, "r.file_id=?", file_id)?;
+    }
+    let (min_ts, max_ts) = bounds.unzip();
+    // SQLite's two-argument min and max are NULL when either side is.
+    tx.execute("INSERT INTO sessions(file_id,agent,session_id,parent_id,session_kind,session_kind_source,path,cwd,started_at,min_ts,max_ts) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(file_id) DO UPDATE SET session_id=excluded.session_id,parent_id=excluded.parent_id,session_kind=excluded.session_kind,session_kind_source=excluded.session_kind_source,cwd=excluded.cwd,started_at=excluded.started_at,min_ts=coalesce(min(min_ts,excluded.min_ts),min_ts,excluded.min_ts),max_ts=coalesce(max(max_ts,excluded.max_ts),max_ts,excluded.max_ts)", params![file_id,name(agent),state.session_id,state.parent_id,name(state.session_kind),state.session_kind_source,path_text,state.cwd,state.first_ts,min_ts,max_ts])?;
+    if identity_changed {
+        mark(tx, "r.file_id=?", file_id)?;
+    } else if let Some(first) = batch.first_event {
+        // Event IDs only grow, so this transaction's rows are those from
+        // its first insert on.
+        mark(tx, "r.id>=?", first)?;
+    }
+    Ok(batch)
+}
+
+/// Reads `source`'s complete lines from `cursor` until its end or the
+/// deadline, passing each to `record`, which returns whether it parsed, and
+/// advancing `cursor` past it.
+fn read_lines(
+    source: source::Source,
+    cursor: &mut Cursor,
+    deadline: Option<Instant>,
+    mut record: impl FnMut(&[u8], &mut Cursor) -> Result<bool>,
 ) -> Result<Batch> {
     let mut batch = Batch {
         records: 0,
         coverage: FileCoverage::Ready,
         first_event: None,
-        bounds: None,
     };
     let compressed = source.compressed;
     let mut reader = source.records_from(cursor.offset)?;
@@ -404,50 +442,69 @@ fn read_records(
         }
         cursor.line += 1;
         batch.records += 1;
-        let parsed = if oversized {
-            None
-        } else {
-            crate::normalize::record_for_index(&buffer, agent).ok()
-        };
-        if let Some(v) = parsed {
-            let events = adapters::parse(agent, &v, &mut cursor.state);
-            let state = &cursor.state;
-            let raw_hash = hash(&buffer);
-            let mut line_roles: Vec<Label> = Vec::new();
-            for (ordinal, mut event) in events.into_iter().enumerate() {
-                let line_role_first = !line_roles.contains(&event.role);
-                if line_role_first {
-                    line_roles.push(event.role.clone());
-                }
-                if let Some(ts) = &event.ts {
-                    batch.bounds = Some(match batch.bounds {
-                        Some((min, max)) => (min.min(ts.clone()), max.max(ts.clone())),
-                        None => (ts.clone(), ts.clone()),
-                    });
-                }
-                let event_model = event.model.take();
-                let model = event_model.as_deref().or(state.model.as_deref());
-                let model_source = if event_model.is_some() {
-                    "message.model"
-                } else if state.model.is_some() {
-                    &state.model_source
-                } else {
-                    "none"
-                };
-                // Derived columns start as if the event had no copy and no
-                // result; `settle` corrects every key these rows touch.
-                let call_ok_source = (event.kind == EventKind::ToolCall).then_some("none");
-                tx.prepare_cached("INSERT INTO event_rows(file_id,line_no,byte_off,byte_len,ordinal,raw_hash,native_id,ts,role,role_source,kind,kind_source,model,model_source,tool,call_id,ok,ok_source,exit_code,line_role_first,canonical,call_ok_source) VALUES (?,?,?,?,?,unhex(?),unhex(?),?,?,?,?,?,?,?,?,unhex(?),?,?,?,?,?,?)")?.execute(params![file_id,cursor.line,cursor.offset,length,ordinal,&raw_hash,event.native_id,event.ts,event.role,event.role_source,event.kind.as_str(),event.kind_source,model,model_source,event.tool,event.call_id,event.ok,event.ok_source,event.exit_code,line_role_first,true,call_ok_source])?;
-                let event_id = tx.last_insert_rowid();
-                batch.first_event.get_or_insert(event_id);
-                insert_keyed_rows(tx, file_id, event_id, model, state, event)?;
-            }
-        } else {
+        if oversized || !record(&buffer, cursor)? {
             cursor.errors += 1;
         }
         cursor.offset += length;
     }
     Ok(batch)
+}
+
+fn session_record(
+    tx: &Transaction,
+    file_id: i64,
+    agent: Agent,
+    record: &[u8],
+    cursor: &mut Cursor,
+    first_event: &mut Option<i64>,
+    bounds: &mut Option<(String, String)>,
+) -> Result<bool> {
+    let Ok(v) = crate::normalize::record_for_index(record, agent) else {
+        return Ok(false);
+    };
+    let events = adapters::parse(agent, &v, &mut cursor.state);
+    let state = &cursor.state;
+    let raw_hash = hash(record);
+    let length = record.len();
+    let mut line_roles: Vec<Label> = Vec::new();
+    for (ordinal, mut event) in events.into_iter().enumerate() {
+        let line_role_first = !line_roles.contains(&event.role);
+        if line_role_first {
+            line_roles.push(event.role.clone());
+        }
+        if let Some(ts) = &event.ts {
+            *bounds = Some(match bounds.take() {
+                Some((min, max)) => (min.min(ts.clone()), max.max(ts.clone())),
+                None => (ts.clone(), ts.clone()),
+            });
+        }
+        let event_model = event.model.take();
+        let model = event_model.as_deref().or(state.model.as_deref());
+        let model_source = if event_model.is_some() {
+            "message.model"
+        } else if state.model.is_some() {
+            &state.model_source
+        } else {
+            "none"
+        };
+        // Derived columns start as if the event had no copy and no
+        // result; `settle` corrects every key these rows touch.
+        let call_ok_source = (event.kind == EventKind::ToolCall).then_some("none");
+        tx.prepare_cached("INSERT INTO event_rows(file_id,line_no,byte_off,byte_len,ordinal,raw_hash,native_id,ts,role,role_source,kind,kind_source,model,model_source,tool,call_id,ok,ok_source,exit_code,line_role_first,canonical,call_ok_source) VALUES (?,?,?,?,?,unhex(?),unhex(?),?,?,?,?,?,?,?,?,unhex(?),?,?,?,?,?,?)")?.execute(params![file_id,cursor.line,cursor.offset,length,ordinal,&raw_hash,event.native_id,event.ts,event.role,event.role_source,event.kind.as_str(),event.kind_source,model,model_source,event.tool,event.call_id,event.ok,event.ok_source,event.exit_code,line_role_first,true,call_ok_source])?;
+        let event_id = tx.last_insert_rowid();
+        first_event.get_or_insert(event_id);
+        insert_keyed_rows(tx, file_id, event_id, model, state, event)?;
+    }
+    Ok(true)
+}
+
+fn typed_command(tx: &Transaction, file_id: i64, line: &[u8], cursor: &Cursor) -> Result<bool> {
+    let Some(c) = adapters::typed::parse(line) else {
+        return Ok(false);
+    };
+    tx.prepare_cached("INSERT INTO typed_commands(file_id,line_no,day,command,subcommand,exit_code,dir) VALUES (?,?,?,?,?,?,?)")?
+        .execute(params![file_id, cursor.line, c.day, c.command, c.subcommand, c.exit_code, c.dir])?;
+    Ok(true)
 }
 
 /// Writes the rows keyed by an event: its request's usage, a request error, a

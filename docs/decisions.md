@@ -6,6 +6,7 @@ Choices that were argued and measured, each with what it rejected, so that a lat
 
 - **Rust.** Go was proposed for its shell parser's maturity. On the maintainer's real commands `brush-parser` matched it. Brush stays pinned exactly.
 - **Raw logs are the source of truth and are never written.** The index is derived and can always be rebuilt with `index --full`.
+- **A person's shell commands come from an argument-free log a shell hook writes, read through `sql`.** The user asked that the commands they type be answered by Sessidx, and shell history was rejected as the source: it holds whole command lines, which can carry secrets that pattern filters miss, and no exit status. The log is a file root like a session directory, so it is found by default, refreshed within the query budget, and replaced by `--root` in development like the others; its rows are a table of their own with no events or sessions. A `count` metric was not added: its groupings are agent, model, role, and session kind, none of which a typed command has, and agents ask through `sql` for most questions (`typed_commands` in `docs/formats.md`). Reopen with a question about typed commands that `sql` over that table cannot answer.
 
 ## Redaction and stored text
 

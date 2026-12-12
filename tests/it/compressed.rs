@@ -1,7 +1,7 @@
 use crate::common::{body, snapshot};
 use sessidx::{
     discovery::Root,
-    model::Agent,
+    model::{Agent, Source},
     query::{self, Filters},
     source,
     store::Store,
@@ -26,7 +26,7 @@ fn codex(dir: &Path) -> (Store, Vec<Root>, PathBuf) {
     (
         store,
         vec![Root {
-            agent: Agent::Codex,
+            source: Source::Codex,
             path: root,
         }],
         plain,
@@ -56,7 +56,7 @@ fn reference(dir: &Path) -> Store {
     store
         .refresh(
             &[Root {
-                agent: Agent::Codex,
+                source: Source::Codex,
                 path,
             }],
             false,
