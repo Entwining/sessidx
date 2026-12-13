@@ -91,8 +91,10 @@ pub fn arguments(v: &Value) -> Value {
     }
 }
 
+pub const OUTPUT_PREFIX_BYTES: usize = 2048;
+
 pub fn output_prefix(e: &mut crate::model::Event, output: &Value) {
-    const LIMIT: usize = 2048;
+    use self::OUTPUT_PREFIX_BYTES as LIMIT;
     fn append(v: &Value, text: &mut String, truncated: &mut bool) {
         if *truncated {
             return;

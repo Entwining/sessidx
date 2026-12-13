@@ -105,8 +105,20 @@ impl Hit {
     }
 }
 
+/// A requested source window and its nearest user-role lines outside it,
+/// before any message or speaker filter. Rule: docs/formats.md `user_lines`.
+#[derive(Debug, Serialize)]
+pub struct Window {
+    pub first_line: i64,
+    pub last_line: i64,
+    pub last_event_line: Option<i64>,
+    pub previous_user: Option<String>,
+    pub next_user: Option<String>,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct Coverage {
+    pub window: Option<Window>,
     pub incomplete: bool,
     pub continuation: Option<Position>,
     /// Where `show` resumes in the JSON text of the record at `continuation`,

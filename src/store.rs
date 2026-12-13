@@ -30,7 +30,7 @@ pub const SCHEMA_VERSION: i64 = 16;
 /// redaction, outcomes, denials and shell sites. A file indexed by another
 /// version is reindexed like a changed file, so that a parser change reaches
 /// every row without a rebuild. Rule: docs/formats.md `parser_version`.
-pub const PARSER_VERSION: i64 = 8;
+pub const PARSER_VERSION: i64 = 9;
 
 #[derive(Default, Debug, Serialize)]
 pub struct Refresh {
@@ -95,26 +95,17 @@ impl Store {
     ) -> Result<Refresh> {
         let deadline = budget.map(|d| Instant::now() + d);
         let Some(_lock) = self.lock(deadline)? else {
-            // Nothing is indexed without the lock, but the report still
-            // describes the roots and the committed index.
-            let parse_errors = if schema_version(&self.db, true)? == SCHEMA_VERSION {
-                parse_errors(&self.db)?
-            } else {
-                0
-            };
-            let (missing_roots, unchecked_roots) =
-                discovery::absent(roots, &discovery::presence(roots));
-            return Ok(Refresh {
-                stale: true,
-                writer_busy: true,
-                missing_roots,
-                unchecked_roots,
-                parse_errors,
-                ..Refresh::default()
-            });
+            return self.busy_refresh(roots);
         };
-        let discovery::Discovered { files, presence } = discovery::files(roots)?;
-        let (existing, rebuild_paths) = self.load_existing(full)?;
+        // The writer lock keeps the metadata snapshot stable while the roots
+        // are walked. Neither read depends on the other.
+        let (discovered, metadata) = std::thread::scope(|scope| {
+            let walk = scope.spawn(|| discovery::files(roots));
+            let metadata = self.load_existing(full);
+            (walk.join().expect("discovery worker panicked"), metadata)
+        });
+        let discovery::Discovered { files, presence } = discovered?;
+        let (existing, rebuild_paths) = metadata?;
         let held = |root: &Path| {
             if full {
                 rebuild_paths
@@ -213,6 +204,26 @@ impl Store {
         }
         report.parse_errors = parse_errors(&self.db)?;
         Ok(report)
+    }
+
+    fn busy_refresh(&self, roots: &[Root]) -> Result<Refresh> {
+        // Nothing is indexed without the lock, but the report still
+        // describes the roots and the committed index.
+        let parse_errors = if schema_version(&self.db, true)? == SCHEMA_VERSION {
+            parse_errors(&self.db)?
+        } else {
+            0
+        };
+        let (missing_roots, unchecked_roots) =
+            discovery::absent(roots, &discovery::presence(roots));
+        Ok(Refresh {
+            stale: true,
+            writer_busy: true,
+            missing_roots,
+            unchecked_roots,
+            parse_errors,
+            ..Refresh::default()
+        })
     }
 
     fn load_existing(&self, full: bool) -> Result<(HashMap<String, FileMeta>, Vec<String>)> {

@@ -121,6 +121,8 @@ pub struct SearchPage {
 pub struct Ranked {
     /// Sessions the terms and filters match, ranked or not.
     pub matched_sessions: usize,
+    /// An empty result says nothing about the rest of a tool output.
+    pub tool_output_prefix_bytes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_by: Option<EndedBy>,
 }
@@ -184,7 +186,8 @@ fn rank(
     deadline: Instant,
 ) -> Result<SearchPage> {
     let (clause, mut args) = filters.sql(db)?;
-    args.push(Value::Text(fts_query(query)?));
+    let phrases = fts_phrases(query)?;
+    args.push(Value::Text(phrases.join(" AND ")));
     // One session past the limit tells whether a higher limit returns more.
     args.push(Value::Integer(limit as i64 + 1));
     // Materialize FTS scores before grouping: bm25 requires the original FTS cursor.
@@ -207,9 +210,9 @@ fn rank(
           ) AS n FROM matches m JOIN heads h USING(file_id)
         )
         SELECT {COLUMNS},h.n,(SELECT count(*) FROM all_heads),
-          coalesce(t.text,''),coalesce(t.truncated,0),s.session_kind,s.parent_id,s.cwd,s.started_at
+          s.session_kind,s.parent_id,s.cwd,s.started_at
         FROM ranked r CROSS JOIN event_rows e ON e.id=r.id CROSS JOIN sessions s ON s.file_id=e.file_id
-        LEFT JOIN event_texts t ON t.event_id=e.id JOIN heads h ON h.file_id=e.file_id
+        JOIN heads h ON h.file_id=e.file_id
         WHERE r.n<=3 ORDER BY h.score,h.ts DESC,h.file_id,r.n"
     );
     let mut stmt = db.prepare(&sql)?;
@@ -218,22 +221,18 @@ fn rank(
     let mut rows = stmt.query(params_from_iter(args))?;
     while let Some(r) = rows.next()? {
         matched_sessions = r.get(13)?;
-        let mut hit = hit(r)?;
-        hit.body = Body::Text {
-            text: r.get(14)?,
-            truncated: r.get(15)?,
-        };
+        let hit = hit(r)?;
         let file_id = hit.position.0;
         match sessions.last_mut() {
             Some(s) if s.file_id == file_id => s.hits.push(hit),
             _ => sessions.push(Session {
                 agent: hit.agent.clone(),
                 session_id: hit.session_id.clone(),
-                session_kind: r.get(16)?,
-                parent_id: r.get(17)?,
+                session_kind: r.get(14)?,
+                parent_id: r.get(15)?,
                 path: hit.path.clone(),
-                cwd: r.get(18)?,
-                started_at: r.get(19)?,
+                cwd: r.get(16)?,
+                started_at: r.get(17)?,
                 matched_hits: r.get(12)?,
                 hits: vec![hit],
                 cut: Vec::new(),
@@ -241,8 +240,7 @@ fn rank(
             }),
         }
     }
-    excerpt(db, &fts_phrases(query)?, &mut sessions, deadline)?;
-    paginate(&mut sessions);
+    render_page(db, &phrases, &mut sessions, deadline)?;
     let ended_by = if sessions.len() > limit {
         sessions.truncate(limit);
         Some(EndedBy::Limit)
@@ -253,6 +251,7 @@ fn rank(
         sessions,
         ranked: Ranked {
             matched_sessions,
+            tool_output_prefix_bytes: crate::normalize::OUTPUT_PREFIX_BYTES,
             ended_by,
         },
         filtered_out: None,
@@ -299,51 +298,38 @@ fn filtered_out(db: &Connection, query: &str, filters: &Filters) -> Result<Optio
     }))
 }
 
-/// Keeps the sessions that fit a page; a session that does not fit after
-/// others is left out with those ranked below it. Excerpts keep a session's
-/// line to a few KiB, so one that fills a page alone, which only a session
-/// field the log supplies, such as a `cwd` of kilobytes, could make, is kept
-/// whole rather than cut.
-fn paginate(sessions: &mut Vec<Session>) {
-    let mut used = 0;
-    let fitting = sessions
-        .iter()
-        .take_while(|session| {
-            used += line_len(session, "session");
-            used <= PAGE_BYTES
-        })
-        .count();
-    sessions.truncate(fitting.max(1));
-}
-
-/// Replaces each hit text longer than [`EXCERPT_BYTES`] with the window
-/// around its matches, listed in its session's `cut`. FTS5 finds each
-/// phrase's matches, so they are the ones the ranking counted. Rule:
-/// docs/formats.md `search_excerpt`.
-fn excerpt(
+/// The sorter carries only metadata. Read bodies in rank order through the
+/// first session that does not fit. As before, keep an oversized first session
+/// whole. Rule: docs/formats.md `search_body_work`.
+fn render_page(
     db: &Connection,
     phrases: &[String],
-    sessions: &mut [Session],
+    sessions: &mut Vec<Session>,
     deadline: Instant,
 ) -> Result<()> {
-    let long: Vec<(usize, usize)> = sessions
-        .iter()
-        .enumerate()
-        .flat_map(|(i, s)| s.hits.iter().enumerate().map(move |(j, h)| (i, j, h)))
-        .filter(
-            |(_, _, h)| matches!(&h.body, Body::Text { text, .. } if text.len() > EXCERPT_BYTES),
-        )
-        .map(|(i, j, _)| (i, j))
-        .collect();
-    if long.is_empty() {
-        return Ok(());
-    }
-    fn text(hit: &Hit) -> &str {
-        match &hit.body {
-            Body::Text { text, .. } => text,
-            _ => unreachable!("search hits carry text"),
+    let mut body = db.prepare("SELECT text,truncated FROM event_texts WHERE event_id=?")?;
+    let mut used = 0;
+    let mut highlighter = None;
+    for (i, session) in sessions.iter_mut().enumerate() {
+        for hit in &mut session.hits {
+            hit.body = body.query_row([hit.event_id], |r| {
+                Ok(Body::Text {
+                    text: r.get(0)?,
+                    truncated: r.get(1)?,
+                })
+            })?;
+        }
+        excerpt(db, &mut highlighter, phrases, session, deadline)?;
+        used += line_len(session, "session");
+        if used > PAGE_BYTES {
+            sessions.truncate(i.max(1));
+            break;
         }
     }
+    Ok(())
+}
+
+fn highlight_db(db: &Connection, deadline: Instant) -> Result<Connection> {
     // The live table's tokenizer, so the matches are the ones it indexed.
     let schema: String =
         db.query_row("SELECT sql FROM sqlite_schema WHERE name='fts'", [], |r| {
@@ -358,14 +344,51 @@ fn excerpt(
     scratch.execute_batch(&format!(
         "CREATE VIRTUAL TABLE excerpt USING fts5(text, {tokenize})"
     ))?;
-    let mut insert = scratch.prepare("INSERT INTO excerpt(rowid,text) VALUES (?,?)")?;
+    Ok(scratch)
+}
+
+/// Replaces each hit text longer than [`EXCERPT_BYTES`] with the window
+/// around its matches, listed in its session's `cut`. FTS5 finds each
+/// phrase's matches, so they are the ones the ranking counted. Rule:
+/// docs/formats.md `search_excerpt`.
+fn excerpt(
+    db: &Connection,
+    highlighter: &mut Option<Connection>,
+    phrases: &[String],
+    session: &mut Session,
+    deadline: Instant,
+) -> Result<()> {
+    let long: Vec<usize> = session
+        .hits
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| matches!(&h.body, Body::Text { text, .. } if text.len() > EXCERPT_BYTES))
+        .map(|(j, _)| j)
+        .collect();
+    if long.is_empty() {
+        return Ok(());
+    }
+    fn text(hit: &Hit) -> &str {
+        match &hit.body {
+            Body::Text { text, .. } => text,
+            _ => unreachable!("search hits carry text"),
+        }
+    }
+    // Each session can reuse the table and statements. Drop its transaction
+    // to discard only its pieces before row numbers start over.
+    let scratch = match highlighter {
+        Some(conn) => conn,
+        None => highlighter.insert(highlight_db(db, deadline)?),
+    };
+    let scratch = scratch.transaction()?;
+    let mut insert = scratch.prepare_cached("INSERT INTO excerpt(rowid,text) VALUES (?,?)")?;
     // Each piece's hit and the range of its text it reads.
     let mut read = Vec::new();
     // Each text's spans per phrase, or `None` once a phrase's could not be
     // aligned or the text holds a marker.
     let mut spans = vec![Some(vec![Vec::new(); phrases.len()]); long.len()];
-    for (n, &(i, j)) in long.iter().enumerate() {
-        let text = text(&sessions[i].hits[j]);
+    for (n, &j) in long.iter().enumerate() {
+        let text = text(&session.hits[j]);
         if text.contains([OPEN, CLOSE]) {
             spans[n] = None;
             continue;
@@ -375,15 +398,15 @@ fn excerpt(
             read.push((n, range));
         }
     }
-    let mut stmt = scratch.prepare(
+    let mut stmt = scratch.prepare_cached(
         "SELECT rowid,highlight(excerpt,0,char(1),char(2)) FROM excerpt WHERE excerpt MATCH ? ORDER BY rowid",
     )?;
     for (p, phrase) in phrases.iter().enumerate() {
         let mut rows = stmt.query([phrase])?;
         while let Some(row) = rows.next()? {
             let (n, range) = &read[usize::try_from(row.get::<_, i64>(0)?)?];
-            let (i, j) = long[*n];
-            let whole = text(&sessions[i].hits[j]);
+            let j = long[*n];
+            let whole = text(&session.hits[j]);
             match (
                 &mut spans[*n],
                 align(&whole[range.clone()], &row.get::<_, String>(1)?),
@@ -400,13 +423,12 @@ fn excerpt(
             }
         }
     }
-    for (&(i, j), mut spans) in long.iter().zip(spans) {
+    for (&j, mut spans) in long.iter().zip(spans) {
         // Pieces overlap, so a match can arrive twice and after later ones.
         for found in spans.iter_mut().flatten() {
             found.sort_unstable_by_key(|s| s.start);
             found.dedup();
         }
-        let session = &mut sessions[i];
         let Body::Text { text, .. } = &mut session.hits[j].body else {
             unreachable!("search hits carry text")
         };

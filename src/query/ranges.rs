@@ -1,7 +1,5 @@
-use super::page::Hit;
 use crate::store::MAX_RECORD;
 use anyhow::{Context, Result};
-use rusqlite::Connection;
 use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
 use std::{fs::Metadata, os::unix::fs::MetadataExt, path::Path};
@@ -83,29 +81,6 @@ pub(super) fn read_verified_into(
         "source range changed; run sessidx index"
     );
     Ok(())
-}
-
-pub(super) fn read_range(
-    db: &Connection,
-    item: &Hit,
-    source: &mut Option<CachedSource>,
-) -> Result<Vec<u8>> {
-    let expected: (u64, u64, [u8; 32]) = db
-        .prepare_cached(
-            "SELECT f.dev,f.inode,r.raw_hash FROM event_rows r JOIN files f ON f.id=r.file_id WHERE r.id=?",
-        )?
-        .query_row([item.event_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-    let mut bytes = Vec::with_capacity(item.byte_len.min(MAX_RECORD as u64) as usize);
-    read_verified_into(
-        &item.path,
-        (expected.0, expected.1),
-        &expected.2,
-        item.byte_off,
-        item.byte_len,
-        source,
-        &mut bytes,
-    )?;
-    Ok(bytes)
 }
 
 pub(super) fn display_range(bytes: &[u8]) -> Result<Json> {

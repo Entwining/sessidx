@@ -643,3 +643,112 @@ fn sql_reads_without_holding_the_writer_lock() {
     drop(lock);
     stream(&child.wait_with_output().unwrap(), 2);
 }
+
+#[test]
+fn a_complete_window_links_to_the_question_and_a_later_correction() {
+    let guard = serial();
+    let lines = [
+        ("user", "原来的要求是保留所有记录。"),
+        ("assistant", "The first plan was temporary."),
+        ("assistant", "API权限 Keep temporary access"),
+        ("assistant", "Checking the implementation."),
+        ("user", "改主意了。Revoke it instead."),
+        ("user", "Please confirm the change."),
+    ];
+    let data: String = lines
+        .iter()
+        .enumerate()
+        .map(|(i, (role, text))| {
+            format!(
+                "{}\n",
+                json!({
+                    "type":role,"uuid":format!("m{i}"),"sessionId":"plan",
+                    "message":{"role":role,"content":text}
+                })
+            )
+        })
+        .collect();
+    let (_dir, store, roots) = indexed_files(Agent::Claude, &[("plan", &data)]);
+    let invoke = |args: &[&str], exit| {
+        stream(
+            &sessidx(&guard, &store.path, &roots, args).output().unwrap(),
+            exit,
+        )
+    };
+    let path = roots[0].path.join("plan.jsonl");
+    let reference = |n| format!("{}:{n}", path.display());
+    for words in ["权限", "api权限", r#""keep temporary""#, "权限 access"] {
+        let hits = invoke(&["search", words], 0);
+        assert_eq!(hits[0]["hits"][0]["ref"], reference(3));
+    }
+    assert_eq!(invoke(&["search", "限权"], 1)[0]["matched_sessions"], 0);
+    let window = json!({"first_line":2,"last_line":4,"last_event_line":6,"previous_user":reference(1),"next_user":reference(5)});
+    for args in [
+        &[][..],
+        &["--messages", "--role", "assistant"],
+        &["--messages", "--role", "user"],
+    ] {
+        let target = reference(3);
+        let mut cmd = vec!["show", &target, "--around", "1"];
+        cmd.extend_from_slice(args);
+        let page = invoke(&cmd, if args.last() == Some(&"user") { 1 } else { 0 });
+        let end = page.last().unwrap();
+        assert_eq!(end["complete"], true);
+        assert_eq!(end["window"], window);
+    }
+    let page = invoke(&["show", &reference(3), "--around", "2", "--limit", "1"], 0);
+    let end = page.last().unwrap();
+    assert_eq!(end["window"]["previous_user"], Value::Null);
+    assert_eq!(end["window"]["next_user"], reference(6));
+    let next = invoke(&["show", &reference(5), "--messages", "--around", "0"], 0);
+    assert_eq!(next[0]["text"], lines[4].1);
+    assert!(
+        invoke(&["show", "plan"], 0)
+            .last()
+            .unwrap()
+            .get("window")
+            .is_none()
+    );
+    let overview = invoke(
+        &[
+            "sql",
+            "--bind-session",
+            "plan",
+            "SELECT line_no FROM user_lines WHERE file_id=:file_id ORDER BY line_no",
+        ],
+        0,
+    );
+    assert_eq!(
+        overview[..3]
+            .iter()
+            .map(|r| r["data"]["line_no"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        [1, 5, 6]
+    );
+
+    // Appends are visible to a new request but never leak into a cursor's
+    // user-line anchors or the last indexed event it reports.
+    let start = invoke(&["show", &reference(3), "--limit", "1"], 0);
+    let end = start.last().unwrap();
+    assert_eq!(end["window"]["next_user"], Value::Null);
+    let append = json!({"type":"user","uuid":"late","sessionId":"plan","message":{"role":"user","content":"Another change"}});
+    writeln!(
+        fs::OpenOptions::new().append(true).open(&path).unwrap(),
+        "{append}"
+    )
+    .unwrap();
+    let more = invoke(
+        &[
+            "show",
+            &reference(3),
+            "--cursor",
+            end["next"].as_str().unwrap(),
+        ],
+        0,
+    );
+    assert_eq!(more.last().unwrap()["window"], end["window"]);
+    let fresh = invoke(&["show", &reference(3)], 0);
+    let window = &fresh.last().unwrap()["window"];
+    assert_eq!(window["last_event_line"], 7);
+    assert_eq!(window["next_user"], reference(7));
+}

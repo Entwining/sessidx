@@ -11,6 +11,23 @@ pub(super) struct Reconciled {
 }
 
 impl Store {
+    /// A query that lost the writer lock can read a compatible index whose
+    /// views predate this binary. Supply current definitions only for this
+    /// read transaction. Rule: docs/formats.md `busy_views`.
+    pub fn begin_snapshot(&self, refresh: &super::Refresh) -> Result<()> {
+        self.db.execute_batch("BEGIN")?;
+        if refresh.writer_busy {
+            let have = definitions(&self.db, "view")?;
+            for (name, sql) in definitions(&expected_schema()?, "view")? {
+                if have.get(&name) != Some(&sql) {
+                    self.db
+                        .execute_batch(&sql.replacen("CREATE VIEW ", "CREATE TEMP VIEW ", 1))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Brings views and indexes to the definitions in `schema.sql`, which
     /// change without a schema version. Views are recreated at once, because
     /// the query that follows reads them; indexes only when `build_indexes`,

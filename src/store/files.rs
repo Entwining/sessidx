@@ -561,9 +561,17 @@ fn insert_keyed_rows(
             denial.reason_id
         ])?;
     }
-    if let Some(text) = event.text {
+    // A boundary inside the first token may leave no safe prefix at all.
+    // Keep its truncation flag without adding an empty document to BM25.
+    if event.text.is_some() || event.text_truncated {
         tx.prepare_cached("INSERT INTO event_texts(event_id,text,truncated) VALUES (?,?,?)")?
-            .execute(params![event_id, &*text, event.text_truncated])?;
+            .execute(params![
+                event_id,
+                event.text.as_deref().unwrap_or_default(),
+                event.text_truncated
+            ])?;
+    }
+    if let Some(text) = event.text {
         tx.prepare_cached("INSERT INTO fts(rowid,text) VALUES (?,?)")?
             .execute(params![event_id, spaced_cjk(&text)])?;
     }

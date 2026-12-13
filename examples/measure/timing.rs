@@ -149,7 +149,7 @@ pub fn timing(condition: &str, verb: &str, binary: &str, per_command: &[Vec<Run>
 }
 
 /// Nearest-rank quantile of sorted values.
-fn rank(sorted: &[f64], q: f64) -> Option<f64> {
+pub(super) fn rank(sorted: &[f64], q: f64) -> Option<f64> {
     sorted
         .get(((q * sorted.len() as f64).ceil() as usize).max(1) - 1)
         .copied()

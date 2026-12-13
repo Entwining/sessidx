@@ -1,7 +1,9 @@
 use super::{
     Role,
-    page::{Body, COLUMNS, CURSOR_MISMATCH, Coverage, Hit, PAGE_BYTES, Position, hit, line_len},
-    ranges::{display_range, read_range},
+    page::{
+        Body, COLUMNS, CURSOR_MISMATCH, Coverage, Hit, PAGE_BYTES, Position, Window, hit, line_len,
+    },
+    ranges::{display_range, read_verified_into},
     session_file, unmatched,
 };
 use crate::{model::name, redaction::redact};
@@ -18,7 +20,14 @@ pub fn show(
     show_snapshot(db, target, around, limit, after, None, i64::MAX)
 }
 
-fn resolve_target(db: &Connection, target: &str, around: usize) -> Result<(i64, (i64, i64))> {
+struct Target {
+    file: i64,
+    first: i64,
+    last: i64,
+    window: Option<Window>,
+}
+
+fn resolve_target(db: &Connection, target: &str, around: usize, high_water: i64) -> Result<Target> {
     match target
         .rsplit_once(':')
         .filter(|(_, l)| l.parse::<u64>().is_ok())
@@ -30,11 +39,42 @@ fn resolve_target(db: &Connection, target: &str, around: usize) -> Result<(i64, 
                 .query_row([path], |r| r.get::<_, i64>(0))
                 .optional()?
                 .ok_or_else(|| unmatched(path))?;
-            let first = line.saturating_sub(around as u64).max(1);
-            let last = line.saturating_add(around as u64).min(i64::MAX as u64);
-            Ok((file, (first as i64, last as i64)))
+            let first = i64::try_from(line.saturating_sub(around as u64).max(1))?;
+            let last = line.saturating_add(around as u64).min(i64::MAX as u64) as i64;
+            let adjacent = |order: &str, bound: i64| -> Result<Option<String>> {
+                let sql = format!(
+                    "SELECT line_no FROM user_lines WHERE file_id=? AND id<=? AND {order} LIMIT 1"
+                );
+                let row = db
+                    .prepare_cached(&sql)?
+                    .query_row([file, high_water, bound], |r| r.get::<_, i64>(0))
+                    .optional()?;
+                Ok(row.map(|n| format!("{path}:{n}")))
+            };
+            let window = Window {
+                first_line: first,
+                last_line: last,
+                last_event_line: db
+                    .prepare_cached(
+                        "SELECT max(line_no) FROM event_rows WHERE file_id=? AND id<=?",
+                    )?
+                    .query_row([file, high_water], |r| r.get(0))?,
+                previous_user: adjacent("line_no<? ORDER BY line_no DESC", first)?,
+                next_user: adjacent("line_no>? ORDER BY line_no", last)?,
+            };
+            Ok(Target {
+                file,
+                first,
+                last,
+                window: Some(window),
+            })
         }
-        None => Ok((session_file(db, target)?, (1, i64::MAX))),
+        None => Ok(Target {
+            file: session_file(db, target)?,
+            first: 1,
+            last: i64::MAX,
+            window: None,
+        }),
     }
 }
 
@@ -67,31 +107,46 @@ pub fn show_snapshot(
     mut within: Option<usize>,
     high_water: i64,
 ) -> Result<(Vec<Hit>, Coverage)> {
-    let (file, lines) = resolve_target(db, target, around)?;
-    let (line, ordinal, resume) = start(file, lines.0, after, within.is_some())?;
-    let rows = db
-        .prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM event_rows e JOIN sessions s ON s.file_id=e.file_id
+    let Target {
+        file,
+        first,
+        last,
+        window,
+    } = resolve_target(db, target, around, high_water)?;
+    let (line, ordinal, resume) = start(file, first, after, within.is_some())?;
+    let mut stmt = db.prepare_cached(&format!(
+        "SELECT {COLUMNS},f.dev,f.inode,e.raw_hash FROM event_rows e
+             JOIN sessions s ON s.file_id=e.file_id JOIN files f ON f.id=e.file_id
              WHERE e.file_id=? AND (e.line_no,e.ordinal){resume}(?,?) AND e.line_no<=?
              AND e.id<=? AND e.line_role_first=1 ORDER BY e.line_no,e.ordinal LIMIT ?"
-        ))?
-        .query_map(
-            params_from_iter([file, line, ordinal, lines.1, high_water, (limit + 1) as i64]),
-            hit,
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ))?;
+    let mut rows = stmt.query([file, line, ordinal, last, high_water, (limit + 1) as i64])?;
     let mut hits: Vec<Hit> = Vec::new();
-    let mut coverage = Coverage::default();
+    let mut coverage = Coverage {
+        window,
+        ..Coverage::default()
+    };
     let mut source = None;
     let mut used = 0;
-    for mut item in rows {
+    let mut bytes = Vec::new();
+    while let Some(row) = rows.next()? {
         if hits.len() == limit {
             coverage.incomplete = true;
             coverage.continuation = hits.last().map(|h| h.position);
             break;
         }
+        let mut item = hit(row)?;
         let mut read = 0;
-        let unavailable = match read_range(db, &item, &mut source).and_then(|bytes| {
+        let unavailable = match read_verified_into(
+            &item.path,
+            (row.get(12)?, row.get(13)?),
+            &row.get(14)?,
+            item.byte_off,
+            item.byte_len,
+            &mut source,
+            &mut bytes,
+        )
+        .and_then(|()| {
             read = bytes.len() as u64;
             display_range(&bytes)
         }) {
@@ -153,13 +208,18 @@ pub fn show_messages_snapshot(
     mut within: Option<usize>,
     high_water: i64,
 ) -> Result<(Vec<Hit>, Coverage)> {
-    let (file, lines) = resolve_target(db, target, around)?;
-    let (line, ordinal, resume) = start(file, lines.0, after, within.is_some())?;
+    let Target {
+        file,
+        first,
+        last,
+        window,
+    } = resolve_target(db, target, around, high_water)?;
+    let (line, ordinal, resume) = start(file, first, after, within.is_some())?;
     let mut args: Vec<Value> = vec![
         Value::Integer(file),
         Value::Integer(line),
         Value::Integer(ordinal),
-        Value::Integer(lines.1),
+        Value::Integer(last),
         Value::Integer(high_water),
     ];
     let role_clause = match role {
@@ -180,7 +240,10 @@ pub fn show_messages_snapshot(
     ))?;
     let mut rows = stmt.query(params_from_iter(args))?;
     let mut hits: Vec<Hit> = Vec::new();
-    let mut coverage = Coverage::default();
+    let mut coverage = Coverage {
+        window,
+        ..Coverage::default()
+    };
     let mut used = 0;
     while let Some(row) = rows.next()? {
         if hits.len() == limit {

@@ -152,3 +152,16 @@ fn a_value_cut_by_the_prefix_limit_leaves_no_fragment() {
         );
     }
 }
+
+#[test]
+fn a_fully_withheld_prefix_is_still_truncated() {
+    let (_dir, store, _) = indexed(Agent::Claude, &crate::common::withheld_output());
+    let (text,cut,docs,path): (String,bool,i64,String) = store.db.query_row(
+        "SELECT text,text_truncated,(SELECT count(*) FROM fts),path FROM events WHERE kind='tool_result'",[],
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
+    ).unwrap();
+    assert_eq!((text, cut, docs), (String::new(), true, 0));
+    let (rows, coverage) = query::show(&store.db, &format!("{path}:1"), 0, 1, None).unwrap();
+    assert!(!coverage.incomplete);
+    assert!(body(&rows[0]).contains("failure at end"));
+}
