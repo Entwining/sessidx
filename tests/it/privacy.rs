@@ -364,6 +364,7 @@ fn body_identifiers_are_searchable_and_credential_context_stays_redacted() {
     let rows = counting::sql(
         &mut store.db,
         "SELECT ts FROM events WHERE session_id='identifiers' AND ts IS NOT NULL",
+        None,
     )
     .unwrap();
     assert_eq!(

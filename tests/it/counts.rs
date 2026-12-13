@@ -106,10 +106,10 @@ fn counts_select_by_program_and_shared_filters_and_sql_is_read_only() {
             assert!(row.values().filter_map(|v| v.as_i64()).all(|n| n == 0));
         }
     }
-    assert!(counting::sql(&mut store.db, "DELETE FROM events").is_err());
-    assert!(counting::sql(&mut store.db, "SELECT 1; DELETE FROM events").is_err());
-    assert!(counting::sql(&mut store.db, "WITH x AS (SELECT 1) SELECT * FROM x").is_ok());
-    let duplicate = counting::sql(&mut store.db, "SELECT 1 AS id, 2 AS id");
+    assert!(counting::sql(&mut store.db, "DELETE FROM events", None).is_err());
+    assert!(counting::sql(&mut store.db, "SELECT 1; DELETE FROM events", None).is_err());
+    assert!(counting::sql(&mut store.db, "WITH x AS (SELECT 1) SELECT * FROM x", None).is_ok());
+    let duplicate = counting::sql(&mut store.db, "SELECT 1 AS id, 2 AS id", None);
     assert!(
         duplicate
             .unwrap_err()
@@ -149,17 +149,22 @@ fn doctor_reports_stored_coverage_gaps_and_sql_bounds() {
     let excess = counting::sql(
         &mut store.db,
         "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<10001) SELECT x FROM n",
+        None,
     );
     assert!(excess.unwrap_err().to_string().contains("10000 rows"));
     let start = std::time::Instant::now();
-    let err = counting::sql(&mut store.db,"WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<100000000) SELECT sum(x) FROM n").unwrap_err();
+    let err = counting::sql(
+        &mut store.db,
+        "WITH RECURSIVE n(x) AS (VALUES(:file_id) UNION ALL SELECT x+1 FROM n WHERE x<100000000) SELECT sum(x) FROM n",
+        Some("session"),
+    ).unwrap_err();
     let err = err.to_string();
     let plan = err
         .strip_prefix("SQL exceeded two seconds; narrow it by session_id or ts, match words with `id IN (SELECT rowid FROM fts WHERE fts MATCH fts_query('WORDS'))` instead of `text LIKE`, or aggregate fewer rows. Plan SQLite would choose, outermost step first, where SCAN reads a whole table or index: ")
         .unwrap();
     assert!(plan.contains("RECURSIVE STEP; SCAN n"), "{plan}");
     let overflow =
-        counting::sql(&mut store.db, "SELECT abs(-9223372036854775808) AS n").unwrap_err();
+        counting::sql(&mut store.db, "SELECT abs(-9223372036854775808) AS n", None).unwrap_err();
     assert!(
         overflow.to_string().contains("integer overflow"),
         "{overflow}"
@@ -173,7 +178,7 @@ fn doctor_reports_stored_coverage_gaps_and_sql_bounds() {
     let long_sql = format!(
         "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<100000000) SELECT sum(x) FROM ({branches})"
     );
-    let long_err = counting::sql(&mut store.db, &long_sql)
+    let long_err = counting::sql(&mut store.db, &long_sql, None)
         .unwrap_err()
         .to_string();
     let long_plan = long_err
@@ -186,7 +191,7 @@ fn doctor_reports_stored_coverage_gaps_and_sql_bounds() {
         "long plan should mark truncation: {long_plan}"
     );
     assert_eq!(
-        counting::sql(&mut store.db, "SELECT 1 AS n").unwrap()[0]["n"],
+        counting::sql(&mut store.db, "SELECT 1 AS n", None).unwrap()[0]["n"],
         1
     );
 }

@@ -223,6 +223,22 @@ fn session_access_uses_indexes_and_grep_bounds_the_first_sqlite_step() {
         );
     }
     store.db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000000) INSERT INTO event_rows(file_id,line_no,byte_off,byte_len,ordinal,raw_hash,role,role_source,kind,kind_source,model_source,ok_source,line_role_first,canonical,call_ok_source) SELECT r.file_id,n.i+100,r.byte_off,r.byte_len,0,r.raw_hash,r.role,r.role_source,r.kind,r.kind_source,r.model_source,r.ok_source,1,1,CASE WHEN r.kind='tool_call' THEN 'none' END FROM n JOIN event_rows r ON r.id=1;").unwrap();
+    store.db.progress_handler(10_000, Some(|| true)).unwrap();
+    let (tail, _) = query::show(&store.db, "session", 0, 1, Some((1, 1_000_099, 0))).unwrap();
+    assert_eq!(tail[0].line_no, 1_000_100);
+    let (messages, coverage) = query::show_messages_snapshot(
+        &store.db,
+        "session",
+        0,
+        None,
+        20,
+        Some((1, 1_000_099, 0)),
+        None,
+        i64::MAX,
+    )
+    .unwrap();
+    assert!(messages.is_empty() && !coverage.incomplete);
+    store.db.progress_handler(0, None::<fn() -> bool>).unwrap();
     // No event has the developer role, so the first step reads every row.
     let (hits, coverage) = query::scan(
         &mut store.db,
@@ -1045,6 +1061,7 @@ fn sql_fts_query_matches_what_search_matches() {
     let expression = counting::sql(
         &mut store.db,
         r#"SELECT fts_query('权限 "alpha beta" a"b') AS q"#,
+        None,
     )
     .unwrap();
     assert_eq!(expression[0]["q"], r#""权 限" AND "alpha beta" AND "a""b""#);
@@ -1065,6 +1082,7 @@ fn sql_fts_query_matches_what_search_matches() {
         let matched: Vec<String> = counting::sql(
             &mut store.db,
             &format!("SELECT DISTINCT session_id FROM events WHERE id IN (SELECT rowid FROM fts WHERE fts MATCH fts_query('{q}')) ORDER BY session_id"),
+            None,
         )
         .unwrap()
         .iter()

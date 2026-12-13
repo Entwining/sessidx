@@ -104,6 +104,9 @@ enum Command {
     Sql {
         /// One SELECT or WITH statement over the tables in src/schema.sql
         query: String,
+        /// Bind one session ID, transcript path, or codex://threads/ link to :file_id. Use WHERE file_id = :file_id to filter rows.
+        #[arg(long, value_name = "ID|PATH")]
+        bind_session: Option<String>,
     },
     /// Refresh the derived index; --full rebuilds its schema
     Index {
@@ -356,7 +359,10 @@ fn run(cli: Cli) -> Result<i32> {
             program.as_deref(),
             &filters,
         ),
-        Command::Sql { query } => sql(&path, &roots, &query),
+        Command::Sql {
+            query,
+            bind_session,
+        } => sql(&path, &roots, &query, bind_session.as_deref()),
         Command::Index { full } => index(&path, &roots, full),
         Command::Doctor => doctor(&path, &roots),
         Command::Skill {
@@ -371,19 +377,14 @@ fn run(cli: Cli) -> Result<i32> {
     }
 }
 
-/// Each lookup refreshes within the budget.
-fn refreshed(path: &Path, roots: &[Root]) -> Result<(Store, Refresh)> {
+/// A store refreshed within the budget whose connection then reads one SQLite
+/// snapshot, so all records, resolved selectors, and cursor fingerprints agree.
+/// The transaction is begun in SQL and ends with the connection: a transaction
+/// guard borrows the connection, and setting a query's deadline needs it
+/// exclusively.
+fn refreshed_snapshot(path: &Path, roots: &[Root]) -> Result<(Store, Refresh)> {
     let mut store = Store::open(path)?;
     let refresh = store.refresh(roots, false, Some(sessidx::BUDGET))?;
-    Ok((store, refresh))
-}
-
-/// A refreshed store whose connection then reads one SQLite snapshot, so all
-/// records and cursor fingerprints agree. The transaction is begun in SQL and
-/// ends with the connection: a transaction guard borrows the connection, and
-/// setting a query's deadline needs it exclusively.
-fn refreshed_snapshot(path: &Path, roots: &[Root]) -> Result<(Store, Refresh)> {
-    let (store, refresh) = refreshed(path, roots)?;
     store.db.execute_batch("BEGIN")?;
     Ok((store, refresh))
 }
@@ -559,9 +560,9 @@ fn doctor(path: &Path, roots: &[Root]) -> Result<i32> {
     )
 }
 
-fn sql(path: &Path, roots: &[Root], query: &str) -> Result<i32> {
-    let (mut store, refresh) = refreshed(path, roots)?;
-    let rows: Vec<Value> = counting::sql(&mut store.db, query)?
+fn sql(path: &Path, roots: &[Root], query: &str, bind_session: Option<&str>) -> Result<i32> {
+    let (mut store, refresh) = refreshed_snapshot(path, roots)?;
+    let rows: Vec<Value> = counting::sql(&mut store.db, query, bind_session)?
         .into_iter()
         .map(|row| json!({"data":row}))
         .collect();

@@ -396,6 +396,10 @@ fn unmatched_session_selectors_fail_naming_the_selector() {
         ("claude-sess", vec!["show", "claude-sess"]),
         (
             "claude-sess",
+            vec!["sql", "--bind-session", "claude-sess", "SELECT :file_id"],
+        ),
+        (
+            "claude-sess",
             vec!["search", "sharedneedle", "--session", "claude-sess"],
         ),
         (absent, vec!["show", &absent_ref]),
@@ -506,6 +510,49 @@ fn sql_answers_after_refreshing_the_index() {
     );
     assert_eq!(rows[0]["data"]["max_ts"], "2026-10-02T00:00:00.000Z");
     assert_eq!(rows[1]["stale"], false);
+}
+
+#[test]
+fn sql_binds_one_transcript_and_refuses_ambiguous_or_unused_bindings() {
+    let serial = serial();
+    let fixture = include_str!("../fixtures/codex.jsonl");
+    let (_dir, store, roots) = indexed_files(Agent::Codex, &[("one", fixture)]);
+    let sql = |args: &[&str], exit| {
+        let out = sessidx(&serial, &store.path, &roots, args)
+            .output()
+            .unwrap();
+        stream(&out, exit)
+    };
+    let link = "codex://threads/codex-fixture";
+    let query = "SELECT DISTINCT path, :file_id AS id FROM events WHERE file_id = :file_id";
+    let first = roots[0].path.join("one.jsonl");
+    let second = roots[0].path.join("two.jsonl");
+    let single = sql(&["sql", "--bind-session", link, query], 0);
+    assert_eq!(single[0]["data"]["path"], json!(first));
+    fs::write(&second, fixture).unwrap();
+    let ambiguous = sql(&["sql", "--bind-session", link, query], 2);
+    let error = ambiguous[0]["error"].as_str().unwrap();
+    for path in [&first, &second] {
+        let path = path.to_str().unwrap();
+        assert!(error.contains(path), "{error}");
+        let rows = sql(&["sql", "--bind-session", path, query], 0);
+        assert_eq!(rows[0]["data"]["path"], path);
+        assert_eq!(rows.len(), 2);
+    }
+    let path = first.to_str().unwrap();
+    for args in [
+        &["sql", query][..],
+        &["sql", "--bind-session", path, "SELECT ':file_id'"],
+        &["sql", "--bind-session", path, "SELECT :other"],
+        &["sql", "--bind-session", path, "SELECT :file_id, ?"],
+    ] {
+        let rows = sql(args, 2);
+        let error = rows[0]["error"].as_str().unwrap();
+        assert!(
+            error.contains("--bind-session") && error.contains(":file_id"),
+            "{error}"
+        );
+    }
 }
 
 #[test]

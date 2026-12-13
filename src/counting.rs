@@ -1,6 +1,6 @@
 use crate::{
     model::name,
-    query::{Filters, fts_query, with_deadline},
+    query::{Filters, fts_query, session_file, with_deadline},
     store::{DAILY_COUNTS, PROGRAM_COUNTS, Rollup},
 };
 use anyhow::Result;
@@ -464,7 +464,7 @@ pub fn doctor(db: &Connection) -> Result<Json> {
     }))
 }
 
-pub fn sql(db: &mut Connection, sql: &str) -> Result<Vec<Json>> {
+pub fn sql(db: &mut Connection, sql: &str, bind_session: Option<&str>) -> Result<Vec<Json>> {
     // Rule: docs/formats.md `sql_fts_query`.
     db.create_scalar_function(
         "fts_query",
@@ -499,7 +499,14 @@ pub fn sql(db: &mut Connection, sql: &str) -> Result<Vec<Json>> {
             names.iter().collect::<std::collections::HashSet<_>>().len() == names.len(),
             "duplicate SQL column names; alias each column uniquely"
         );
-        let mut rows = stmt.query([])?;
+        let file = match (bind_session, stmt.parameter_count(), stmt.parameter_name(1)) {
+            (None, 0, _) => None,
+            (Some(selector), 1, Some(":file_id")) => Some(session_file(db, selector)?),
+            _ => anyhow::bail!(
+                "use --bind-session ID with WHERE file_id = :file_id or omit both. No other SQL parameters are supported"
+            ),
+        };
+        let mut rows = stmt.query(rusqlite::params_from_iter(file))?;
         let mut result = Vec::new();
         while let Some(row) = rows.next()? {
             if Instant::now() >= deadline {
@@ -550,7 +557,9 @@ fn plan(db: &Connection, sql: &str) -> String {
     let steps = db
         .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
         .and_then(|mut stmt| {
-            stmt.query_map([], |r| r.get::<_, String>(3))?
+            // QPSG makes the plan independent of the bound file ID.
+            stmt.raw_query()
+                .mapped(|r| r.get::<_, String>(3))
                 .collect::<rusqlite::Result<Vec<_>>>()
         })
         .unwrap_or_default();
