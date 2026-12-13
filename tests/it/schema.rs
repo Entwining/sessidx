@@ -235,3 +235,30 @@ fn initial_schema_creation_respects_the_writer_lock() {
         sessidx::store::SCHEMA_VERSION
     );
 }
+
+#[test]
+fn a_busy_upgrade_reads_current_views_without_installing_them() {
+    let (_dir, store, roots) = indexed(Agent::Claude, include_str!("../fixtures/claude.jsonl"));
+    store
+        .db
+        .execute_batch("DROP VIEW user_lines; DROP INDEX events_user_lines;")
+        .unwrap();
+    let lock = store.lock(None).unwrap().unwrap();
+    let mut reader = Store::open(&store.path).unwrap();
+    let busy = reader.refresh(&roots, false, Some(Duration::ZERO)).unwrap();
+    assert!(busy.writer_busy && busy.stale);
+    reader.begin_snapshot(&busy).unwrap();
+    let target = format!("{}/session.jsonl:1", roots[0].path.display());
+    let (hits, coverage) = sessidx::query::show(&reader.db, &target, 0, 1, None).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(coverage.window.unwrap().next_user.unwrap().ends_with(":4"));
+    let lines =
+        sessidx::counting::sql(&mut reader.db, "SELECT line_no FROM user_lines", None).unwrap();
+    assert_eq!(lines, [serde_json::json!({"line_no":4})]);
+    reader.db.execute_batch("ROLLBACK").unwrap();
+    assert!(reader.db.prepare("SELECT * FROM user_lines").is_err());
+    drop(lock);
+    let ready = reader.refresh(&roots, false, None).unwrap();
+    assert!(!ready.writer_busy && !ready.stale);
+    assert!(store.db.prepare("SELECT * FROM user_lines").is_ok());
+}

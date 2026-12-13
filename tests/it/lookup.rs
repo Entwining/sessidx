@@ -190,7 +190,7 @@ fn transcript_path_access_is_indexed_and_counts_stay_per_transcript() {
 
 #[test]
 fn session_access_uses_indexes_and_grep_bounds_the_first_sqlite_step() {
-    let (_dir, mut store, _) = indexed(Agent::Claude, include_str!("../fixtures/claude.jsonl"));
+    let (_dir, mut store, roots) = indexed(Agent::Claude, include_str!("../fixtures/claude.jsonl"));
     let filters = Filters {
         session: Some("session".into()),
         ..Filters::default()
@@ -223,6 +223,40 @@ fn session_access_uses_indexes_and_grep_bounds_the_first_sqlite_step() {
         );
     }
     store.db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000000) INSERT INTO event_rows(file_id,line_no,byte_off,byte_len,ordinal,raw_hash,role,role_source,kind,kind_source,model_source,ok_source,line_role_first,canonical,call_ok_source) SELECT r.file_id,n.i+100,r.byte_off,r.byte_len,0,r.raw_hash,r.role,r.role_source,r.kind,r.kind_source,r.model_source,r.ok_source,1,1,CASE WHEN r.kind='tool_call' THEN 'none' END FROM n JOIN event_rows r ON r.id=1;").unwrap();
+    // The million assistant events must not stand between an agent and
+    // the nearest user-role line, even before SQLite gathers statistics.
+    let target = format!("{}/session.jsonl:500000", roots[0].path.display());
+    for analyze in [false, true] {
+        if analyze {
+            store.db.execute_batch("ANALYZE").unwrap();
+        }
+        let plan = |sql: &str| {
+            store
+                .db
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join(" ")
+        };
+        let anchor = plan(
+            "SELECT line_no FROM user_lines WHERE file_id=1 AND id<=999999 AND line_no<500000 ORDER BY line_no DESC LIMIT 1",
+        );
+        assert!(anchor.contains("events_user_lines"), "{anchor}");
+        let messages = plan(
+            "SELECT text FROM events WHERE role='user' AND kind='message' AND ts>='2026' ORDER BY ts",
+        );
+        assert!(!messages.contains("events_user_lines"), "{messages}");
+        store.db.progress_handler(10_000, Some(|| true)).unwrap();
+        let (_, coverage) = query::show(&store.db, &target, 0, 1, None).unwrap();
+        let window = coverage.window.unwrap();
+        assert!(window.previous_user.unwrap().ends_with(":4"));
+        assert_eq!(window.next_user, None);
+        assert_eq!(window.last_event_line, Some(1_000_100));
+        store.db.progress_handler(0, None::<fn() -> bool>).unwrap();
+    }
     store.db.progress_handler(10_000, Some(|| true)).unwrap();
     let (tail, _) = query::show(&store.db, "session", 0, 1, Some((1, 1_000_099, 0))).unwrap();
     assert_eq!(tail[0].line_no, 1_000_100);
@@ -350,22 +384,17 @@ fn lookup_cjk_latin_filters_and_show_references() {
 }
 
 #[test]
-fn a_range_read_reuses_its_prepared_lookup() {
-    let (_dir, store, _) = indexed(Agent::Claude, include_str!("../fixtures/claude.jsonl"));
-    let (hits, coverage) = query::show(&store.db, "session", 3, 100, None).unwrap();
-    assert!(!hits.is_empty());
-    assert!(coverage.records > 1);
-    // The statement `read_range` caches, fetched back from the cache.
-    let lookup = store
-        .db
-        .prepare_cached(
-            "SELECT f.dev,f.inode,r.raw_hash FROM event_rows r JOIN files f ON f.id=r.file_id WHERE r.id=?",
-        )
-        .unwrap();
-    assert_eq!(
-        lookup.get_status(rusqlite::StatementStatus::Run),
-        coverage.records as i32
-    );
+fn show_reuses_the_window_lookup_across_targets() {
+    let (_dir, store, roots) = indexed(Agent::Claude, include_str!("../fixtures/claude.jsonl"));
+    let path = roots[0].path.join("session.jsonl");
+    for line in 1..=4 {
+        let target = format!("{}:{line}", path.display());
+        query::show(&store.db, &target, 0, 100, None).unwrap();
+    }
+    let lookup = store.db.prepare_cached(
+        "SELECT line_no FROM user_lines WHERE file_id=? AND id<=? AND line_no>? ORDER BY line_no LIMIT 1"
+    ).unwrap();
+    assert_eq!(lookup.get_status(rusqlite::StatementStatus::Run), 4);
     assert_eq!(lookup.get_status(rusqlite::StatementStatus::RePrepare), 0);
 }
 
@@ -789,9 +818,8 @@ fn search_fails_rather_than_finish_its_excerpts_past_the_deadline() {
 
 #[test]
 fn search_excerpts_many_long_hits_without_stopping_early() {
-    // Enough long hits that the excerpt's statements reach SQLite's progress
-    // handler, which checks the deadline every 1,000 steps and must not stop
-    // them before it.
+    // Read the first excluded session to distinguish a full page from a
+    // low limit, but none of the lower-ranked bodies.
     let transcripts: Vec<(String, String)> = (0..100)
         .map(|n| {
             let lines = (0..3)
@@ -808,6 +836,21 @@ fn search_excerpts_many_long_hits_without_stopping_early() {
         .map(|(id, t)| (id.as_str(), t.as_str()))
         .collect();
     let (_dir, mut store, _) = indexed_files(Agent::Claude, &transcripts);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counter = reads.clone();
+    store
+        .db
+        .create_scalar_function(
+            "count_text",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |ctx| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                ctx.get::<String>(0)
+            },
+        )
+        .unwrap();
+    store.db.execute_batch("CREATE TEMP VIEW event_texts AS SELECT event_id,count_text(text) AS text,truncated FROM main.event_texts").unwrap();
     let page = query::search(
         &mut store.db,
         "manyneedle",
@@ -816,6 +859,9 @@ fn search_excerpts_many_long_hits_without_stopping_early() {
         Duration::from_secs(2),
     )
     .unwrap();
+    assert_eq!(page.ranked.matched_sessions, 100);
+    assert!(page.sessions.len() < 100);
+    assert_eq!(reads.load(Ordering::Relaxed), 3 * (page.sessions.len() + 1));
     assert!(!page.sessions.is_empty());
     for session in &page.sessions {
         assert_eq!(session.cut.len(), session.hits.len());
@@ -1455,9 +1501,8 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
         let path_for_hook = path.clone();
         let reads = Arc::new(AtomicUsize::new(0));
         let reads_hook = reads.clone();
-        // `show_snapshot` fetches event_rows once, then `read_range` queries
-        // `files` once per range. Call 1 reads range 1 and fills the 64 KiB
-        // plain read buffer; call 2 mutates the file before range 2 is read.
+        // Stepping the second row must mutate the file after the first
+        // range fills the 64 KiB plain read buffer.
         store
             .db
             .create_scalar_function(
@@ -1543,15 +1588,15 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
             .db
             .create_scalar_function("count_row", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
                 counter.fetch_add(1, Ordering::Relaxed);
-                ctx.get::<i64>(0)
+                ctx.get::<Vec<u8>>(0)
             })
             .unwrap();
         store
             .db
             .execute_batch(
                 "CREATE TEMP VIEW event_rows AS
-                 SELECT id,file_id,line_no,byte_off,count_row(byte_len) AS byte_len,ordinal,
-                        raw_hash,native_id,ts,role,role_source,kind,kind_source,model,model_source,
+                 SELECT id,file_id,line_no,byte_off,byte_len,ordinal,
+                        count_row(raw_hash) AS raw_hash,native_id,ts,role,role_source,kind,kind_source,model,model_source,
                         tool,call_id,ok,ok_source,exit_code,line_role_first,canonical,call_ok,
                         call_ok_source,call_event_id
                  FROM main.event_rows",
@@ -1637,6 +1682,16 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
         );
         // A single scan finishing past the 64-row serial prefix inside the
         // chunk loop must end complete=true.
+        let displayed = Arc::new(AtomicUsize::new(0));
+        let counter = displayed.clone();
+        store
+            .db
+            .create_scalar_function("count_display", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                ctx.get::<String>(0)
+            })
+            .unwrap();
+        store.db.execute_batch("CREATE TEMP VIEW sessions AS SELECT file_id,agent,count_display(session_id) AS session_id,path,min_ts,max_ts FROM main.sessions").unwrap();
         let (all_hits, all_cov) = query::scan(
             &mut store.db,
             "chunkneedle",
@@ -1648,6 +1703,7 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
         .unwrap();
         assert_eq!(all_hits.len(), 4);
         assert!(!all_cov.incomplete);
+        assert_eq!(displayed.load(Ordering::Relaxed), all_hits.len());
     }
 
     // 5. A single record larger than CHUNK_BYTES (2 MiB) right after the
@@ -1739,4 +1795,58 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
         assert_eq!(hits.len(), 1);
         assert!(!cov.incomplete);
     }
+}
+
+#[test]
+fn deleting_transcripts_leaves_the_scores_of_a_fresh_index() {
+    let line = |id: &str, text: &str| {
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"user","uuid":id,"sessionId":id,"message":{"role":"user","content":text}})
+        )
+    };
+    let keep: String = [
+        "API权限",
+        "权限 api access control",
+        "apple",
+        "orange",
+        "grape",
+        "pear",
+        "peach",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, t)| line(&format!("u{i}"), t))
+    .collect();
+    // A deleted event may have no full-text document to remove.
+    let removed = line("gone", &"unrelated ".repeat(180)) + &crate::common::withheld_output();
+
+    let (_dir, mut store, roots) =
+        indexed_files(Agent::Claude, &[("keep", &keep), ("remove", &removed)]);
+    let (_fresh, other, _) = indexed_files(Agent::Claude, &[("keep", &keep)]);
+    let scores = |db: &rusqlite::Connection| {
+        db.prepare("SELECT e.line_no,bm25(fts) FROM fts JOIN event_rows e ON e.id=fts.rowid WHERE fts MATCH ? ORDER BY 2,1")
+            .unwrap().query_map([query::fts_query("权限 API").unwrap()],|r| Ok((r.get::<_,i64>(0)?,r.get::<_,f64>(1)?)))
+            .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    };
+    let counts: (i64, i64) = store
+        .db
+        .query_row(
+            "SELECT (SELECT count(*) FROM event_rows),(SELECT count(*) FROM fts)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (9, 8));
+    let expected = scores(&other.db);
+    assert_eq!(expected.len(), 2);
+    assert_ne!(scores(&store.db), expected);
+    fs::remove_file(roots[0].path.join("remove.jsonl")).unwrap();
+    store.refresh(&roots, false, None).unwrap();
+    assert_eq!(scores(&store.db), expected);
+    store
+        .db
+        .execute("INSERT INTO fts(fts) VALUES('optimize')", [])
+        .unwrap();
+    assert_eq!(scores(&store.db), expected);
 }

@@ -60,6 +60,12 @@ CREATE TABLE IF NOT EXISTS event_rows (
 -- `call_pairing`, `derived_facts`.
 -- `line_role_first` marks the first event of its role on its source line, the one that
 -- grep and show display. Rule: docs/formats.md `line_role_record`.
+-- The first event of this role represents the whole source line, including
+-- copied history. Rule: docs/formats.md `user_lines`.
+CREATE INDEX IF NOT EXISTS events_user_lines ON event_rows(file_id,line_no)
+ WHERE role='user' AND line_role_first=1;
+CREATE VIEW IF NOT EXISTS user_lines AS
+ SELECT file_id,line_no,id FROM event_rows WHERE role='user' AND line_role_first=1;
 CREATE INDEX IF NOT EXISTS events_time ON event_rows(ts);
 CREATE INDEX IF NOT EXISTS events_native ON event_rows(native_id,kind) WHERE native_id IS NOT NULL;
 -- Calls and results pair by call ID within a session.

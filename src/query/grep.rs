@@ -47,8 +47,23 @@ impl SelectedFile {
 }
 
 struct RangeRow {
-    item: Hit,
+    position: Position,
+    event_id: i64,
+    byte_off: u64,
+    byte_len: u64,
     raw_hash: [u8; 32],
+}
+
+impl RangeRow {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            position: (row.get(0)?, row.get(1)?, row.get(2)?),
+            event_id: row.get(3)?,
+            byte_off: row.get(4)?,
+            byte_len: row.get(5)?,
+            raw_hash: row.get(6)?,
+        })
+    }
 }
 
 struct WorkChunk {
@@ -59,9 +74,19 @@ struct WorkChunk {
 }
 
 enum RowOutcome {
-    Hit { item: Box<Hit>, bytes: u64 },
-    Miss { position: Position, bytes: u64 },
-    Unavailable { position: Position },
+    Hit {
+        event_id: i64,
+        body: Body,
+        cut: Vec<Cut>,
+        bytes: u64,
+    },
+    Miss {
+        position: Position,
+        bytes: u64,
+    },
+    Unavailable {
+        position: Position,
+    },
 }
 
 struct ChunkOutcome {
@@ -112,13 +137,19 @@ pub fn scan(
         let (events, event_args) = filters.event_sql();
         // Rule: docs/formats.md `line_role_record`.
         let mut stmt = db.prepare(&format!(
-            "SELECT {COLUMNS},e.raw_hash FROM event_rows e JOIN sessions s ON s.file_id=e.file_id
+            "SELECT e.file_id,e.line_no,e.ordinal,e.id,e.byte_off,e.byte_len,e.raw_hash FROM event_rows e
              WHERE e.file_id=? AND (e.line_no,e.ordinal)>(?,?) AND e.line_role_first=1 AND {events}
               AND NOT {IN_FLIGHT_LOOKUP}
              ORDER BY e.line_no,e.ordinal"
         ))?;
+        // Only matches need display metadata. Both statements share the
+        // caller's snapshot. Rule: docs/formats.md `grep_traversal`.
+        let mut display = db.prepare(&format!(
+            "SELECT {COLUMNS} FROM event_rows e JOIN sessions s ON s.file_id=e.file_id WHERE e.id=?"
+        ))?;
         scan_files(
             &mut stmt,
+            &mut display,
             &mut files,
             &event_args,
             &pattern,
@@ -136,6 +167,7 @@ pub fn scan(
 
 fn scan_files(
     stmt: &mut rusqlite::Statement<'_>,
+    display: &mut rusqlite::Statement<'_>,
     files: &mut [SelectedFile],
     event_args: &[Value],
     pattern: &Regex,
@@ -172,13 +204,10 @@ fn scan_files(
                 break;
             };
             serial_left -= 1;
-            let row = RangeRow {
-                item: hit(row)?,
-                raw_hash: row.get(12)?,
-            };
-            read_pos = row.item.position;
+            let row = RangeRow::read(row)?;
+            read_pos = row.position;
             let outcome = eval_row(file, row, pattern, &mut source, &mut buf)?;
-            if commit_row(outcome, state) {
+            if commit_row(outcome, state, display)? {
                 return Ok(true);
             }
             if serial_left == 0 {
@@ -224,7 +253,7 @@ fn scan_files(
                 compressed_sources.insert(outcome.file_id, src);
             }
             for row in outcome.rows {
-                if commit_row(row, state) {
+                if commit_row(row, state, display)? {
                     return Ok(true);
                 }
             }
@@ -290,15 +319,14 @@ fn load_chunk_batch(
                 more_in_file = true;
                 break;
             }
-            let item = hit(row)?;
+            let item = RangeRow::read(row)?;
             if !chunk_rows.is_empty() && chunk_bytes.saturating_add(item.byte_len) > CHUNK_BYTES {
                 more_in_file = true;
                 break;
             }
-            let raw_hash: [u8; 32] = row.get(12)?;
             chunk_bytes = chunk_bytes.saturating_add(item.byte_len);
             *read_pos = item.position;
-            chunk_rows.push(RangeRow { item, raw_hash });
+            chunk_rows.push(item);
         }
         let file_done = !more_in_file;
         if file_done {
@@ -382,27 +410,29 @@ fn scan_chunk(chunk: WorkChunk, pattern: &Regex, deadline: Instant) -> ChunkOutc
 /// error propagation are identical.
 fn eval_row(
     file: &SelectedFile,
-    mut row: RangeRow,
+    row: RangeRow,
     pattern: &Regex,
     source: &mut Option<CachedSource>,
     buf: &mut Vec<u8>,
 ) -> Result<RowOutcome> {
-    let position = row.item.position;
+    let position = row.position;
     match read_verified_into(
-        &row.item.path,
+        &file.path,
         (file.dev, file.inode),
         &row.raw_hash,
-        row.item.byte_off,
-        row.item.byte_len,
+        row.byte_off,
+        row.byte_len,
         source,
         buf,
     ) {
         Ok(()) => {
             let bytes = buf.len() as u64;
             if matches_bytes(pattern, buf) {
-                excerpt(&mut row.item, display_range(buf)?.to_string(), pattern);
+                let (body, cut) = excerpt(display_range(buf)?.to_string(), pattern);
                 Ok(RowOutcome::Hit {
-                    item: Box::new(row.item),
+                    event_id: row.event_id,
+                    body,
+                    cut,
                     bytes,
                 })
             } else {
@@ -415,21 +445,33 @@ fn eval_row(
 
 /// Commits one evaluated row into `state`, returning `true` when the page is
 /// full or `limit` has been reached.
-fn commit_row(outcome: RowOutcome, state: &mut ScanState) -> bool {
-    match outcome {
-        RowOutcome::Hit { item, bytes } => {
+fn commit_row(
+    outcome: RowOutcome,
+    state: &mut ScanState,
+    display: &mut rusqlite::Statement<'_>,
+) -> Result<bool> {
+    Ok(match outcome {
+        RowOutcome::Hit {
+            event_id,
+            body,
+            cut,
+            bytes,
+        } => {
             if state.hits.len() >= state.limit {
-                return true;
+                return Ok(true);
             }
-            let size = line_len(&*item, "hit");
+            let mut item = display.query_row([event_id], hit)?;
+            item.body = body;
+            item.cut = cut;
+            let size = line_len(&item, "hit");
             if !state.hits.is_empty() && state.used + size > PAGE_BYTES {
-                return true;
+                return Ok(true);
             }
             state.cursor = item.position;
             state.coverage.records += 1;
             state.coverage.bytes += bytes;
             state.used += size;
-            state.hits.push(*item);
+            state.hits.push(item);
             state.hits.len() >= state.limit
         }
         RowOutcome::Miss { position, bytes } => {
@@ -445,7 +487,7 @@ fn commit_row(outcome: RowOutcome, state: &mut ScanState) -> bool {
             state.coverage.incomplete = true;
             false
         }
-    }
+    })
 }
 
 fn matches_bytes(pattern: &Regex, bytes: &[u8]) -> bool {
@@ -455,11 +497,12 @@ fn matches_bytes(pattern: &Regex, bytes: &[u8]) -> bool {
     }
 }
 
-/// Gives `item` the redacted record text `display`, whole when it fits
+/// Returns the redacted record text `display`, whole when it fits
 /// [`EXCERPT_BYTES`], and otherwise the window around the first match of
 /// `pattern` in it, or its prefix when redaction or re-serialization left no
 /// match there. Rule: docs/formats.md `grep_excerpt`.
-fn excerpt(item: &mut Hit, display: String, pattern: &Regex) {
+fn excerpt(display: String, pattern: &Regex) -> (Body, Vec<Cut>) {
+    let mut cut = Vec::new();
     let found = pattern.find(&display).map(|m| m.range());
     let match_located = found.is_some();
     let text = if display.len() <= EXCERPT_BYTES {
@@ -468,7 +511,7 @@ fn excerpt(item: &mut Hit, display: String, pattern: &Regex) {
         let window = found.map_or(0..display.floor_char_boundary(EXCERPT_BYTES), |m| {
             match_window(&display, m)
         });
-        item.cut = vec![Cut {
+        cut = vec![Cut {
             field: "/text".to_owned(),
             bytes: display.len(),
             offset: window.start,
@@ -476,10 +519,13 @@ fn excerpt(item: &mut Hit, display: String, pattern: &Regex) {
         }];
         display[window].to_owned()
     };
-    item.body = Body::Excerpt {
-        text,
-        match_located,
-    };
+    (
+        Body::Excerpt {
+            text,
+            match_located,
+        },
+        cut,
+    )
 }
 
 /// The transcripts `filters` selects, from `first` on, in file ID order,

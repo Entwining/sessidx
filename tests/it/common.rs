@@ -69,11 +69,14 @@ pub fn stream(out: &Output, exit: i32) -> Vec<Value> {
         assert_eq!(begin["type"], "begin", "{begin}");
         assert_eq!(begin["complete"], end["complete"]);
         assert_eq!(begin["stale"], end["stale"]);
+        assert_eq!(begin.get("window"), end.get("window"));
         assert_eq!(begin["returned"], end["searched"]["returned"]);
         if end["searched"]["unit"] == "session_hits" {
             assert!(begin.get("more").is_none());
             assert_eq!(end.get("next"), Some(&Value::Null));
             assert_eq!(begin["matched_sessions"], end["matched_sessions"]);
+            assert_eq!(begin["tool_output_prefix_bytes"], 2048);
+            assert_eq!(end["tool_output_prefix_bytes"], 2048);
             assert_eq!(begin.get("ended_by"), end.get("ended_by"));
         } else {
             assert_eq!(begin["more"], !end["next"].is_null());
@@ -239,4 +242,13 @@ pub fn truncated(hit: &query::Hit) -> bool {
             ..
         }
     )
+}
+
+pub fn withheld_output() -> String {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/output-prefix.json")).unwrap();
+    let mut record = fixture[0]["record"].clone();
+    record["message"]["content"][0]["content"] =
+        serde_json::json!(format!("{} failure at end", "x".repeat(2049)));
+    record.to_string() + "\n"
 }

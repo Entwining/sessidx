@@ -262,6 +262,9 @@ fn end(
     if let Some(refresh) = refresh {
         record["refresh"] = json!(refresh);
     }
+    if let Some(window) = &coverage.window {
+        record["window"] = json!(window);
+    }
     if let Some(filtered_out) = &coverage.filtered_out {
         record["filtered_out"] = json!(filtered_out);
     }
@@ -300,6 +303,9 @@ fn finish_page<T: Serialize>(
     unit: &str,
 ) -> Result<i32> {
     let mut begin = json!({"complete": complete(Some(refresh), coverage), "stale": refresh.stale, "returned": records.len()});
+    if let Some(window) = &coverage.window {
+        begin["window"] = json!(window);
+    }
     match &coverage.ranked {
         Some(ranked) => merge(&mut begin, ranked)?,
         None => begin["more"] = json!(cursor.is_some()),
@@ -385,7 +391,7 @@ fn run(cli: Cli) -> Result<i32> {
 fn refreshed_snapshot(path: &Path, roots: &[Root]) -> Result<(Store, Refresh)> {
     let mut store = Store::open(path)?;
     let refresh = store.refresh(roots, false, Some(sessidx::BUDGET))?;
-    store.db.execute_batch("BEGIN")?;
+    store.begin_snapshot(&refresh)?;
     Ok((store, refresh))
 }
 
