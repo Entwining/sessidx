@@ -38,6 +38,24 @@ fn resolve_target(db: &Connection, target: &str, around: usize) -> Result<(i64, 
     }
 }
 
+/// Where a page starts: at the first line, after the cursor, or at it when
+/// `within` continues a record split across pages. Rule: docs/formats.md
+/// `show_seek`.
+fn start(
+    file: i64,
+    first: i64,
+    after: Option<Position>,
+    within: bool,
+) -> Result<(i64, i64, &'static str)> {
+    match after {
+        Some((after_file, line, ordinal)) => {
+            anyhow::ensure!(after_file == file, CURSOR_MISMATCH);
+            Ok((line, ordinal, if within { ">=" } else { ">" }))
+        }
+        None => Ok((first, 0, ">=")),
+    }
+}
+
 /// The records of one transcript, or of the lines around `path:line`, after
 /// `after`, among events up to `high_water`.
 pub fn show_snapshot(
@@ -50,31 +68,15 @@ pub fn show_snapshot(
     high_water: i64,
 ) -> Result<(Vec<Hit>, Coverage)> {
     let (file, lines) = resolve_target(db, target, around)?;
-    let (line, ordinal) = match after {
-        Some((after_file, line, ordinal)) => {
-            anyhow::ensure!(after_file == file, CURSOR_MISMATCH);
-            (line, ordinal)
-        }
-        None => (0, 0),
-    };
-    // A record continued inside its JSON text is shown again from `within`.
-    let resume = if within.is_some() { ">=" } else { ">" };
+    let (line, ordinal, resume) = start(file, lines.0, after, within.is_some())?;
     let rows = db
         .prepare_cached(&format!(
             "SELECT {COLUMNS} FROM event_rows e JOIN sessions s ON s.file_id=e.file_id
-             WHERE e.file_id=? AND e.line_no BETWEEN ? AND ? AND (e.line_no,e.ordinal){resume}(?,?)
+             WHERE e.file_id=? AND (e.line_no,e.ordinal){resume}(?,?) AND e.line_no<=?
              AND e.id<=? AND e.line_role_first=1 ORDER BY e.line_no,e.ordinal LIMIT ?"
         ))?
         .query_map(
-            params_from_iter([
-                file,
-                lines.0,
-                lines.1,
-                line,
-                ordinal,
-                high_water,
-                (limit + 1) as i64,
-            ]),
+            params_from_iter([file, line, ordinal, lines.1, high_water, (limit + 1) as i64]),
             hit,
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -152,20 +154,12 @@ pub fn show_messages_snapshot(
     high_water: i64,
 ) -> Result<(Vec<Hit>, Coverage)> {
     let (file, lines) = resolve_target(db, target, around)?;
-    let (line, ordinal) = match after {
-        Some((after_file, line, ordinal)) => {
-            anyhow::ensure!(after_file == file, CURSOR_MISMATCH);
-            (line, ordinal)
-        }
-        None => (0, 0),
-    };
-    let resume = if within.is_some() { ">=" } else { ">" };
+    let (line, ordinal, resume) = start(file, lines.0, after, within.is_some())?;
     let mut args: Vec<Value> = vec![
         Value::Integer(file),
-        Value::Integer(lines.0),
-        Value::Integer(lines.1),
         Value::Integer(line),
         Value::Integer(ordinal),
+        Value::Integer(lines.1),
         Value::Integer(high_water),
     ];
     let role_clause = match role {
@@ -180,7 +174,7 @@ pub fn show_messages_snapshot(
         "SELECT {COLUMNS},t.text,t.truncated FROM event_rows e
          JOIN sessions s ON s.file_id=e.file_id
          JOIN event_texts t ON t.event_id=e.id
-         WHERE e.file_id=? AND e.line_no BETWEEN ? AND ? AND (e.line_no,e.ordinal){resume}(?,?)
+         WHERE e.file_id=? AND (e.line_no,e.ordinal){resume}(?,?) AND e.line_no<=?
          AND e.id<=? AND e.kind='message' AND {role_clause} AND t.text<>''
          ORDER BY e.line_no,e.ordinal LIMIT ?"
     ))?;
