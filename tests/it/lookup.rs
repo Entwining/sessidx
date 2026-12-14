@@ -90,12 +90,12 @@ fn transcript_path_access_is_indexed_and_counts_stay_per_transcript() {
     assert!(
         !plan
             .iter()
-            .any(|step| step == "SCAN e" || step.starts_with("SCAN e ")),
+            .any(|step| step == "SCAN events_row" || step.starts_with("SCAN events_row ")),
         "{path_query}: {plan:?}"
     );
     assert!(
         plan.iter()
-            .any(|step| step.starts_with("SEARCH e ") && step.contains("file_id=?")),
+            .any(|step| step.starts_with("SEARCH events_row ") && step.contains("file_id=?")),
         "{path_query}: {plan:?}"
     );
     let counts = |key| {
@@ -218,7 +218,7 @@ fn session_access_uses_indexes_and_grep_bounds_the_first_sqlite_step() {
             .unwrap();
         assert!(
             plan.iter()
-                .any(|s| s.starts_with("SEARCH e ") && s.contains("(file_id=?)")),
+                .any(|s| s.starts_with("SEARCH events_row ") && s.contains("(file_id=?)")),
             "{plan:?}"
         );
     }

@@ -1,4 +1,5 @@
 use crate::{
+    join_views,
     model::name,
     query::{Filters, fts_query, session_file, with_deadline},
     store::{DAILY_COUNTS, PROGRAM_COUNTS, Rollup},
@@ -477,9 +478,10 @@ pub fn sql(db: &mut Connection, sql: &str, bind_session: Option<&str>) -> Result
     )?;
     db.execute_batch("PRAGMA query_only=ON;")?;
     let deadline = Instant::now() + crate::BUDGET;
+    let substituted = std::cell::Cell::new(false);
     let result = with_deadline(db, deadline, |db| {
         let mut batch = rusqlite::Batch::new(db, sql);
-        let mut stmt = batch.next()?.ok_or_else(|| anyhow::anyhow!("empty SQL"))?;
+        let stmt = batch.next()?.ok_or_else(|| anyhow::anyhow!("empty SQL"))?;
         anyhow::ensure!(batch.next()?.is_none(), "sql accepts exactly one statement");
         anyhow::ensure!(stmt.readonly(), "sql accepts one read-only SELECT");
         let first = sql
@@ -505,6 +507,13 @@ pub fn sql(db: &mut Connection, sql: &str, bind_session: Option<&str>) -> Result
             _ => anyhow::bail!(
                 "use --bind-session ID with WHERE file_id = :file_id or omit both. No other SQL parameters are supported"
             ),
+        };
+        // Rule: docs/formats.md `sql_join_views`.
+        let mut stmt = if join_views::substitute(db, sql)? {
+            substituted.set(true);
+            db.prepare(sql)?
+        } else {
+            stmt
         };
         let mut rows = stmt.query(rusqlite::params_from_iter(file))?;
         let mut result = Vec::new();
@@ -539,6 +548,9 @@ pub fn sql(db: &mut Connection, sql: &str, bind_session: Option<&str>) -> Result
         )),
         Err(e) => Err(e),
     };
+    if substituted.get() {
+        join_views::restore(db)?;
+    }
     db.execute_batch("PRAGMA query_only=OFF;")?;
     outcome
 }
@@ -554,14 +566,8 @@ const MAX_PLAN_BYTES: usize = 512;
 /// it; bounded so a complex query cannot turn the error into pages. Rule:
 /// docs/formats.md `sql_deadline`.
 fn plan(db: &Connection, sql: &str) -> String {
-    let steps = db
-        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-        .and_then(|mut stmt| {
-            // QPSG makes the plan independent of the bound file ID.
-            stmt.raw_query()
-                .mapped(|r| r.get::<_, String>(3))
-                .collect::<rusqlite::Result<Vec<_>>>()
-        })
+    let steps = join_views::query_plan(db, sql)
+        .map(|plan| plan.into_iter().map(|step| step.detail).collect::<Vec<_>>())
         .unwrap_or_default();
     if steps.is_empty() {
         return String::new();
