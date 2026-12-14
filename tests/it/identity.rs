@@ -310,7 +310,7 @@ fn events_read_bodies_only_when_a_query_names_them() {
         "SELECT kind,count(*) FROM events GROUP BY 1",
         "SELECT agent,model,count(*) FROM events WHERE kind='tool_call' GROUP BY 1,2",
     ] {
-        assert!(!plan(sql).contains("event_texts"), "{sql}");
+        assert!(!plan(sql).contains("events_text"), "{sql}");
     }
-    assert!(plan("SELECT text FROM events").contains("event_texts"));
+    assert!(plan("SELECT text FROM events").contains("events_text"));
 }

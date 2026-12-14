@@ -13,6 +13,7 @@ mod cursors;
 mod derived;
 mod docs;
 mod identity;
+mod join_views;
 mod lookup;
 mod messages;
 mod outcomes;

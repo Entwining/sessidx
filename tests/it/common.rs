@@ -199,6 +199,19 @@ pub fn search_hits(
 }
 
 pub fn snapshot(store: &Store) -> Vec<String> {
+    // `sql` reads an event's session columns by `file_id` where it swaps the
+    // join views (docs/formats.md `sql_join_views`), which equals the join
+    // only while every event and request row has its transcript's session.
+    let without_session: i64 = store
+        .db
+        .query_row(
+            "SELECT (SELECT count(*) FROM event_rows WHERE file_id NOT IN (SELECT file_id FROM sessions))
+             + (SELECT count(*) FROM usage_rows WHERE file_id NOT IN (SELECT file_id FROM sessions))",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(without_session, 0);
     store.db.prepare("SELECT session_id,line_no,byte_off,byte_len,ordinal,role,kind,coalesce(model,''),coalesce(text,''),ok_source FROM events ORDER BY line_no,ordinal").unwrap()
         .query_map([], |r| { Ok((0..10).map(|i| match r.get_ref(i).unwrap() { rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(), rusqlite::types::ValueRef::Integer(n) => n.to_string(), _ => String::new() }).collect::<Vec<_>>().join("|")) }).unwrap().map(Result::unwrap).collect()
 }

@@ -142,8 +142,8 @@ fn canonical_message_text_joins_its_fragments_in_the_kept_transcript() {
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
     for probe in [
-        "SEARCH f USING INDEX events_native (native_id=? AND kind=?)",
-        "SEARCH d USING INDEX events_native (native_id=? AND kind=? AND rowid<?)",
+        "SEARCH canonical_events_fragment USING INDEX events_native (native_id=? AND kind=?)",
+        "SEARCH canonical_events_repeat USING INDEX events_native (native_id=? AND kind=? AND rowid<?)",
     ] {
         assert!(plan.iter().any(|s| s == probe), "{plan:?}");
     }
