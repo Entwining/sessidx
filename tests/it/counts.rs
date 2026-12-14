@@ -159,9 +159,10 @@ fn doctor_reports_stored_coverage_gaps_and_sql_bounds() {
         Some("session"),
     ).unwrap_err();
     let err = err.to_string();
+    // SQLite counts no scan step for a recursion's queue, so nothing is named.
     let plan = err
-        .strip_prefix("SQL exceeded two seconds; narrow it by session_id or ts, match words with `id IN (SELECT rowid FROM fts WHERE fts MATCH fts_query('WORDS'))` instead of `text LIKE`, or aggregate fewer rows. Plan SQLite would choose, outermost step first, where SCAN reads a whole table or index: ")
-        .unwrap();
+        .strip_prefix("SQL exceeded two seconds, and neither its plan nor SQLite's counters single out a step; narrow it by `ts`, `file_id`, or a session's transcripts, or aggregate fewer rows. Plan, outermost step first, where SCAN reads a whole table or index: ")
+        .unwrap_or_else(|| panic!("{err}"));
     assert!(plan.contains("RECURSIVE STEP; SCAN n"), "{plan}");
     let overflow =
         counting::sql(&mut store.db, "SELECT abs(-9223372036854775808) AS n", None).unwrap_err();

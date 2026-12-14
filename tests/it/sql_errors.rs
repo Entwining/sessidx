@@ -1,0 +1,337 @@
+//! `sql` errors name what a caller needs for its next query. Rules:
+//! docs/formats.md `sql_timeout_cause` and `sql_missing_column`.
+
+use crate::common::indexed_files;
+use sessidx::{
+    counting, join_views,
+    model::Agent,
+    sql_timeout::{HISTORY, Work, causes},
+    store::Store,
+};
+
+/// The join-view fixture's transcripts, whose plans have the shapes below.
+fn store() -> (tempfile::TempDir, Store) {
+    let (dir, store, _) = indexed_files(Agent::Codex, &[]);
+    store
+        .db
+        .execute_batch(include_str!("../fixtures/join-views.sql"))
+        .unwrap();
+    (dir, store)
+}
+
+/// The plan of `sql` over the stored views, and its counters run to the end.
+fn run(store: &Store, sql: &str) -> (Vec<join_views::Step>, Work) {
+    let mut stmt = store.db.prepare(sql).unwrap();
+    let mut rows = stmt.raw_query();
+    while rows.next().unwrap().is_some() {}
+    drop(rows);
+    let work = Work::of(&stmt);
+    (join_views::query_plan(&store.db, sql).unwrap(), work)
+}
+
+/// The first words of each cause, which name it.
+fn named(plan: &[join_views::Step], work: Work) -> Vec<String> {
+    causes(plan, work)
+        .iter()
+        .map(|cause| cause.split(" (").next().unwrap().to_owned())
+        .collect()
+}
+
+/// The rows `sql` returns, sorted, and whether its plan, with the view
+/// swap `sql` makes, still materializes a view that joins `sessions`.
+fn answer(store: &mut Store, sql: &str) -> (Vec<String>, bool) {
+    let mut rows: Vec<String> = counting::sql(&mut store.db, sql, None)
+        .unwrap()
+        .into_iter()
+        .map(|row| row.to_string())
+        .collect();
+    rows.sort();
+    store.db.execute_batch("PRAGMA query_only=ON").unwrap();
+    let kept = join_views::substitute(&store.db, sql).unwrap();
+    let plan = join_views::query_plan(&store.db, sql).unwrap();
+    if kept {
+        join_views::restore(&store.db).unwrap();
+    }
+    store.db.execute_batch("PRAGMA query_only=OFF").unwrap();
+    (rows, !join_views::materialized_views(&plan).is_empty())
+}
+
+/// The text between the backticks that follow `after` in `cause`.
+fn quoted<'a>(cause: &'a str, after: &str) -> &'a str {
+    cause
+        .split_once(after)
+        .and_then(|(_, rest)| rest.strip_prefix('`'))
+        .and_then(|rest| rest.split_once('`'))
+        .map(|(quoted, _)| quoted)
+        .unwrap_or_else(|| panic!("{after}: {cause}"))
+}
+
+#[test]
+fn a_materialized_view_is_a_possible_cause_whose_rewrite_returns_the_same_rows() {
+    let (_dir, mut store) = store();
+    let none = Work::default();
+    // Files 1 and 2 share a session and file 4 has no event, so a join on
+    // `file_id` in place of `session_id` would count other rows.
+    let sql = "SELECT d.file_id,count(x.id) AS n FROM sessions d LEFT JOIN events x ON x.session_id = d.session_id GROUP BY 1";
+    let (plan, _) = run(&store, sql);
+    let found = causes(&plan, none);
+    assert_eq!(
+        named(&plan, none),
+        ["possibly SQLite building every row of `events` with its session"],
+        "{found:?}"
+    );
+    let condition = quoted(&found[0], "such as ");
+    let rewritten = sql.replace(condition, quoted(&found[0], "written on `file_id` as "));
+    assert_ne!(rewritten, sql);
+    let (rows, materialized) = answer(&mut store, sql);
+    assert!(materialized);
+    assert_eq!(
+        rows,
+        [
+            r#"{"file_id":1,"n":10}"#,
+            r#"{"file_id":2,"n":10}"#,
+            r#"{"file_id":3,"n":3}"#,
+            r#"{"file_id":4,"n":0}"#
+        ]
+    );
+    assert_eq!(answer(&mut store, &rewritten), (rows, false), "{rewritten}");
+
+    // A driver filtered by its session, on the same rewrite.
+    let sql = "SELECT d.id,x.id AS result FROM events d LEFT JOIN events x ON x.call_event_id=d.id WHERE d.session_id = 'thread-3'";
+    let rewritten = sql.replace(
+        "d.session_id = 'thread-3'",
+        "d.file_id IN (SELECT file_id FROM sessions WHERE session_id = 'thread-3')",
+    );
+    let (rows, materialized) = answer(&mut store, sql);
+    assert!(materialized && rows.len() == 3, "{rows:?}");
+    assert_eq!(answer(&mut store, &rewritten), (rows, false));
+
+    // An outer DISTINCT, applied to a materialized subquery without one.
+    let inner =
+        "SELECT x.id FROM sessions d LEFT JOIN events x ON x.file_id=d.file_id WHERE d.file_id=1";
+    let sql = inner.replacen("SELECT", "SELECT DISTINCT", 1);
+    let (plan, _) = run(&store, &sql);
+    let found = causes(&plan, none);
+    let form = quoted(&found[0], "an outer `DISTINCT` applied as ");
+    let rewritten = form
+        .replace("the query without it", inner)
+        .replace("…", "id");
+    let (rows, materialized) = answer(&mut store, &sql);
+    assert!(materialized && rows.len() == 6, "{rows:?}");
+    assert_eq!(answer(&mut store, &rewritten), (rows, false), "{rewritten}");
+}
+
+#[test]
+fn timeout_errors_name_the_work_the_counters_count() {
+    let (_dir, store) = store();
+    crate::join_views::copy(&store.db, 1, 8000);
+    let events: i64 = store
+        .db
+        .query_row("SELECT count(*) FROM event_rows", [], |r| r.get(0))
+        .unwrap();
+    assert!(events >= HISTORY, "{events}");
+
+    // A partial automatic index steps through every row of its table and
+    // keeps the tool calls alone.
+    let sql = "SELECT count(*) AS n FROM sessions s CROSS JOIN events x ON x.tool=s.agent WHERE x.kind='tool_call'";
+    let (plan, work) = run(&store, sql);
+    let calls: i64 = store
+        .db
+        .query_row(
+            "SELECT count(*) FROM event_rows WHERE kind='tool_call'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        work.indexed <= events && work.indexed > 2 * calls,
+        "{work:?} of {events} events, {calls} calls"
+    );
+    let found = causes(&plan, work);
+    assert!(
+        found[0].starts_with(&format!(
+            "SQLite stepped through {} rows to build automatic indexes for joins no stored index serves (SEARCH events_row USING AUTOMATIC PARTIAL COVERING INDEX (kind=? AND tool=?)), counting the rows a partial index leaves out: a join on",
+            work.indexed
+        )),
+        "{found:?}"
+    );
+
+    // The counters confirm an automatic index over a materialized view,
+    // which comes before that view, a possible cause; its key is one a stored
+    // index serves, so the advice is not to change it.
+    let sql = "SELECT d.id,x.id AS result FROM events d LEFT JOIN events x ON x.call_event_id=d.id WHERE d.session_id='thread-3'";
+    let (plan, work) = run(&store, sql);
+    assert!(work.indexed >= HISTORY, "{work:?}");
+    let found = causes(&plan, work);
+    assert!(
+        found[0].starts_with(&format!("SQLite stepped through {} rows", work.indexed))
+            && found.last().is_some_and(|cause| cause
+                .starts_with("possibly SQLite building every row of `events` with its session")),
+        "{found:?}"
+    );
+    assert!(
+        found[0].ends_with("they match on columns that stored indexes serve, so SQLite indexes a result it built first, such as a materialized view or subquery"),
+        "{found:?}"
+    );
+    // Below history-sized work the counters name nothing.
+    assert!(
+        !named(
+            &plan,
+            Work {
+                indexed: HISTORY - 1,
+                ..work
+            }
+        )
+        .iter()
+        .any(|cause| cause.starts_with("SQLite stepped")),
+        "{plan:?}"
+    );
+
+    // Whole scans, every one of them named.
+    let sql = "SELECT count(*) AS n FROM events WHERE tool LIKE '%a%'";
+    let (plan, work) = run(&store, sql);
+    let found = causes(&plan, work);
+    assert!(
+        found[0].starts_with(&format!(
+            "it stepped through {} rows of whole scans (SCAN events_row",
+            work.scanned
+        )) && work.scanned >= HISTORY,
+        "{found:?}"
+    );
+}
+
+#[test]
+fn possible_causes_come_from_the_plan_alone() {
+    let (_dir, store) = store();
+    let none = Work::default();
+    let few = |work: Work| Work {
+        scanned: HISTORY - 1,
+        ..work
+    };
+
+    // Below history-sized work, an outermost scan is only a possible cause.
+    let sql = "SELECT count(*) AS n FROM events WHERE tool LIKE '%a%'";
+    let (plan, work) = run(&store, sql);
+    assert!(work.scanned > 0, "{work:?}");
+    let possible = causes(&plan, few(work));
+    assert!(
+        possible[0].starts_with(
+            "possibly the outermost loop, which reads every row of `events` (SCAN events_row"
+        ),
+        "{possible:?}"
+    );
+    assert!(named(&plan, none).is_empty(), "{plan:?}");
+    // A scan in a subquery is not the outermost loop.
+    let sql = "SELECT (SELECT count(*) FROM events x WHERE x.tool LIKE d.tool) AS n FROM events d WHERE d.id=1";
+    let (plan, work) = run(&store, sql);
+    assert!(work.scanned > 0, "{work:?}");
+    assert!(named(&plan, few(work)).is_empty(), "{plan:?}");
+
+    // Text read per row is a possible cause from the plan alone, and
+    // `canonical_events` rebuilding a message's text takes its place.
+    let sql = "SELECT count(*) AS n FROM events WHERE file_id=1 AND text LIKE '%a%'";
+    let (plan, _) = run(&store, sql);
+    assert_eq!(
+        named(&plan, none),
+        ["possibly each row's `text` or `text_truncated`, read through a subquery"]
+    );
+    let sql = "SELECT count(*) AS n FROM canonical_events WHERE file_id=1 AND text LIKE '%a%'";
+    let (plan, _) = run(&store, sql);
+    assert_eq!(
+        named(&plan, none),
+        [
+            "possibly `canonical_events`, which joins the text of a message written as several records for each row it reads"
+        ]
+    );
+    let sql = "SELECT count(*) AS n FROM events WHERE file_id=1";
+    let (plan, _) = run(&store, sql);
+    assert!(
+        named(
+            &plan,
+            Work {
+                scanned: HISTORY,
+                indexed: HISTORY
+            }
+        )
+        .is_empty(),
+        "{plan:?}"
+    );
+
+    // A scan of the sessions that drive a view reads those sessions' rows,
+    // which SQLite plans once it knows how few sessions there are.
+    store.db.execute_batch("ANALYZE").unwrap();
+    let sql = "SELECT count(*) AS n FROM events WHERE agent LIKE 'c%'";
+    let (plan, work) = run(&store, sql);
+    let possible = causes(&plan, few(work));
+    assert!(
+        possible[0].starts_with("possibly the outermost loop, which reads every session's rows of `events` (SCAN events_session"),
+        "{possible:?}"
+    );
+}
+
+#[test]
+fn a_query_that_runs_out_of_time_names_its_cause_before_its_plan() {
+    let (_dir, mut store) = store();
+    let err = counting::sql(
+        &mut store.db,
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000000) SELECT count(*) AS n FROM n CROSS JOIN events e ON e.tool LIKE '%'||n.i",
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    let (cause, plan) = err
+        .strip_prefix("SQL exceeded two seconds. Causes, strongest first: (1) it stepped through ")
+        .and_then(|rest| {
+            rest.split_once(
+                ". Plan, outermost step first, where SCAN reads a whole table or index: ",
+            )
+        })
+        .unwrap_or_else(|| panic!("{err}"));
+    assert!(
+        cause.contains(" rows of whole scans (SCAN n, SCAN events_row): "),
+        "{cause}"
+    );
+    assert!(plan.contains("SCAN events_row"), "{plan}");
+}
+
+#[test]
+fn a_missing_column_lists_the_columns_of_the_relations_the_query_names() {
+    let (_dir, mut store) = store();
+    let err = counting::sql(&mut store.db, "SELECT e.nope FROM Events e", None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with("no such column: e.nope"), "{err}");
+    let (_, listed) = err
+        .split_once(". Columns of the relations the query names: ")
+        .unwrap();
+    assert!(
+        listed.starts_with("events(id, agent, session_id, path,"),
+        "{listed}"
+    );
+    assert!(!listed.contains("sessions("), "{listed}");
+    // A query that names no documented relation keeps SQLite's message.
+    let err = counting::sql(&mut store.db, "SELECT nope FROM (SELECT 1 AS n)", None)
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("Columns of"), "{err}");
+    // The documented relations are the ones `docs/cli.md` lists for `sql`.
+    let cli = include_str!("../../docs/cli.md");
+    let listed = cli
+        .split_once("Query `sessions`")
+        .and_then(|(_, rest)| rest.split_once(", defined in"))
+        .map(|(names, _)| format!("`sessions`{names}"))
+        .unwrap();
+    let names: Vec<&str> = listed.split('`').skip(1).step_by(2).collect();
+    assert_eq!(names, counting::RELATIONS);
+    for relation in counting::RELATIONS {
+        let columns: i64 = store
+            .db
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info(?1)",
+                [relation],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(columns > 0, "{relation}");
+    }
+}
