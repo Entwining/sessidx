@@ -227,7 +227,7 @@ fn store(copies: i64) -> (tempfile::TempDir, Store) {
 
 /// Adds copies `first..=last` of the fixture's transcripts, with their own
 /// file, event, and session IDs, paths, and hashes.
-fn copy(db: &Connection, first: i64, last: i64) {
+pub(crate) fn copy(db: &Connection, first: i64, last: i64) {
     let hash = |column: &str| {
         format!("iif({column} IS NULL,NULL,unhex(printf('%048d',k.i)||substr(hex({column}),49)))")
     };

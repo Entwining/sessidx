@@ -15,4 +15,5 @@ pub mod query;
 pub mod redaction;
 pub mod shell;
 pub mod source;
+pub mod sql_timeout;
 pub mod store;

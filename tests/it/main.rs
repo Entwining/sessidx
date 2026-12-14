@@ -23,5 +23,6 @@ mod privacy;
 mod refresh;
 mod schema;
 mod skill;
+mod sql_errors;
 mod typed;
 mod usage;

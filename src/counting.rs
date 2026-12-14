@@ -2,6 +2,7 @@ use crate::{
     join_views,
     model::name,
     query::{Filters, fts_query, session_file, with_deadline},
+    sql_timeout,
     store::{DAILY_COUNTS, PROGRAM_COUNTS, Rollup},
 };
 use anyhow::Result;
@@ -479,6 +480,7 @@ pub fn sql(db: &mut Connection, sql: &str, bind_session: Option<&str>) -> Result
     db.execute_batch("PRAGMA query_only=ON;")?;
     let deadline = Instant::now() + crate::BUDGET;
     let substituted = std::cell::Cell::new(false);
+    let work = std::cell::Cell::new(None);
     let result = with_deadline(db, deadline, |db| {
         let mut batch = rusqlite::Batch::new(db, sql);
         let stmt = batch.next()?.ok_or_else(|| anyhow::anyhow!("empty SQL"))?;
@@ -515,38 +517,18 @@ pub fn sql(db: &mut Connection, sql: &str, bind_session: Option<&str>) -> Result
         } else {
             stmt
         };
-        let mut rows = stmt.query(rusqlite::params_from_iter(file))?;
         let mut result = Vec::new();
-        while let Some(row) = rows.next()? {
-            if Instant::now() >= deadline {
-                return Ok(None);
-            }
-            anyhow::ensure!(
-                result.len() < 10_000,
-                "SQL result exceeded 10000 rows; add LIMIT or narrower predicates"
-            );
-            let mut obj = serde_json::Map::new();
-            for (i, name) in names.iter().enumerate() {
-                let value = match row.get_ref(i)? {
-                    ValueRef::Null => Json::Null,
-                    ValueRef::Integer(n) => json!(n),
-                    ValueRef::Real(n) => json!(n),
-                    ValueRef::Text(v) => json!(String::from_utf8_lossy(v)),
-                    ValueRef::Blob(_) => json!("[blob omitted]"),
-                };
-                obj.insert(name.clone(), value);
-            }
-            result.push(Json::Object(obj));
-        }
-        Ok(Some(result))
+        let collected = collect(&mut stmt, file, &names, deadline, &mut result);
+        work.set(Some(sql_timeout::Work::of(&stmt)));
+        Ok(collected?.then_some(result))
     });
     let outcome = match result {
         Ok(Some(Some(rows))) => Ok(rows),
         Ok(_) => Err(anyhow::anyhow!(
-            "SQL exceeded two seconds; narrow it by session_id or ts, match words with `id IN (SELECT rowid FROM fts WHERE fts MATCH fts_query('WORDS'))` instead of `text LIKE`, or aggregate fewer rows{}",
-            plan(db, sql)
+            "{}",
+            timeout(db, sql, work.get().unwrap_or_default())
         )),
-        Err(e) => Err(e),
+        Err(e) => Err(with_columns(db, sql, e)),
     };
     if substituted.get() {
         join_views::restore(db)?;
@@ -555,23 +537,121 @@ pub fn sql(db: &mut Connection, sql: &str, bind_session: Option<&str>) -> Result
     outcome
 }
 
+/// Reads `stmt`'s rows into `result` as JSON objects named by `names`, and
+/// returns whether it read them all before `deadline`.
+fn collect(
+    stmt: &mut rusqlite::Statement,
+    file: Option<i64>,
+    names: &[String],
+    deadline: Instant,
+    result: &mut Vec<Json>,
+) -> Result<bool> {
+    let mut rows = stmt.query(rusqlite::params_from_iter(file))?;
+    while let Some(row) = rows.next()? {
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        anyhow::ensure!(
+            result.len() < 10_000,
+            "SQL result exceeded 10000 rows; add LIMIT or narrower predicates"
+        );
+        let mut obj = serde_json::Map::new();
+        for (i, name) in names.iter().enumerate() {
+            let value = match row.get_ref(i)? {
+                ValueRef::Null => Json::Null,
+                ValueRef::Integer(n) => json!(n),
+                ValueRef::Real(n) => json!(n),
+                ValueRef::Text(v) => json!(String::from_utf8_lossy(v)),
+                ValueRef::Blob(_) => json!("[blob omitted]"),
+            };
+            obj.insert(name.clone(), value);
+        }
+        result.push(Json::Object(obj));
+    }
+    Ok(true)
+}
+
+/// The relations `sql` documents for callers (`docs/cli.md`); the other
+/// tables and views are index storage.
+pub const RELATIONS: [&str; 12] = [
+    "sessions",
+    "user_lines",
+    "events",
+    "canonical_events",
+    "call_outcomes",
+    "commands",
+    "denials",
+    "requests",
+    "request_passes",
+    "request_errors",
+    "compactions",
+    "typed_commands",
+];
+
+/// A statement that names a column no relation has fails before it runs,
+/// and the caller's next call would only list the columns, so the error
+/// lists them for each documented relation the statement names. A name in a
+/// string literal or a comment lists that relation too, which costs only
+/// length. Rule: docs/formats.md `sql_missing_column`.
+fn with_columns(db: &Connection, sql: &str, error: anyhow::Error) -> anyhow::Error {
+    let message = error.to_string();
+    if !message.starts_with("no such column: ") {
+        return error;
+    }
+    let words: std::collections::HashSet<String> = sql
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let listed: Vec<String> = RELATIONS
+        .into_iter()
+        .filter(|relation| words.contains(*relation))
+        .filter_map(|relation| {
+            let columns: Vec<String> = db
+                .prepare("SELECT name FROM pragma_table_info(?1)")
+                .and_then(|mut stmt| stmt.query_map([relation], |r| r.get(0))?.collect())
+                .ok()?;
+            Some(format!("{relation}({})", columns.join(", ")))
+        })
+        .collect();
+    if listed.is_empty() {
+        return error;
+    }
+    anyhow::anyhow!(
+        "{message}. Columns of the relations the query names: {}",
+        listed.join("; ")
+    )
+}
+
 /// Upper bounds on the timeout plan text so a large query plan stays readable
 /// inside a single `end.error` string.
 const MAX_PLAN_STEPS: usize = 12;
 const MAX_PLAN_BYTES: usize = 512;
 
-/// The plan SQLite would choose for `sql`, for the error of a query that ran
-/// out of time: the caller cannot run `EXPLAIN` itself, and without the plan
-/// it can only guess which step to narrow. Empty when SQLite cannot explain
-/// it; bounded so a complex query cannot turn the error into pages. Rule:
-/// docs/formats.md `sql_deadline`.
-fn plan(db: &Connection, sql: &str) -> String {
-    let steps = join_views::query_plan(db, sql)
-        .map(|plan| plan.into_iter().map(|step| step.detail).collect::<Vec<_>>())
-        .unwrap_or_default();
+/// The error of a query that ran out of time: the causes its plan and its
+/// counters support (rule `sql_timeout_cause`), and the plan, because the
+/// caller cannot run `EXPLAIN` itself and without the plan it can only guess
+/// which step to narrow. The plan is bounded so a complex query cannot turn
+/// the error into pages. Rule: docs/formats.md `sql_deadline`.
+fn timeout(db: &Connection, sql: &str, work: sql_timeout::Work) -> String {
+    let steps = join_views::query_plan(db, sql).unwrap_or_default();
+    let causes = sql_timeout::causes(&steps, work);
+    let mut error = if causes.is_empty() {
+        "SQL exceeded two seconds, and neither its plan nor SQLite's counters single out a step; narrow it by `ts`, `file_id`, or a session's transcripts, or aggregate fewer rows".to_owned()
+    } else {
+        let numbered: Vec<String> = causes
+            .iter()
+            .enumerate()
+            .map(|(i, cause)| format!("({}) {cause}", i + 1))
+            .collect();
+        format!(
+            "SQL exceeded two seconds. Causes, strongest first: {}",
+            numbered.join("; ")
+        )
+    };
     if steps.is_empty() {
-        return String::new();
+        return error;
     }
+    let steps: Vec<String> = steps.into_iter().map(|step| step.detail).collect();
     let truncated_steps = steps.len() > MAX_PLAN_STEPS;
     let joined = steps
         .iter()
@@ -587,7 +667,8 @@ fn plan(db: &Connection, sql: &str) -> String {
     } else {
         joined
     };
-    format!(
-        ". Plan SQLite would choose, outermost step first, where SCAN reads a whole table or index: {summary}"
-    )
+    error.push_str(&format!(
+        ". Plan, outermost step first, where SCAN reads a whole table or index: {summary}"
+    ));
+    error
 }

@@ -23,6 +23,7 @@ const VIEWS: [&str; 4] = ["events", "canonical_events", "call_outcomes", "reques
 const SAVEPOINT: &str = "join_views";
 
 /// One step of `EXPLAIN QUERY PLAN`.
+#[derive(Debug)]
 pub struct Step {
     id: i64,
     parent: i64,
@@ -30,6 +31,17 @@ pub struct Step {
 }
 
 impl Step {
+    /// The table, index, or subquery a loop step reads, as the plan names it:
+    /// the innermost alias of a view's table, so a `_base` view's tables read
+    /// alike whichever definition holds them.
+    pub(crate) fn source(&self) -> Option<&str> {
+        let rest = self
+            .detail
+            .strip_prefix("SCAN ")
+            .or_else(|| self.detail.strip_prefix("SEARCH "))?;
+        rest.split(' ').next()
+    }
+
     /// A read of every row of a table or index: a scan, or building an
     /// automatic index. Scans of `fts` and of a constant row count too, alike
     /// in both plans, since neither definition holds them.
@@ -58,6 +70,50 @@ impl Step {
                 .any(|index| self.detail.contains(index))
     }
 
+    /// What a loop step reads, in the caller's terms: a view by the alias
+    /// prefix its own tables carry, or the table or alias the plan names.
+    pub(crate) fn relation(&self) -> String {
+        let source = self.source().unwrap_or_default();
+        match VIEWS.into_iter().find(|view| {
+            source
+                .strip_prefix(view)
+                .is_some_and(|rest| rest.starts_with('_'))
+        }) {
+            Some(view) if source.ends_with("_session") => {
+                format!("every session's rows of `{view}`")
+            }
+            Some(view) => format!("every row of `{view}`"),
+            None => format!("every row of `{source}`"),
+        }
+    }
+
+    /// A loop of the statement's outermost query, not of a subquery, a
+    /// CTE, or a materialization.
+    pub(crate) fn is_outermost(&self) -> bool {
+        self.parent == 0
+    }
+
+    /// A scan of a table or index, not of the full-text index or of a
+    /// constant row.
+    pub(crate) fn scans_whole(&self) -> bool {
+        self.detail.starts_with("SCAN ")
+            && !self.detail.starts_with("SCAN CONSTANT ROW")
+            && !self.detail.contains(" VIRTUAL TABLE ")
+    }
+
+    /// A read of an event's stored text, which each view names with an
+    /// alias ending in `_text`, for `text` and `text_truncated` alike.
+    pub(crate) fn reads_text(&self) -> bool {
+        self.source()
+            .is_some_and(|source| source.ends_with("_text") || source == "event_texts")
+    }
+
+    /// A read of the other records of a message that `canonical_events`
+    /// joins into one text.
+    pub(crate) fn rebuilds_text(&self) -> bool {
+        self.source() == Some("canonical_events_fragment")
+    }
+
     /// A plan spells a view as the statement does, and SQLite matches names
     /// ignoring ASCII case.
     fn materializes(&self, view: &str) -> bool {
@@ -67,6 +123,19 @@ impl Step {
                 .is_some_and(|name| name.eq_ignore_ascii_case(view))
         })
     }
+}
+
+/// The steps that materialize one of the views that join `sessions`, with
+/// the view.
+pub fn materialized_views(plan: &[Step]) -> Vec<(&'static str, &Step)> {
+    plan.iter()
+        .filter_map(|step| {
+            VIEWS
+                .into_iter()
+                .find(|view| step.materializes(view))
+                .map(|view| (view, step))
+        })
+        .collect()
 }
 
 /// The plan SQLite chooses for `sql`, whose parameters stay unbound: the
