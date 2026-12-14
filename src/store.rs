@@ -25,7 +25,7 @@ use std::{
 };
 
 pub const MAX_RECORD: usize = 16 * 1024 * 1024;
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 /// The version of how records become rows: adapters, normalization,
 /// redaction, outcomes, denials and shell sites. A file indexed by another
 /// version is reindexed like a changed file, so that a parser change reaches
@@ -267,8 +267,7 @@ impl Store {
             if has_stat_table(&self.db)? {
                 self.db.execute("DELETE FROM sqlite_stat1", [])?;
             }
-            self.db
-                .execute_batch("ANALYZE;")
+            analyze(&self.db)
                 .context("the index is built and answers queries, but updating planner statistics failed; `sessidx index` runs it again")?;
         }
         Ok(())
@@ -366,6 +365,19 @@ fn partition_stale_parser(
 /// scans as history grows. Rule: docs/formats.md `planner_statistics`.
 const MIN_ANALYZE_FILES: i64 = 10;
 const MIN_ANALYZE_LINES: i64 = 10_000;
+
+/// Stores planner statistics, marking `events_call_hex` `unordered` so SQLite
+/// uses it only for equalities: a range or order over hashed call IDs means
+/// nothing, and `call_id IS NOT NULL` would otherwise read every call in the
+/// history through it in place of a range of times. Rule: docs/formats.md
+/// `call_id_index`.
+pub fn analyze(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "ANALYZE;
+         UPDATE sqlite_stat1 SET stat=stat||' unordered' WHERE idx='events_call_hex';
+         ANALYZE sqlite_schema;",
+    )
+}
 
 fn should_analyze(db: &Connection) -> Result<bool> {
     Ok(db.query_row(

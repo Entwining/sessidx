@@ -1,5 +1,5 @@
 //! The public views that join `sessions` keep their key probes wherever a
-//! query puts them. Rule: docs/formats.md `sql_join_views`.
+//! query puts them. Rules: docs/formats.md `sql_join_views` and `call_id_index`.
 
 use crate::common::indexed_files;
 use rusqlite::{Connection, types::ValueRef};
@@ -132,12 +132,13 @@ enum Access {
 }
 
 /// The access each cell must keep. Session columns are subqueries in the
-/// swapped definition, so a join on one keeps the materialization; `call_id`
-/// is hexadecimal text over a stored hash until it is indexed (pending), and
-/// `native_id` and `raw_hash` are hashes nobody joins by.
+/// swapped definition, so a join on one keeps the materialization, and
+/// `native_id` and `raw_hash` are hexadecimal text over stored hashes that no
+/// index serves, which 4 of 3,428 agent `sql` calls on the maintainer's logs
+/// name and none joins on.
 fn expected(column: &str, position: &str) -> Access {
     match (column, position) {
-        ("id" | "file_id" | "call_event_id", _)
+        ("id" | "file_id" | "call_event_id" | "call_id", _)
         | ("session_id" | "path", "first" | "inner join, left" | "inner join, right" | "in") => {
             Access::Probe
         }
@@ -161,6 +162,7 @@ fn probe(relation: &str, column: &str) -> Vec<(String, &'static str)> {
         "id" => vec![(row, "INTEGER PRIMARY KEY (rowid=?)")],
         "file_id" => vec![(row, file)],
         "call_event_id" => vec![(row, "INDEX events_call_event (call_event_id=?)")],
+        "call_id" => vec![(row, "INDEX events_call_hex (call_id_hex=?)")],
         "session_id" => vec![(session, "INDEX sessions_id (session_id=?)"), (row, file)],
         "path" => vec![(session, "INDEX sessions_path (path=?)"), (row, file)],
         _ => vec![(row, "an index nobody built")],
@@ -312,6 +314,40 @@ fn join_views_keep_key_probes_in_every_position() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The public `call_id` that index serves is the stored hash in lowercase
+/// hexadecimal, and NULL without one.
+#[test]
+fn call_id_is_the_stored_hash_in_lowercase_hexadecimal() {
+    let transcript = [
+        r#"{"type":"session_meta","payload":{"id":"thread","source":"cli"}}"#,
+        r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}"#,
+        r#"{"type":"response_item","payload":{"type":"function_call","call_id":"call-1","name":"exec_command","arguments":"{\"cmd\":\"ls\"}"}}"#,
+        r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"call-1","output":"Process exited with code 0"}}"#,
+    ];
+    let (_dir, store, _) = indexed_files(
+        Agent::Codex,
+        &[("rollout-1", &format!("{}\n", transcript.join("\n")))],
+    );
+    let mut stmt = store
+        .db
+        .prepare("SELECT r.call_id, e.call_id FROM event_rows r JOIN events e ON e.id = r.id")
+        .unwrap();
+    let rows: Vec<(Option<Vec<u8>>, Option<String>)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(rows.iter().any(|(hash, _)| hash.is_none()));
+    // A hash with a letter among its digits, whose case shows.
+    assert!(rows.iter().any(|(_, text)| {
+        text.as_deref()
+            .is_some_and(|t| t.contains(|c: char| c.is_ascii_alphabetic()))
+    }));
+    for (hash, text) in rows {
+        assert_eq!(text, hash.map(hex::encode));
+    }
+}
+
 /// Rows as `sql` prints them, in a stable order.
 fn sorted(rows: Vec<Value>) -> Vec<String> {
     let mut rows: Vec<String> = rows.iter().map(Value::to_string).collect();
@@ -390,7 +426,7 @@ fn swapped_join_views_return_the_public_rows() {
         let rows = counting::sql(&mut store.db, sql, None).unwrap();
         assert_eq!(sorted(rows), public(&store.db, sql), "{sql}");
     }
-    assert_eq!(swaps, 25);
+    assert_eq!(swaps, 31);
 }
 
 /// The VM steps of `statement` over the views as they are defined.
@@ -428,6 +464,40 @@ fn join_view_probes_do_no_more_work_in_a_larger_history() {
             (after > before)
                 .then(|| format!("{relation}.{column} {position}: {before} -> {after} VM steps"))
         })
+        .collect();
+    assert!(grew.is_empty(), "{}", grew.join("\n"));
+}
+
+/// Counts of the calls in a range of times, which older history leaves
+/// unchanged.
+const WINDOWED: [&str; 4] = [
+    "SELECT count(DISTINCT call_id) FROM events WHERE ts>='2026-10-01' AND call_id IS NOT NULL",
+    "SELECT count(DISTINCT call_id) FROM canonical_events WHERE ts>='2026-10-01' AND call_id IS NOT NULL",
+    "SELECT count(DISTINCT call_id) FROM call_outcomes WHERE ts>='2026-10-01' AND call_id IS NOT NULL",
+    "SELECT count(*) FROM (SELECT call_id FROM events WHERE ts>='2026-10-01' AND call_id IS NOT NULL GROUP BY call_id)",
+];
+
+#[test]
+fn counts_of_calls_in_a_range_of_times_do_no_more_work_in_a_larger_history() {
+    let (_dir, store) = store(199);
+    // The fixture and its first 50 copies are in the range, a quarter of the
+    // smaller history, and every later copy is a year older.
+    let age = "UPDATE event_rows SET ts='2025'||substr(ts,5) WHERE id>5100 AND ts>='2026'";
+    let measure = |db: &Connection| -> Vec<(i64, i32)> {
+        db.execute_batch(age).unwrap();
+        sessidx::store::analyze(db).unwrap();
+        WINDOWED
+            .map(|sql| (db.query_row(sql, [], |r| r.get(0)).unwrap(), work(db, sql)))
+            .to_vec()
+    };
+    let before = measure(&store.db);
+    copy(&store.db, 200, 799);
+    let after = measure(&store.db);
+    let grew: Vec<String> = WINDOWED
+        .iter()
+        .zip(before.iter().zip(&after))
+        .filter(|(_, (before, after))| after.0 != before.0 || after.1 > before.1)
+        .map(|(sql, (before, after))| format!("{before:?} -> {after:?} (calls, VM steps): {sql}"))
         .collect();
     assert!(grew.is_empty(), "{}", grew.join("\n"));
 }

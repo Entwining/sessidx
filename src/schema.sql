@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS event_rows (
  raw_hash BLOB NOT NULL CHECK(length(raw_hash)=32), native_id BLOB CHECK(native_id IS NULL OR length(native_id)=32),
  ts TEXT, role TEXT NOT NULL, role_source TEXT NOT NULL, kind TEXT NOT NULL, kind_source TEXT NOT NULL,
  model TEXT, model_source TEXT NOT NULL, tool TEXT, call_id BLOB CHECK(call_id IS NULL OR length(call_id)=32),
+ call_id_hex TEXT GENERATED ALWAYS AS (CASE WHEN call_id IS NULL THEN NULL ELSE lower(hex(call_id)) END) VIRTUAL,
  ok INTEGER, ok_source TEXT NOT NULL, exit_code INTEGER,
  line_role_first INTEGER NOT NULL CHECK(line_role_first IN (0,1)),
  canonical INTEGER NOT NULL CHECK(canonical IN (0,1)),
@@ -71,6 +72,11 @@ CREATE INDEX IF NOT EXISTS events_time ON event_rows(ts);
 CREATE INDEX IF NOT EXISTS events_native ON event_rows(native_id,kind) WHERE native_id IS NOT NULL;
 -- Calls and results pair by call ID within a session.
 CREATE INDEX IF NOT EXISTS events_call ON event_rows(call_id) WHERE call_id IS NOT NULL;
+-- The views' `call_id` is `call_id_hex`: the stored call ID as lowercase hexadecimal, and NULL
+-- without one, since `hex(NULL)` is ''. An equality on it searches this index, which holds
+-- every row because SQLite also scans a usable partial index whole as the outer loop of a
+-- join. Rule: docs/formats.md `call_id_index`.
+CREATE INDEX IF NOT EXISTS events_call_hex ON event_rows(call_id_hex);
 -- Tool calls join forward to their results via call_event_id as results join back by rowid.
 -- Rule: docs/formats.md `call_pairing`.
 CREATE INDEX IF NOT EXISTS events_call_event ON event_rows(call_event_id) WHERE call_event_id IS NOT NULL;
@@ -85,7 +91,7 @@ CREATE TABLE IF NOT EXISTS event_texts (
 -- the view's name, because plans quote them. Rule: docs/formats.md `sql_join_views`.
 CREATE VIEW IF NOT EXISTS events_base AS
  SELECT events_row.id,events_row.line_no,events_row.ts,events_row.role,events_row.kind,events_row.model,events_row.tool,
- CASE WHEN events_row.call_id IS NULL THEN NULL ELSE lower(hex(events_row.call_id)) END AS call_id,
+ events_row.call_id_hex AS call_id,
  events_row.call_event_id,events_row.ok,events_row.exit_code,
  (SELECT events_text.text FROM event_texts events_text WHERE events_text.event_id=events_row.id) AS text,
  coalesce((SELECT events_text.truncated FROM event_texts events_text WHERE events_text.event_id=events_row.id),0) AS text_truncated,
@@ -170,7 +176,7 @@ CREATE TRIGGER IF NOT EXISTS events_delete AFTER DELETE ON event_rows BEGIN DELE
 CREATE VIEW IF NOT EXISTS canonical_events_base AS
  SELECT canonical_events_row.id,canonical_events_row.line_no,canonical_events_row.ts,canonical_events_row.role,
  canonical_events_row.kind,canonical_events_row.model,canonical_events_row.tool,
- CASE WHEN canonical_events_row.call_id IS NULL THEN NULL ELSE lower(hex(canonical_events_row.call_id)) END AS call_id,
+ canonical_events_row.call_id_hex AS call_id,
  canonical_events_row.call_event_id,canonical_events_row.ok,canonical_events_row.exit_code,
  CASE WHEN canonical_events_row.native_id IS NOT NULL AND canonical_events_row.kind='message' THEN coalesce(
   (SELECT group_concat(canonical_events_fragment_text.text,char(10) ORDER BY canonical_events_fragment.line_no,canonical_events_fragment.ordinal)
@@ -207,7 +213,7 @@ CREATE VIEW IF NOT EXISTS canonical_events AS
 CREATE VIEW IF NOT EXISTS call_outcomes_base AS
  SELECT call_outcomes_row.id,call_outcomes_row.line_no,call_outcomes_row.ts,call_outcomes_row.role,call_outcomes_row.model,
  call_outcomes_row.tool,
- CASE WHEN call_outcomes_row.call_id IS NULL THEN NULL ELSE lower(hex(call_outcomes_row.call_id)) END AS call_id,
+ call_outcomes_row.call_id_hex AS call_id,
  call_outcomes_row.file_id,call_outcomes_row.call_ok AS ok,call_outcomes_row.call_ok_source AS ok_source
  FROM event_rows call_outcomes_row WHERE call_outcomes_row.kind='tool_call' AND call_outcomes_row.canonical=1;
 CREATE VIEW IF NOT EXISTS call_outcomes AS
@@ -321,4 +327,4 @@ CREATE TABLE IF NOT EXISTS typed_commands (
  PRIMARY KEY(file_id,line_no)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS typed_commands_day ON typed_commands(day);
-PRAGMA user_version=16;
+PRAGMA user_version=17;
