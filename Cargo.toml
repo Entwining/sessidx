@@ -17,7 +17,7 @@ todo = "warn"
 too_many_lines = "warn"
 
 [dependencies]
-brush-parser = "=0.4.0"
+brush-parser = "=0.5.0"
 rusqlite = { version = "=0.42.0", features = ["bundled", "fallible_uint", "functions", "hooks"] }
 serde_json = { version = "=1.0.157", features = ["raw_value"] }
 serde = { version = "=1.0.229", features = ["derive"] }
