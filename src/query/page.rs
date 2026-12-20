@@ -135,7 +135,7 @@ pub struct Coverage {
 }
 
 /// Data lines per page, in bytes. Rule: docs/formats.md `display_page`.
-pub(super) const PAGE_BYTES: usize = 24 * 1024;
+pub(crate) const PAGE_BYTES: usize = 24 * 1024;
 
 /// A string shortened to fit a page: `field` is its JSON Pointer in the data
 /// record, `bytes` the length of the whole string, and the page holds `kept`
@@ -155,7 +155,7 @@ fn json_len(value: &impl Serialize) -> usize {
         .len()
 }
 
-pub(super) fn line_len(record: &impl Serialize, kind: &str) -> usize {
+pub(crate) fn line_len(record: &impl Serialize, kind: &str) -> usize {
     json_len(record) + r#","type":"""#.len() + kind.len() + 1
 }
 

@@ -66,7 +66,7 @@ Queries refresh the index within a two-second budget. Nothing runs in the backgr
 
 ## What it covers
 
-Sessidx reads the logs on the machine it runs on, and the commands you type in a shell when a shell hook writes them to a [log of words without arguments](docs/cli.md#typed-commands). Work done on another machine is in that machine's index, so an empty result here does not show that something never happened there. It matches words and phrases, not meaning, and it indexes session logs, not agent memory files.
+Sessidx reads the logs on the machine it runs on, and the commands you type in a shell when a shell hook writes them to a [log of words without arguments](docs/cli.md#typed-commands). Work done on another machine is in that machine's index, so an empty result here does not show that something never happened there. It matches words and phrases, not meaning. `sessidx memory 'TERMS'` searches the memory files Claude Code and Codex keep now, read on request rather than indexed, so you can check what an agent remembers against what was said.
 
 ## Your logs stay local
 

@@ -17,8 +17,9 @@ use jiff::{
     tz::Offset,
 };
 pub use page::{Body, CURSOR_MISMATCH, Coverage, Cut, Hit, Position};
+pub(crate) use page::{PAGE_BYTES, line_len};
 use rusqlite::{Connection, types::Value};
-pub use search::{EXCERPT_BYTES, SearchPage, Session, fts_query, search};
+pub use search::{EXCERPT_BYTES, SearchPage, Session, fts_query, search, terms};
 use serde::Serialize;
 pub use show::{show, show_messages_snapshot, show_snapshot};
 use std::time::Instant;

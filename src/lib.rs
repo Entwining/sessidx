@@ -8,6 +8,7 @@ mod code_mode;
 pub mod counting;
 pub mod discovery;
 pub mod join_views;
+pub mod memory;
 pub mod model;
 pub mod normalize;
 pub mod outcomes;

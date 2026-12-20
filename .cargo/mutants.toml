@@ -94,4 +94,9 @@ exclude_re = [
   # forks while holding it, a window only an unsafe pre_exec hook can hold open;
   # without it this mutant fails a test only by chance.
   'replace <impl Drop for WriterLock>::drop with \(\)',
+  # A memory file removed between listing and reading, which only a race with
+  # its writer reaches, or one that a directory readable but not searchable
+  # hides from `lstat`, a mode no agent's memory store is given.
+  'src/memory\.rs:\d+:\d+: replace match guard absent\(&e\) with false in search',
+  'src/memory\.rs:\d+:\d+: replace match guard absent\(&e\) with (true|false) in markdown',
 ]
