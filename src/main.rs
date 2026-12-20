@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 use sessidx::{
     counting::{self, By, Metric},
     discovery::{self, Root},
-    model::{Source, name},
+    memory,
+    model::{Agent, Source, name},
     query::{self, Coverage, Filters},
     redaction::redact,
     store::{Refresh, Store},
@@ -17,13 +18,14 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 #[derive(Parser)]
 #[command(
     version,
     about = "Local Claude Code, Codex, and Pi session index",
-    after_help = "Examples:\n  sessidx search 'instruction hash'\n  sessidx grep 'Script error:' --agent codex\n  sessidx show /path/to/session.jsonl:42\n  sessidx count commands --program rg\n  sessidx sql 'SELECT role,count(*) FROM events GROUP BY role'\n  sessidx index --full\n  sessidx doctor"
+    after_help = "Examples:\n  sessidx search 'instruction hash'\n  sessidx grep 'Script error:' --agent codex\n  sessidx show /path/to/session.jsonl:42\n  sessidx count commands --program rg\n  sessidx sql 'SELECT role,count(*) FROM events GROUP BY role'\n  sessidx memory 'review preference'\n  sessidx index --full\n  sessidx doctor"
 )]
 struct Cli {
     /// Index database to use instead of ~/.cache/sessidx/index.db
@@ -107,6 +109,17 @@ enum Command {
         /// Bind one session ID, transcript path, or codex://threads/ link to :file_id. Use WHERE file_id = :file_id to filter rows.
         #[arg(long, value_name = "ID|PATH")]
         bind_session: Option<String>,
+    },
+    /// Search the memory files Claude Code and Codex keep in this home directory, read now and not indexed
+    Memory {
+        /// Terms joined with AND and matched ignoring case within one Markdown section, where a bare OR, AND, or NOT is an error; quote a phrase to keep its word order
+        query: String,
+        /// Only this agent's memory; repeat for a union
+        #[arg(long, value_enum)]
+        agent: Vec<Agent>,
+        /// Maximum sections, 1-1000; the result also ends within 24 KiB
+        #[arg(long, default_value_t = 20, value_parser = RangedU64ValueParser::<usize>::new().range(1..=1000))]
+        limit: usize,
     },
     /// Refresh the derived index; --full rebuilds its schema
     Index {
@@ -319,6 +332,7 @@ fn run(cli: Cli) -> Result<i32> {
     let path = cli
         .db
         .unwrap_or_else(|| home.join(".cache/sessidx/index.db"));
+    let explicit_roots = !cli.roots.is_empty();
     let roots = if cli.roots.is_empty() {
         discovery::defaults(&home)
     } else {
@@ -369,6 +383,18 @@ fn run(cli: Cli) -> Result<i32> {
             query,
             bind_session,
         } => sql(&path, &roots, &query, bind_session.as_deref()),
+        Command::Memory {
+            query,
+            agent,
+            limit,
+        } => {
+            // Rule: docs/formats.md `memory_sources`.
+            anyhow::ensure!(
+                !explicit_roots,
+                "memory reads the memory files under HOME, which --root does not replace; run it with HOME set to another directory to search that one"
+            );
+            memory(&home, &agent, &query, limit)
+        }
         Command::Index { full } => index(&path, &roots, full),
         Command::Doctor => doctor(&path, &roots),
         Command::Skill {
@@ -583,6 +609,34 @@ fn sql(path: &Path, roots: &[Root], query: &str, bind_session: Option<&str>) -> 
         None,
         "sql_rows",
     )
+}
+
+/// Rule: docs/formats.md `memory_page`.
+fn memory(home: &Path, agents: &[Agent], query: &str, limit: usize) -> Result<i32> {
+    let mut found = memory::search(home, agents, query, Instant::now() + sessidx::BUDGET)?;
+    let matched = found.hits.len();
+    let ended_by = memory::page(&mut found.hits, limit);
+    let complete = ended_by.is_none() && found.unreadable.is_empty() && found.files_left == 0;
+    let mut status = json!({"complete": complete, "stale": null, "returned": found.hits.len(), "matched_sections": matched});
+    if let Some(ended_by) = ended_by {
+        status["ended_by"] = json!(ended_by);
+    }
+    emit("begin", status.clone())?;
+    for hit in &found.hits {
+        emit("memory", serde_json::to_value(hit)?)?;
+    }
+    let mut end = status;
+    end["next"] = Value::Null;
+    end["searched"] = json!({"unit": "memory_sections", "records": found.sections, "bytes": found.bytes, "returned": found.hits.len(), "files": found.files});
+    end["unavailable_ranges"] = json!(0);
+    end["stores"] = json!(found.stores);
+    end["unreadable"] = json!(found.unreadable);
+    end["files_left"] = json!(found.files_left);
+    end.as_object_mut()
+        .context("end record is an object")?
+        .remove("returned");
+    emit("end", end)?;
+    Ok(i32::from(found.hits.is_empty()))
 }
 
 fn index(path: &Path, roots: &[Root], full: bool) -> Result<i32> {

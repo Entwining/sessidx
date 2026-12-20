@@ -15,6 +15,7 @@ mod docs;
 mod identity;
 mod join_views;
 mod lookup;
+mod memory;
 mod messages;
 mod outcomes;
 mod output_prefix;

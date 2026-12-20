@@ -62,7 +62,7 @@ pub fn stream(out: &Output, exit: i32) -> Vec<Value> {
     if end.get("error").is_none()
         && matches!(
             end["searched"]["unit"].as_str(),
-            Some("session_hits" | "source_ranges" | "messages")
+            Some("session_hits" | "source_ranges" | "messages" | "memory_sections")
         )
     {
         let begin = records.remove(0);
@@ -71,7 +71,12 @@ pub fn stream(out: &Output, exit: i32) -> Vec<Value> {
         assert_eq!(begin["stale"], end["stale"]);
         assert_eq!(begin.get("window"), end.get("window"));
         assert_eq!(begin["returned"], end["searched"]["returned"]);
-        if end["searched"]["unit"] == "session_hits" {
+        if end["searched"]["unit"] == "memory_sections" {
+            assert_eq!(end.get("next"), Some(&Value::Null));
+            assert_eq!(begin["matched_sections"], end["matched_sections"]);
+            assert_eq!(begin.get("ended_by"), end.get("ended_by"));
+            assert!(begin.get("more").is_none());
+        } else if end["searched"]["unit"] == "session_hits" {
             assert!(begin.get("more").is_none());
             assert_eq!(end.get("next"), Some(&Value::Null));
             assert_eq!(begin["matched_sessions"], end["matched_sessions"]);
