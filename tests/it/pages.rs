@@ -452,7 +452,7 @@ fn a_lookup_cut_to_its_first_line_still_states_its_status() {
         assert_eq!(first["complete"], more.is_null(), "{args:?}");
         assert_eq!(first["more"], more, "{args:?}");
         assert_eq!(first["returned"], 1, "{args:?}");
-        assert!(text.len() > text.lines().next().unwrap().len() + 1);
+        assert_eq!(stream(&out, 0).len(), 2);
     }
 }
 
