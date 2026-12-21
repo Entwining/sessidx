@@ -462,6 +462,28 @@ fn deriving_a_new_file_reads_only_the_keys_it_touches() {
     // Unrelated history, each row its own native event and call.
     store.db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<200000) INSERT INTO event_rows(file_id,line_no,byte_off,byte_len,ordinal,raw_hash,native_id,ts,role,role_source,kind,kind_source,tool,call_id,model_source,ok_source,line_role_first,canonical,call_ok_source) SELECT r.file_id,n.i+100,r.byte_off,r.byte_len,0,r.raw_hash,randomblob(32),r.ts,r.role,r.role_source,r.kind,r.kind_source,r.tool,randomblob(32),r.model_source,r.ok_source,1,1,r.call_ok_source FROM n JOIN event_rows r ON r.id=1;
      INSERT INTO usage_rows(event_id,file_id,ts,model,finished,selected,input,output) SELECT id,file_id,ts,model,1,1,1,1 FROM event_rows WHERE line_no>100;").unwrap();
+    // The statistics `index` stores for a history of 25,000 transcripts of
+    // about 300 events each, rounded from the maintainer's index, which the
+    // planner reads instead of this history's own shape.
+    sessidx::store::analyze(&store.db).unwrap();
+    store
+        .db
+        .execute_batch(
+            "DELETE FROM sqlite_stat1 WHERE tbl IN ('sessions','event_rows','commands','usage_rows','daily_counts','daily_program_counts');
+             INSERT INTO sqlite_stat1 VALUES
+              ('sessions','sessions_id','25000 1'),('sessions','sessions_path','25000 1'),
+              ('event_rows','sqlite_autoindex_event_rows_1','8000000 300 1 1'),('event_rows','events_native','4500000 2 2'),
+              ('event_rows','events_call','2100000 3'),('event_rows','events_call_event','1000000 1'),
+              ('event_rows','events_call_hex','8000000 8 unordered'),('event_rows','events_time','8000000 2'),
+              ('event_rows','events_user_lines','180000 8 1'),
+              ('commands','commands_event','2600000 4'),('commands','commands_sessidx','12000 2'),
+              ('usage_rows','usage_file','1700000 69'),('usage_rows','usage_time','1700000 2'),
+              ('daily_counts','daily_counts_key','200000 8 6 2 2 1 1'),
+              ('daily_program_counts','daily_program_counts_key','400000 27 26 13 13 13 1'),
+              ('daily_program_counts','daily_program_counts_program','400000 261 131 9');
+             ANALYZE sqlite_schema;",
+        )
+        .unwrap();
     let steps = Arc::new(AtomicUsize::new(0));
     let counter = steps.clone();
     store
@@ -524,6 +546,30 @@ fn deriving_a_new_file_reads_only_the_keys_it_touches() {
             .unwrap()
     );
     assert!(work < 1000, "{work} progress steps");
+
+    // At 10x larger history statistics (250,000 transcripts, 80M events),
+    // SQLite 3.55 also flips an unpinned `dirty_calls` join to a scan of
+    // `sessions`; both `mark` statements must stay row-ID searches.
+    store
+        .db
+        .execute_batch(
+            "DELETE FROM sqlite_stat1 WHERE tbl IN ('sessions','event_rows');
+             INSERT INTO sqlite_stat1 VALUES
+              ('sessions','sessions_id','250000 1'),('sessions','sessions_path','250000 1'),
+              ('event_rows','sqlite_autoindex_event_rows_1','80000000 300 1 1'),('event_rows','events_native','45000000 2 2'),
+              ('event_rows','events_call','21000000 3'),('event_rows','events_call_event','10000000 1'),
+              ('event_rows','events_call_hex','80000000 8 unordered'),('event_rows','events_time','80000000 2'),
+              ('event_rows','events_user_lines','1800000 8 1');
+             ANALYZE sqlite_schema;",
+        )
+        .unwrap();
+    steps.store(0, Ordering::Relaxed);
+    write(&root.join("c-copy.jsonl"), &[UNTIMED_COPY, ORIG_FAILURE]);
+    store
+        .refresh(&roots, false, Some(std::time::Duration::from_secs(60)))
+        .unwrap();
+    let work_10x = steps.load(Ordering::Relaxed);
+    assert!(work_10x < 1000, "{work_10x} progress steps at 10x stats");
 }
 
 #[test]

@@ -28,10 +28,13 @@ pub(super) fn delete_file(tx: &Transaction<'_>, id: i64) -> Result<()> {
 }
 
 /// Marks the native groups and call keys of the rows `rows` selects from
-/// `event_rows r`, whose derived columns `settle` recomputes.
+/// `event_rows r`, whose derived columns `settle` recomputes. Both statements
+/// start at those rows with `CROSS JOIN`: under the statistics of a large
+/// history SQLite otherwise reads every session's events to find the ones
+/// `r.id>=?` selects. Rule: docs/formats.md `derived_work`.
 pub(super) fn mark(tx: &Transaction<'_>, rows: &str, key: i64) -> Result<()> {
-    tx.execute(&format!("INSERT OR IGNORE INTO temp.dirty_groups SELECT s.agent,r.native_id,r.kind FROM event_rows r JOIN sessions s ON s.file_id=r.file_id WHERE {rows} AND r.native_id IS NOT NULL"), [key])?;
-    tx.execute(&format!("INSERT OR IGNORE INTO temp.dirty_calls SELECT s.agent,s.session_id,r.call_id FROM event_rows r JOIN sessions s ON s.file_id=r.file_id WHERE {rows} AND r.call_id IS NOT NULL AND r.kind IN ('tool_call','server_tool_call','tool_result')"), [key])?;
+    tx.execute(&format!("INSERT OR IGNORE INTO temp.dirty_groups SELECT s.agent,r.native_id,r.kind FROM event_rows r CROSS JOIN sessions s ON s.file_id=r.file_id WHERE {rows} AND r.native_id IS NOT NULL"), [key])?;
+    tx.execute(&format!("INSERT OR IGNORE INTO temp.dirty_calls SELECT s.agent,s.session_id,r.call_id FROM event_rows r CROSS JOIN sessions s ON s.file_id=r.file_id WHERE {rows} AND r.call_id IS NOT NULL AND r.kind IN ('tool_call','server_tool_call','tool_result')"), [key])?;
     Ok(())
 }
 
