@@ -514,7 +514,7 @@ fn scan_matches_original_ranges_before_redacting_display() {
     .unwrap();
     assert_eq!(hits.len(), 1);
     assert!(!body(&hits[0]).contains(token));
-    assert!(!c.incomplete);
+    assert!(c.incomplete.is_empty());
 }
 
 #[test]

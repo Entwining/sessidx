@@ -776,7 +776,7 @@ fn call_event_id_and_sessidx_indexes_serve_joins_and_in_flight_lookup() {
     )
     .unwrap();
     assert_eq!(hits.len(), 1);
-    assert!(!cov.incomplete);
+    assert!(cov.incomplete.is_empty());
 
     // Work bounds: a no-match search and a single-session search built with
     // the production `IN_FLIGHT_LOOKUP` predicate do not scan the 1,001

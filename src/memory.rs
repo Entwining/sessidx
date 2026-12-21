@@ -6,12 +6,13 @@
 
 use crate::{
     model::Agent,
-    query::{Cut, PAGE_BYTES, line_len, terms},
+    query::{Cut, Incomplete, PAGE_BYTES, line_len, terms},
     redaction::redact,
 };
 use anyhow::Result;
 use serde::Serialize;
 use std::{
+    collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
     time::{Instant, SystemTime},
@@ -90,12 +91,17 @@ pub struct Found {
     pub files: usize,
 }
 
-/// Why a page held fewer sections than were matched, as in `search`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EndedBy {
-    Limit,
-    PageSize,
+impl Found {
+    pub fn page(&mut self, limit: usize) -> BTreeSet<Incomplete> {
+        let mut reasons: BTreeSet<_> = page(&mut self.hits, limit).into_iter().collect();
+        if self.files_left != 0 {
+            reasons.insert(Incomplete::Deadline);
+        }
+        if !self.unreadable.is_empty() {
+            reasons.insert(Incomplete::Unreadable);
+        }
+        reasons
+    }
 }
 
 /// Every section of the memory files under `home` of `agents`, or of every
@@ -200,15 +206,15 @@ pub fn search(home: &Path, agents: &[Agent], query: &str, deadline: Instant) -> 
 /// Cuts `hits` to one page of at most `limit` sections within 24 KiB, and says
 /// why when that left some out. A section larger than a page alone is shown
 /// whole, as a search session is. Rule: docs/formats.md `memory_page`.
-pub fn page(hits: &mut Vec<Hit>, limit: usize) -> Option<EndedBy> {
+pub fn page(hits: &mut Vec<Hit>, limit: usize) -> Option<Incomplete> {
     let mut bytes = 0;
     for (i, hit) in hits.iter().enumerate() {
         let why = if i == limit {
-            EndedBy::Limit
+            Incomplete::Limit
         } else {
             let line = line_len(hit, "memory");
             if i > 0 && bytes + line > PAGE_BYTES {
-                EndedBy::PageSize
+                Incomplete::PageSize
             } else {
                 bytes += line;
                 continue;

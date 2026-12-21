@@ -1,7 +1,7 @@
-use super::search::{FilteredOut, Ranked};
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value as Json;
+use std::collections::BTreeSet;
 
 #[derive(Debug, Serialize)]
 pub struct Hit {
@@ -116,10 +116,23 @@ pub struct Window {
     pub next_user: Option<String>,
 }
 
+/// Rule: docs/formats.md `incomplete`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Incomplete {
+    Stale,
+    Limit,
+    PageSize,
+    Deadline,
+    Unavailable,
+    Unreadable,
+    Error,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct Coverage {
     pub window: Option<Window>,
-    pub incomplete: bool,
+    pub incomplete: BTreeSet<Incomplete>,
     pub continuation: Option<Position>,
     /// Where `show` resumes in the JSON text of the record at `continuation`,
     /// which the next page shows again from there.
@@ -127,11 +140,6 @@ pub struct Coverage {
     pub unavailable_ranges: usize,
     pub records: usize,
     pub bytes: u64,
-    /// search: what the filters of a page without sessions hid.
-    pub filtered_out: Option<FilteredOut>,
-    /// search, which has no cursor: the sessions it matched and what returned
-    /// fewer.
-    pub ranked: Option<Ranked>,
 }
 
 /// Data lines per page, in bytes. Rule: docs/formats.md `display_page`.

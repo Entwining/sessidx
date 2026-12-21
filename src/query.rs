@@ -16,7 +16,7 @@ use jiff::{
     civil::{Date, Time},
     tz::Offset,
 };
-pub use page::{Body, CURSOR_MISMATCH, Coverage, Cut, Hit, Position};
+pub use page::{Body, CURSOR_MISMATCH, Coverage, Cut, Hit, Incomplete, Position};
 pub(crate) use page::{PAGE_BYTES, line_len};
 use rusqlite::{Connection, types::Value};
 pub use search::{EXCERPT_BYTES, SearchPage, Session, fts_query, search, terms};

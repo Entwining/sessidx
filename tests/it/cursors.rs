@@ -45,7 +45,7 @@ fn cli_streams_end_coverage_and_query_bound_cursors() {
     assert_eq!(rows[0]["matched_sessions"], 0);
     // search has no cursor: its end counts the sessions it matched and names
     // what returned fewer. Rule: docs/formats.md `search_matched_sessions`.
-    for (limit, returned, ended_by) in [("3", 3, None), ("1", 1, Some("limit"))] {
+    for (limit, returned, reasons) in [("3", 3, json!([])), ("1", 1, json!(["limit"]))] {
         let rows = stream(
             &sessidx(
                 &serial,
@@ -60,8 +60,7 @@ fn cli_streams_end_coverage_and_query_bound_cursors() {
         let end = rows.last().unwrap();
         assert_eq!(rows.len() - 1, returned);
         assert_eq!(end["matched_sessions"], 3);
-        assert_eq!(end.get("ended_by"), ended_by.map(|e| json!(e)).as_ref());
-        assert_eq!(end["complete"], ended_by.is_none());
+        assert_eq!(end["incomplete"], reasons);
     }
     for args in [
         vec!["grep", "sharedneedle", "--agent", "claude"],
@@ -75,7 +74,7 @@ fn cli_streams_end_coverage_and_query_bound_cursors() {
                 .unwrap(),
             0,
         );
-        assert_eq!(rows.last().unwrap()["complete"], false);
+        assert_eq!(rows.last().unwrap()["incomplete"], json!(["limit"]));
         let cursor = rows.last().unwrap()["next"].as_str().unwrap();
         let mut second = first.clone();
         second.extend(["--cursor", cursor]);

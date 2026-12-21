@@ -1,7 +1,8 @@
 use super::{
     Role,
     page::{
-        Body, COLUMNS, CURSOR_MISMATCH, Coverage, Hit, PAGE_BYTES, Position, Window, hit, line_len,
+        Body, COLUMNS, CURSOR_MISMATCH, Coverage, Hit, Incomplete, PAGE_BYTES, Position, Window,
+        hit, line_len,
     },
     ranges::{display_range, read_verified_into},
     session_file, unmatched,
@@ -104,7 +105,7 @@ pub fn show_snapshot(
     around: usize,
     limit: usize,
     after: Option<Position>,
-    mut within: Option<usize>,
+    within: Option<usize>,
     high_water: i64,
 ) -> Result<(Vec<Hit>, Coverage)> {
     let Target {
@@ -120,24 +121,12 @@ pub fn show_snapshot(
              WHERE e.file_id=? AND (e.line_no,e.ordinal){resume}(?,?) AND e.line_no<=?
              AND e.id<=? AND e.line_role_first=1 ORDER BY e.line_no,e.ordinal LIMIT ?"
     ))?;
-    let mut rows = stmt.query([file, line, ordinal, last, high_water, (limit + 1) as i64])?;
-    let mut hits: Vec<Hit> = Vec::new();
-    let mut coverage = Coverage {
-        window,
-        ..Coverage::default()
-    };
+    let rows = stmt.query([file, line, ordinal, last, high_water, (limit + 1) as i64])?;
     let mut source = None;
-    let mut used = 0;
     let mut bytes = Vec::new();
-    while let Some(row) = rows.next()? {
-        if hits.len() == limit {
-            coverage.incomplete = true;
-            coverage.continuation = hits.last().map(|h| h.position);
-            break;
-        }
-        let mut item = hit(row)?;
+    page_rows(rows, "record", limit, window, within, |row, item| {
         let mut read = 0;
-        let unavailable = match read_verified_into(
+        item.body = match read_verified_into(
             &item.path,
             (row.get(12)?, row.get(13)?),
             &row.get(14)?,
@@ -150,44 +139,13 @@ pub fn show_snapshot(
             read = bytes.len() as u64;
             display_range(&bytes)
         }) {
-            Ok(record) => {
-                item.body = Body::Record { record };
-                false
-            }
-            Err(e) => {
-                item.body = Body::Unavailable {
-                    unavailable: redact(&format!("{e:#}")),
-                };
-                true
-            }
+            Ok(record) => Body::Record { record },
+            Err(e) => Body::Unavailable {
+                unavailable: redact(&format!("{e:#}")),
+            },
         };
-        let offset = within.take();
-        if offset.is_some() || used + line_len(&item, "record") > PAGE_BYTES {
-            // A record that does not fit after others starts the next page;
-            // one that fills a page alone continues inside it.
-            if !hits.is_empty() {
-                coverage.incomplete = true;
-                coverage.continuation = hits.last().map(|h| h.position);
-                break;
-            }
-            coverage.within = item.fit("record", offset.unwrap_or(0))?;
-        }
-        coverage.records += 1;
-        coverage.bytes += read;
-        if unavailable {
-            coverage.unavailable_ranges += 1;
-            coverage.incomplete = true;
-        }
-        used += line_len(&item, "record");
-        let position = item.position;
-        hits.push(item);
-        if coverage.within.is_some() {
-            coverage.incomplete = true;
-            coverage.continuation = Some(position);
-            break;
-        }
-    }
-    Ok((hits, coverage))
+        Ok(Some(read))
+    })
 }
 
 /// The stored redacted messages of one transcript, or of the lines around
@@ -205,7 +163,7 @@ pub fn show_messages_snapshot(
     role: Option<Role>,
     limit: usize,
     after: Option<Position>,
-    mut within: Option<usize>,
+    within: Option<usize>,
     high_water: i64,
 ) -> Result<(Vec<Hit>, Coverage)> {
     let Target {
@@ -238,47 +196,71 @@ pub fn show_messages_snapshot(
          AND e.id<=? AND e.kind='message' AND {role_clause} AND t.text<>''
          ORDER BY e.line_no,e.ordinal LIMIT ?"
     ))?;
-    let mut rows = stmt.query(params_from_iter(args))?;
+    let rows = stmt.query(params_from_iter(args))?;
+    page_rows(rows, "message", limit, window, within, |row, item| {
+        item.body = Body::Message {
+            text: row.get(12)?,
+            truncated: row.get(13)?,
+        };
+        Ok(None)
+    })
+}
+
+fn page_rows(
+    mut rows: rusqlite::Rows<'_>,
+    kind: &str,
+    limit: usize,
+    window: Option<Window>,
+    mut within: Option<usize>,
+    mut load: impl FnMut(&rusqlite::Row<'_>, &mut Hit) -> Result<Option<u64>>,
+) -> Result<(Vec<Hit>, Coverage)> {
     let mut hits: Vec<Hit> = Vec::new();
     let mut coverage = Coverage {
         window,
         ..Coverage::default()
     };
     let mut used = 0;
-    while let Some(row) = rows.next()? {
+    let stopped = loop {
+        let Some(row) = rows.next()? else { break None };
         if hits.len() == limit {
-            coverage.incomplete = true;
-            coverage.continuation = hits.last().map(|h| h.position);
-            break;
+            break Some(Incomplete::Limit);
         }
         let mut item = hit(row)?;
-        let text: String = row.get(12)?;
-        let truncated: bool = row.get(13)?;
-        item.body = Body::Message { text, truncated };
-        let offset = within.take();
-        if offset.is_some() || used + line_len(&item, "message") > PAGE_BYTES {
-            if !hits.is_empty() {
-                coverage.incomplete = true;
-                coverage.continuation = hits.last().map(|h| h.position);
-                break;
+        let raw_bytes = load(row, &mut item)?;
+        let size = if let Some(offset) = within.take() {
+            coverage.within = item.fit(kind, offset)?;
+            line_len(&item, kind)
+        } else {
+            let size = line_len(&item, kind);
+            if used + size <= PAGE_BYTES {
+                size
+            } else if !hits.is_empty() {
+                break Some(Incomplete::PageSize);
+            } else {
+                coverage.within = item.fit(kind, 0)?;
+                line_len(&item, kind)
             }
-            coverage.within = item.fit("message", offset.unwrap_or(0))?;
-        }
-        let delivered = match &item.body {
+        };
+        // Raw reads count the full range. Indexed messages count only the piece displayed.
+        coverage.bytes += raw_bytes.unwrap_or(match &item.body {
             Body::Message { text, .. } => text.len() as u64,
             Body::Part { part, .. } => part.len() as u64,
             _ => 0,
-        };
-        coverage.records += 1;
-        coverage.bytes += delivered;
-        used += line_len(&item, "message");
-        let position = item.position;
+        });
+        if matches!(item.body, Body::Unavailable { .. }) {
+            coverage.unavailable_ranges += 1;
+            coverage.incomplete.insert(Incomplete::Unavailable);
+        }
+        used += size;
         hits.push(item);
         if coverage.within.is_some() {
-            coverage.incomplete = true;
-            coverage.continuation = Some(position);
-            break;
+            break Some(Incomplete::PageSize);
         }
+    };
+    if let Some(reason) = stopped {
+        coverage.incomplete.insert(reason);
+        coverage.continuation = hits.last().map(|h| h.position);
     }
+    coverage.records = hits.len();
     Ok((hits, coverage))
 }

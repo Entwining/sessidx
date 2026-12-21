@@ -271,7 +271,7 @@ fn session_access_uses_indexes_and_grep_bounds_the_first_sqlite_step() {
         i64::MAX,
     )
     .unwrap();
-    assert!(messages.is_empty() && !coverage.incomplete);
+    assert!(messages.is_empty() && coverage.incomplete.is_empty());
     store.db.progress_handler(0, None::<fn() -> bool>).unwrap();
     // No event has the developer role, so the first step reads every row.
     let (hits, coverage) = query::scan(
@@ -287,7 +287,7 @@ fn session_access_uses_indexes_and_grep_bounds_the_first_sqlite_step() {
     )
     .unwrap();
     assert!(hits.is_empty());
-    assert!(coverage.incomplete);
+    assert_eq!(coverage.incomplete, [query::Incomplete::Deadline].into());
     assert_eq!(coverage.records, 0);
     assert_eq!(coverage.continuation, Some((0, 0, 0)));
 }
@@ -372,7 +372,7 @@ fn lookup_cjk_latin_filters_and_show_references() {
     )
     .unwrap();
     assert_eq!(shown.len(), 1);
-    assert!(!coverage.incomplete);
+    assert!(coverage.incomplete.is_empty());
     let (_dir, store, _) = indexed(Agent::Codex, include_str!("../fixtures/codex.jsonl"));
     assert_eq!(
         query::show(&store.db, "codex://threads/codex-fixture", 3, 100, None)
@@ -458,7 +458,7 @@ fn scan_requires_filter_reads_only_selected_ranges_and_reports_changed_source() 
     )
     .unwrap();
     assert_eq!(hits.len(), 1);
-    assert!(!coverage.incomplete);
+    assert!(coverage.incomplete.is_empty());
     let off = hits[0].byte_off as usize;
     let reference = hits[0].reference.clone();
     bytes[off + 1] = b'!';
@@ -474,11 +474,11 @@ fn scan_requires_filter_reads_only_selected_ranges_and_reports_changed_source() 
     .unwrap();
     assert!(hits.is_empty());
     assert_eq!(coverage.unavailable_ranges, 1);
-    assert!(coverage.incomplete);
+    assert_eq!(coverage.incomplete, [query::Incomplete::Unavailable].into());
     let (shown, coverage) = query::show(&store.db, &reference, 0, 20, None).unwrap();
     assert_eq!(body(&shown[0]), "source range changed; run sessidx index");
     assert_eq!(coverage.unavailable_ranges, 1);
-    assert!(coverage.incomplete);
+    assert_eq!(coverage.incomplete, [query::Incomplete::Unavailable].into());
     // Unreadable whether the file can be listed but not opened, or is gone.
     fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
     let (unreadable, _) = query::show(&store.db, &reference, 0, 20, None).unwrap();
@@ -859,7 +859,7 @@ fn search_excerpts_many_long_hits_without_stopping_early() {
         Duration::from_secs(2),
     )
     .unwrap();
-    assert_eq!(page.ranked.matched_sessions, 100);
+    assert_eq!(page.matched_sessions, 100);
     assert!(page.sessions.len() < 100);
     assert_eq!(reads.load(Ordering::Relaxed), 3 * (page.sessions.len() + 1));
     assert!(!page.sessions.is_empty());
@@ -901,7 +901,7 @@ fn ranked_search_pages_sessions_before_selecting_best_hits() {
         std::time::Duration::from_secs(2),
     )
     .unwrap();
-    assert_eq!(first.ranked.matched_sessions, 3);
+    assert_eq!(first.matched_sessions, 3);
     let page = first.sessions;
     assert_eq!(
         page.iter()
@@ -914,7 +914,7 @@ fn ranked_search_pages_sessions_before_selecting_best_hits() {
     assert_eq!(page[0].hits[0].line_no, 25);
     let (shown, coverage) =
         query::show(&store.db, &page[0].hits[0].reference, 0, 20, None).unwrap();
-    assert!(!coverage.incomplete);
+    assert!(coverage.incomplete.is_empty());
     assert!(body(&shown[0]).contains("crowded-24"));
     let codex = dir.path().join("codex.jsonl");
     fs::write(&codex, "{\"type\":\"session_meta\",\"payload\":{\"id\":\"crowded\"}}\n{\"type\":\"response_item\",\"timestamp\":\"2026-10-02T00:00:00Z\",\"payload\":{\"type\":\"message\",\"id\":\"same-session-other-agent\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"groupneedle\"}]}}\n").unwrap();
@@ -1199,7 +1199,11 @@ fn grep_reads_only_the_selected_transcripts() {
             Duration::from_millis(100),
         )
         .unwrap();
-        assert_eq!((hits.len(), coverage.incomplete), (1, false), "{filters:?}");
+        assert_eq!(
+            (hits.len(), coverage.incomplete.is_empty()),
+            (1, true),
+            "{filters:?}"
+        );
     }
 }
 
@@ -1466,7 +1470,7 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
         assert_eq!(hits.len(), 1);
         assert_eq!(cov.records, 3);
         assert_eq!(cov.unavailable_ranges, 2);
-        assert!(cov.incomplete);
+        assert_eq!(cov.incomplete, [query::Incomplete::Unavailable].into());
     }
     // 2b & 2c. Mid-scan same-inode truncation AND same-length in-place rewrite
     // in raw `show`, triggered deterministically after range 1 populates the
@@ -1535,7 +1539,11 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
         assert_eq!(hits.len(), 3, "{label}");
         assert_eq!(cov.records, 3, "{label}");
         assert_eq!(cov.unavailable_ranges, 2, "{label}: cov={cov:?}");
-        assert!(cov.incomplete, "{label}");
+        assert_eq!(
+            cov.incomplete,
+            [query::Incomplete::Unavailable].into(),
+            "{label}"
+        );
     }
 
     // 3. Early-hit work bound: file 1 misses on line 1 and matches on line 2
@@ -1665,7 +1673,7 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
             for h in hits {
                 got.push((h.session_id, h.line_no));
             }
-            if !cov.incomplete {
+            if cov.incomplete.is_empty() {
                 break;
             }
             assert_ne!(cov.continuation, after, "a page moves its cursor");
@@ -1702,7 +1710,7 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
         )
         .unwrap();
         assert_eq!(all_hits.len(), 4);
-        assert!(!all_cov.incomplete);
+        assert!(all_cov.incomplete.is_empty());
         assert_eq!(displayed.load(Ordering::Relaxed), all_hits.len());
     }
 
@@ -1746,7 +1754,7 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
         )
         .unwrap();
         assert_eq!(hits.len(), 1);
-        assert!(!cov.incomplete);
+        assert!(cov.incomplete.is_empty());
     }
 
     // 6. A compressed `.jsonl.zst` file extending past the 64-row serial
@@ -1793,7 +1801,7 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
         )
         .unwrap();
         assert_eq!(hits.len(), 1);
-        assert!(!cov.incomplete);
+        assert!(cov.incomplete.is_empty());
     }
 }
 

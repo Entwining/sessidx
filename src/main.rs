@@ -9,12 +9,13 @@ use sessidx::{
     discovery::{self, Root},
     memory,
     model::{Agent, Source, name},
-    query::{self, Coverage, Filters},
+    query::{self, Coverage, Filters, Incomplete},
     redaction::redact,
     store::{Refresh, Store},
 };
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -248,86 +249,73 @@ fn emit(kind: &str, value: Value) -> Result<()> {
     Ok(())
 }
 
-/// Adds the fields of `extra` to the object `record`.
-fn merge(record: &mut Value, extra: &impl Serialize) -> Result<()> {
-    if let (Some(record), Value::Object(extra)) =
-        (record.as_object_mut(), serde_json::to_value(extra)?)
-    {
-        record.extend(extra);
+fn status(stale: Option<bool>, mut incomplete: BTreeSet<Incomplete>) -> Value {
+    if stale == Some(true) {
+        incomplete.insert(Incomplete::Stale);
     }
-    Ok(())
+    json!({"complete": incomplete.is_empty(), "incomplete": incomplete, "stale": stale})
 }
 
-fn status(refresh: Option<&Refresh>, coverage: &Coverage) -> Value {
-    json!({
-        "complete": !coverage.incomplete && refresh.is_none_or(|r| !r.stale),
-        "stale": refresh.map(|r| r.stale),
-    })
+fn searched(unit: &str, records: usize, bytes: u64, returned: usize) -> Value {
+    json!({"unit": unit, "records": records, "bytes": bytes, "returned": returned})
 }
 
-/// `refresh` is `None` for a command that runs no refresh, whose `stale` is
-/// then null.
-fn end(
-    refresh: Option<&Refresh>,
-    coverage: &Coverage,
-    page: Option<Value>,
-    unit: &str,
-    returned: usize,
-) -> Result<()> {
-    let mut record = page.unwrap_or_else(|| status(refresh, coverage));
-    record["searched"] =
-        json!({"unit":unit,"records":coverage.records,"bytes":coverage.bytes,"returned":returned});
-    record["unavailable_ranges"] = json!(coverage.unavailable_ranges);
-    if record.get("next").is_none() {
-        record["next"] = Value::Null;
-    }
-    if let Some(refresh) = refresh {
-        record["refresh"] = json!(refresh);
-    }
-    if let Some(filtered_out) = &coverage.filtered_out {
-        record["filtered_out"] = json!(filtered_out);
-    }
-    emit("end", record)
-}
-
-/// Writes a query's data records and its `end` record, and returns its exit
-/// code: 0 with data, 1 without.
-fn finish<T: Serialize>(
+fn finish(
     kind: &str,
-    records: &[T],
+    records: &[impl Serialize],
     refresh: Option<&Refresh>,
-    coverage: &Coverage,
-    page: Option<Value>,
-    unit: &str,
+    mut end: Value,
 ) -> Result<i32> {
+    if let Some(refresh) = refresh {
+        end["refresh"] = json!(refresh);
+    }
     for record in records {
         emit(kind, serde_json::to_value(record)?)?;
     }
-    end(refresh, coverage, page, unit, records.len())?;
+    emit("end", end)?;
     Ok(i32::from(records.is_empty()))
 }
 
-/// Rule: docs/formats.md `page_status`.
-fn finish_page<T: Serialize>(
+fn plain(
     kind: &str,
-    records: &[T],
+    records: &[impl Serialize],
+    refresh: Option<&Refresh>,
+    counts: Value,
+) -> Result<i32> {
+    let mut end = status(refresh.map(|r| r.stale), BTreeSet::new());
+    end["searched"] = counts;
+    end["next"] = Value::Null;
+    end["unavailable_ranges"] = json!(0);
+    finish(kind, records, refresh, end)
+}
+
+/// Rule: docs/formats.md `page_status`.
+fn begin(mut page: Value, returned: usize) -> Result<Value> {
+    page["returned"] = json!(returned);
+    emit("begin", page.clone())?;
+    page["next"] = Value::Null;
+    page["unavailable_ranges"] = json!(0);
+    Ok(page)
+}
+
+fn finish_page(
+    kind: &str,
+    records: &[query::Hit],
     refresh: &Refresh,
-    coverage: &Coverage,
     cursor: Option<String>,
+    coverage: Coverage,
     unit: &str,
 ) -> Result<i32> {
-    let mut page = status(Some(refresh), coverage);
-    page["returned"] = json!(records.len());
-    if let Some(window) = &coverage.window {
+    let mut page = status(Some(refresh.stale), coverage.incomplete);
+    if let Some(window) = coverage.window {
         page["window"] = json!(window);
     }
-    match &coverage.ranked {
-        Some(ranked) => merge(&mut page, ranked)?,
-        None => page["more"] = json!(cursor.is_some()),
-    }
-    emit("begin", page.clone())?;
-    page["next"] = json!(cursor);
-    finish(kind, records, Some(refresh), coverage, Some(page), unit)
+    page["more"] = json!(cursor.is_some());
+    let mut end = begin(page, records.len())?;
+    end["next"] = json!(cursor);
+    end["unavailable_ranges"] = json!(coverage.unavailable_ranges);
+    end["searched"] = searched(unit, coverage.records, coverage.bytes, records.len());
+    finish(kind, records, Some(refresh), end)
 }
 
 fn run(cli: Cli) -> Result<i32> {
@@ -427,21 +415,16 @@ fn refreshed_snapshot(path: &Path, roots: &[Root]) -> Result<(Store, Refresh)> {
 fn search(path: &Path, roots: &[Root], query: &str, filters: Filters, limit: usize) -> Result<i32> {
     let (mut store, refresh) = refreshed_snapshot(path, roots)?;
     let found = query::search(&mut store.db, query, &filters, limit, sessidx::BUDGET)?;
-    let coverage = Coverage {
-        incomplete: found.ranked.ended_by.is_some(),
-        records: found.sessions.iter().map(|s| s.hits.len()).sum(),
-        filtered_out: found.filtered_out,
-        ranked: Some(found.ranked),
-        ..Coverage::default()
-    };
-    finish_page(
-        "session",
-        &found.sessions,
-        &refresh,
-        &coverage,
-        None,
-        "session_hits",
-    )
+    let mut page = status(Some(refresh.stale), found.incomplete.into_iter().collect());
+    page["matched_sessions"] = json!(found.matched_sessions);
+    page["tool_output_prefix_bytes"] = json!(sessidx::normalize::OUTPUT_PREFIX_BYTES);
+    let mut end = begin(page, found.sessions.len())?;
+    let hits = found.sessions.iter().map(|s| s.hits.len()).sum();
+    end["searched"] = searched("session_hits", hits, 0, found.sessions.len());
+    if let Some(filtered) = found.filtered_out {
+        end["filtered_out"] = json!(filtered);
+    }
+    finish("session", &found.sessions, Some(&refresh), end)
 }
 
 fn grep(
@@ -480,11 +463,11 @@ fn grep(
         "hit",
         &hits,
         &refresh,
-        &coverage,
         encode(coverage.continuation.map(|after| Cursor {
             after: Some(after),
             ..snapshot
         }))?,
+        coverage,
         "source_ranges",
     )
 }
@@ -547,12 +530,12 @@ fn show(
         kind,
         &hits,
         &refresh,
-        &coverage,
         encode(coverage.continuation.map(|after| Cursor {
             after: Some(after),
             within: coverage.within,
             ..snapshot
         }))?,
+        coverage,
         unit,
     )
 }
@@ -569,29 +552,22 @@ fn count(
     let (store, refresh) = refreshed_snapshot(path, roots)?;
     let db = &store.db;
     let rows = counting::count(db, metric, by, program, filters)?;
-    finish(
+    plain(
         "count",
         &rows,
         Some(&refresh),
-        &Coverage {
-            records: rows.len(),
-            ..Coverage::default()
-        },
-        None,
-        "aggregate_rows",
+        searched("aggregate_rows", rows.len(), 0, rows.len()),
     )
 }
 
 fn doctor(path: &Path, roots: &[Root]) -> Result<i32> {
     let (store, refresh) = refreshed_snapshot(path, roots)?;
     let db = &store.db;
-    finish(
+    plain(
         "doctor",
         &[counting::doctor(db)?],
         Some(&refresh),
-        &Coverage::default(),
-        None,
-        "diagnostic",
+        searched("diagnostic", 0, 0, 1),
     )
 }
 
@@ -601,16 +577,11 @@ fn sql(path: &Path, roots: &[Root], query: &str, bind_session: Option<&str>) -> 
         .into_iter()
         .map(|row| json!({"data":row}))
         .collect();
-    finish(
+    plain(
         "row",
         &rows,
         Some(&refresh),
-        &Coverage {
-            records: rows.len(),
-            ..Coverage::default()
-        },
-        None,
-        "sql_rows",
+        searched("sql_rows", rows.len(), 0, rows.len()),
     )
 }
 
@@ -618,25 +589,20 @@ fn sql(path: &Path, roots: &[Root], query: &str, bind_session: Option<&str>) -> 
 fn memory(home: &Path, agents: &[Agent], query: &str, limit: usize) -> Result<i32> {
     let mut found = memory::search(home, agents, query, Instant::now() + sessidx::BUDGET)?;
     let matched = found.hits.len();
-    let ended_by = memory::page(&mut found.hits, limit);
-    let complete = ended_by.is_none() && found.unreadable.is_empty() && found.files_left == 0;
-    let mut status = json!({"complete": complete, "stale": null, "returned": found.hits.len(), "matched_sections": matched});
-    if let Some(ended_by) = ended_by {
-        status["ended_by"] = json!(ended_by);
-    }
-    emit("begin", status.clone())?;
-    for hit in &found.hits {
-        emit("memory", serde_json::to_value(hit)?)?;
-    }
-    let mut end = status;
-    end["next"] = Value::Null;
-    end["searched"] = json!({"unit": "memory_sections", "records": found.sections, "bytes": found.bytes, "returned": found.hits.len(), "files": found.files});
-    end["unavailable_ranges"] = json!(0);
+    let mut page = status(None, found.page(limit));
+    page["matched_sections"] = json!(matched);
+    let mut end = begin(page, found.hits.len())?;
+    end["searched"] = searched(
+        "memory_sections",
+        found.sections,
+        found.bytes,
+        found.hits.len(),
+    );
+    end["searched"]["files"] = json!(found.files);
     end["stores"] = json!(found.stores);
     end["unreadable"] = json!(found.unreadable);
     end["files_left"] = json!(found.files_left);
-    emit("end", end)?;
-    Ok(i32::from(found.hits.is_empty()))
+    finish("memory", &found.hits, None, end)
 }
 
 fn index(path: &Path, roots: &[Root], full: bool) -> Result<i32> {
@@ -646,16 +612,11 @@ fn index(path: &Path, roots: &[Root], full: bool) -> Result<i32> {
         Store::open(path)?
     };
     let report = store.refresh(roots, full, None)?;
-    emit("index", serde_json::to_value(&report)?)?;
-    end(
+    plain(
+        "index",
+        &[&report],
         Some(&report),
-        &Coverage {
-            records: report.records,
-            ..Coverage::default()
-        },
-        None,
-        "source_records",
-        report.records,
+        searched("source_records", report.records, 0, report.records),
     )?;
     Ok(if report.stale { 2 } else { 0 })
 }
@@ -701,25 +662,21 @@ fn install_skill(home: &Path) -> Result<i32> {
             .with_context(|| format!("cannot link {}", link.display()))?;
         links.push(json!({"path": link, "target": source}));
     }
-    finish(
+    plain(
         "link",
         &links,
         None,
-        &Coverage {
-            records: links.len(),
-            ..Coverage::default()
-        },
-        None,
-        "skill_paths",
+        searched("skill_paths", links.len(), 0, links.len()),
     )
 }
 
 fn fail(message: &str) -> io::Result<()> {
-    writeln!(
-        io::stdout().lock(),
-        "{}",
-        json!({"type":"end","complete":false,"stale":null,"next":null,"searched":{"unit":null,"records":0,"bytes":0,"returned":0},"error":redact(message)})
-    )
+    let mut end = status(None, BTreeSet::from([Incomplete::Error]));
+    end["type"] = json!("end");
+    end["next"] = Value::Null;
+    end["searched"] = json!({"unit":null,"records":0,"bytes":0,"returned":0});
+    end["error"] = json!(redact(message));
+    writeln!(io::stdout().lock(), "{end}")
 }
 
 /// A reader that stops early (`| head`) is not an error, as in other filters.

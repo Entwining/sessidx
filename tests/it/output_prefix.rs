@@ -45,12 +45,12 @@ fn tool_output_prefix_is_bounded_and_raw_tail_remains_reachable() {
         )
         .unwrap();
         assert_eq!(raw.len(), 1);
-        assert!(!c.incomplete && !truncated(&raw[0]));
+        assert!(c.incomplete.is_empty() && !truncated(&raw[0]));
         assert!(body(&raw[0]).contains("tailoutside"));
         let (shown, c) =
             query::show(&store.db, &format!("{}:1", hits[0].path), 0, 20, None).unwrap();
         assert_eq!(shown.len(), 1);
-        assert!(!c.incomplete && !truncated(&shown[0]));
+        assert!(c.incomplete.is_empty() && !truncated(&shown[0]));
         assert!(body(&shown[0]).contains("tailoutside"));
     }
     let mut s = sessidx::model::State::default();
@@ -162,6 +162,6 @@ fn a_fully_withheld_prefix_is_still_truncated() {
     ).unwrap();
     assert_eq!((text, cut, docs), (String::new(), true, 0));
     let (rows, coverage) = query::show(&store.db, &format!("{path}:1"), 0, 1, None).unwrap();
-    assert!(!coverage.incomplete);
+    assert!(coverage.incomplete.is_empty());
     assert!(body(&rows[0]).contains("failure at end"));
 }

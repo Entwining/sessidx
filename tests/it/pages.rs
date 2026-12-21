@@ -81,7 +81,11 @@ fn show_pages_continue_inside_a_record_and_move_whole_records() {
             assert_eq!(*whole.get_or_insert(cut["bytes"].clone()), cut["bytes"]);
         }
         pages.push(rows);
-        assert_eq!(end["complete"], end["next"].is_null());
+        if !end["next"].is_null() {
+            assert_eq!(end["incomplete"], json!(["page_size"]));
+        } else {
+            assert_eq!(end["complete"], true);
+        }
         match end["next"].as_str() {
             Some(next) => cursor = Some(next.to_owned()),
             None => break,
@@ -249,6 +253,9 @@ fn grep_moves_a_hit_that_does_not_fit_to_the_next_page() {
                 .map(|l| l.len() + 1)
                 .collect();
             cursor = rows.last().unwrap()["next"].as_str().map(str::to_owned);
+            if cursor.is_some() {
+                assert_eq!(rows.last().unwrap()["incomplete"], json!(["page_size"]));
+            }
             pages.push((rows, sizes));
             if cursor.is_none() {
                 return pages;
@@ -389,7 +396,7 @@ fn search_leaves_out_a_session_that_does_not_fit_and_keeps_an_exact_page_whole()
     assert_eq!(ids(&first)[0], "exact");
     assert!(ids(&first).len() < 81);
     assert_eq!(end["matched_sessions"], 81);
-    assert_eq!(end["ended_by"], "page_size");
+    assert_eq!(end["incomplete"], json!(["page_size"]));
     assert_eq!(end["complete"], false);
     assert!(first.iter().all(|r| r.get("cut").is_none()));
     // At a limit of exactly the sessions that fit, a higher one would return
@@ -403,7 +410,10 @@ fn search_leaves_out_a_session_that_does_not_fit_and_keeps_an_exact_page_whole()
     )
     .output()
     .unwrap();
-    assert_eq!(stream(&out, 0).last().unwrap()["ended_by"], "page_size");
+    assert_eq!(
+        stream(&out, 0).last().unwrap()["incomplete"],
+        json!(["page_size"])
+    );
     let (exact, filled) = search(1 + PAGE - short);
     assert_eq!(exact, PAGE);
     assert_eq!(ids(&filled), ids(&first));
@@ -702,7 +712,7 @@ fn show_messages_pages_filters_roles_and_splits_long_messages_without_reading_so
         assert!(row_json["part"].as_str().is_some(), "{row_json}");
         assert_eq!(row_json["truncated"], true, "{row_json}");
         part_pages += 1;
-        if !part_cov.incomplete {
+        if part_cov.incomplete.is_empty() {
             break;
         }
         part_after = part_cov.continuation;
@@ -761,7 +771,10 @@ fn show_messages_pages_filters_roles_and_splits_long_messages_without_reading_so
         i64::MAX,
     )
     .unwrap();
-    assert!(cov1.incomplete);
+    assert_eq!(
+        cov1.incomplete,
+        [sessidx::query::Incomplete::PageSize].into()
+    );
     assert!(page1.len() < 15, "got {} messages on page 1", page1.len());
     // Stops immediately on the first row that overflows PAGE_BYTES; `t.text` is
     // evaluated twice per examined row (`WHERE t.text<>''` and `SELECT t.text`),

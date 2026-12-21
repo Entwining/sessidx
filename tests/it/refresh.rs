@@ -248,7 +248,8 @@ fn writer_lock_budget_missing_root_and_scan_cursor_are_visible() {
     )
     .unwrap();
     assert_eq!(hits.len(), 1);
-    assert!(c.incomplete && c.continuation.is_some());
+    assert_eq!(c.incomplete, [query::Incomplete::Limit].into());
+    assert!(c.continuation.is_some());
     let (next, _) = query::scan(
         &mut store.db,
         ".",
@@ -260,6 +261,27 @@ fn writer_lock_budget_missing_root_and_scan_cursor_are_visible() {
     .unwrap();
     assert!(!next.is_empty());
     assert!(next.iter().all(|h| h.event_id > hits[0].event_id));
+}
+
+#[test]
+fn a_stale_search_reports_every_reason_on_the_page() {
+    let serial = serial();
+    let (dir, store, roots) = crate::common::three_agents();
+    fs::rename(&roots[0].path, dir.path().join("moved")).unwrap();
+    for (limit, reasons) in [("3", vec!["stale"]), ("1", vec!["stale", "limit"])] {
+        let out = sessidx(
+            &serial,
+            &store.path,
+            &roots,
+            &["search", "sharedneedle", "--limit", limit],
+        )
+        .output()
+        .unwrap();
+        let rows = stream(&out, 0);
+        let end = rows.last().unwrap();
+        assert_eq!(end["incomplete"], serde_json::json!(reasons));
+        assert_eq!(end["matched_sessions"], 3);
+    }
 }
 
 #[test]

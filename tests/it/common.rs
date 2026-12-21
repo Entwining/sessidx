@@ -60,6 +60,10 @@ pub fn stream(out: &Output, exit: i32) -> Vec<Value> {
     // the records after it. Rule: docs/formats.md `page_status`.
     let end = records.last().unwrap().clone();
     assert!(end.get("next").is_some());
+    let reasons = end["incomplete"].as_array().unwrap();
+    assert_eq!(end["complete"], reasons.is_empty());
+    assert_eq!(reasons.contains(&json!("stale")), end["stale"] == true);
+    assert!(end.get("ended_by").is_none());
     if end.get("error").is_none()
         && matches!(
             end["searched"]["unit"].as_str(),
@@ -69,6 +73,8 @@ pub fn stream(out: &Output, exit: i32) -> Vec<Value> {
         let begin = records.remove(0);
         assert_eq!(begin["type"], "begin", "{begin}");
         assert_eq!(begin["complete"], end["complete"]);
+        assert_eq!(begin["incomplete"], end["incomplete"]);
+        assert!(begin.get("ended_by").is_none());
         assert_eq!(begin["stale"], end["stale"]);
         assert_eq!(begin.get("window"), end.get("window"));
         assert_eq!(begin["returned"], records.len() - 1);
@@ -79,7 +85,6 @@ pub fn stream(out: &Output, exit: i32) -> Vec<Value> {
         if end["searched"]["unit"] == "memory_sections" {
             assert_eq!(end.get("next"), Some(&Value::Null));
             assert_eq!(begin["matched_sections"], end["matched_sections"]);
-            assert_eq!(begin.get("ended_by"), end.get("ended_by"));
             assert!(begin.get("more").is_none());
         } else if end["searched"]["unit"] == "session_hits" {
             assert!(begin.get("more").is_none());
@@ -87,7 +92,6 @@ pub fn stream(out: &Output, exit: i32) -> Vec<Value> {
             assert_eq!(begin["matched_sessions"], end["matched_sessions"]);
             assert_eq!(begin["tool_output_prefix_bytes"], 2048);
             assert_eq!(end["tool_output_prefix_bytes"], 2048);
-            assert_eq!(begin.get("ended_by"), end.get("ended_by"));
         } else {
             assert_eq!(begin["more"], !end["next"].is_null());
         }
@@ -109,6 +113,7 @@ pub fn stream(out: &Output, exit: i32) -> Vec<Value> {
     let end = records.last().unwrap();
     assert_eq!(end["type"], "end");
     if end.get("error").is_some() {
+        assert_eq!(end["incomplete"], json!(["error"]));
         assert_eq!(end.get("stale"), Some(&Value::Null));
         assert!(end.get("refresh").is_none());
     }

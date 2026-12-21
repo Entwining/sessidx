@@ -1,6 +1,6 @@
 use super::{
     Filters, IN_FLIGHT_LOOKUP,
-    page::{Body, COLUMNS, Cut, Hit, PAGE_BYTES, hit, line_len},
+    page::{Body, COLUMNS, Cut, Hit, Incomplete, PAGE_BYTES, hit, line_len},
     with_deadline,
 };
 use crate::{redaction::spaced_cjk, store::compaction_due};
@@ -117,29 +117,10 @@ fn ranked_hits<S: serde::Serializer>(hits: &[Hit], serializer: S) -> Result<S::O
 
 pub struct SearchPage {
     pub sessions: Vec<Session>,
-    pub ranked: Ranked,
-    pub filtered_out: Option<FilteredOut>,
-}
-
-/// How many sessions a search matched, and what returned fewer. Rule:
-/// docs/formats.md `search_matched_sessions`.
-#[derive(Debug, Serialize)]
-pub struct Ranked {
-    /// Sessions the terms and filters match, ranked or not.
+    /// Rule: docs/formats.md `search_matched_sessions`.
     pub matched_sessions: usize,
-    /// An empty result says nothing about the rest of a tool output.
-    pub tool_output_prefix_bytes: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ended_by: Option<EndedBy>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EndedBy {
-    /// `--limit` sessions were returned and the next one fits the page too.
-    Limit,
-    /// The 24 KiB page filled first; a higher `--limit` returns the same.
-    PageSize,
+    pub incomplete: Option<Incomplete>,
+    pub filtered_out: Option<FilteredOut>,
 }
 
 /// What the filters of a search that returned no session hid. Rule:
@@ -247,19 +228,16 @@ fn rank(
         }
     }
     render_page(db, &phrases, &mut sessions, deadline)?;
-    let ended_by = if sessions.len() > limit {
+    let incomplete = if sessions.len() > limit {
         sessions.truncate(limit);
-        Some(EndedBy::Limit)
+        Some(Incomplete::Limit)
     } else {
-        (sessions.len() < matched_sessions).then_some(EndedBy::PageSize)
+        (sessions.len() < matched_sessions).then_some(Incomplete::PageSize)
     };
     Ok(SearchPage {
         sessions,
-        ranked: Ranked {
-            matched_sessions,
-            tool_output_prefix_bytes: crate::normalize::OUTPUT_PREFIX_BYTES,
-            ended_by,
-        },
+        matched_sessions,
+        incomplete,
         filtered_out: None,
     })
 }

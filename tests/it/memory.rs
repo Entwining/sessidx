@@ -1,5 +1,5 @@
 use crate::common::{serial, sessidx, stream};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 /// Runs `sessidx memory` with HOME at `home` and the database inside it.
@@ -222,7 +222,7 @@ fn memory_reads_current_stores_by_kind_and_falls_back_to_v1() {
             note.display().to_string()
         ]
     );
-    assert!(end(&records).get("ended_by").is_none());
+    assert_eq!(end(&records)["incomplete"], json!(["unreadable"]));
 
     // A `memories_v2` that cannot be read does not make the first store current.
     let v2 = h.join(".codex/memories_v2");
@@ -323,7 +323,7 @@ fn memory_pages_end_by_limit_or_size_and_cut_long_sections() {
     write(&h.join(".claude/projects/-p/memory/many.md"), &text);
     let limited = memory(h, &["gizmo", "--limit", "2"], 0);
     assert_eq!(hits(&limited).len(), 2);
-    assert_eq!(end(&limited)["ended_by"], "limit");
+    assert_eq!(end(&limited)["incomplete"], json!(["limit"]));
     assert_eq!(end(&limited)["matched_sections"], 60);
     assert_eq!(end(&limited)["complete"], false);
 
@@ -335,11 +335,11 @@ fn memory_pages_end_by_limit_or_size_and_cut_long_sections() {
     let alone = memory(h, &["gizmo", "--limit", "1000"], 0);
     assert_eq!(names(&alone)[0], "memory/huge.md");
     assert_eq!(hits(&alone).len(), 1);
-    assert_eq!(end(&alone)["ended_by"], "page_size");
+    assert_eq!(end(&alone)["incomplete"], json!(["page_size"]));
     fs::remove_file(&huge).unwrap();
 
     let full = memory(h, &["gizmo", "--limit", "1000"], 0);
-    assert_eq!(end(&full)["ended_by"], "page_size");
+    assert_eq!(end(&full)["incomplete"], json!(["page_size"]));
     let page: usize = full[..full.len() - 1]
         .iter()
         .map(|r| r.to_string().len() + 1)
@@ -380,7 +380,10 @@ fn memory_pages_end_by_limit_or_size_and_cut_long_sections() {
 
 #[test]
 fn memory_pages_stay_whole_at_24_kib_and_a_deadline_leaves_files_unread() {
-    use sessidx::memory::{self, EndedBy, Hit, Kind};
+    use sessidx::{
+        memory::{self, Hit, Kind},
+        query::Incomplete,
+    };
     let hit = |text: String| Hit {
         agent: sessidx::model::Agent::Claude,
         kind: Kind::Memory,
@@ -400,11 +403,12 @@ fn memory_pages_stay_whole_at_24_kib_and_a_deadline_leaves_files_unread() {
     assert_eq!(memory::page(&mut hits, 20), None);
     assert_eq!(hits.len(), 2);
     hits[1].text.push('b');
-    assert_eq!(memory::page(&mut hits, 20), Some(EndedBy::PageSize));
+    assert_eq!(memory::page(&mut hits, 20), Some(Incomplete::PageSize));
     assert_eq!(hits.len(), 1);
 
     let home = home();
-    let late = memory::search(home.path(), &[], "widgetry", std::time::Instant::now()).unwrap();
+    let mut late = memory::search(home.path(), &[], "widgetry", std::time::Instant::now()).unwrap();
     assert!(late.hits.is_empty());
     assert_eq!(late.files_left, 6);
+    assert_eq!(late.page(20), [Incomplete::Deadline].into());
 }

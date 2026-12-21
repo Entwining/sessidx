@@ -1,6 +1,6 @@
 use super::{
     Filters, IN_FLIGHT_LOOKUP,
-    page::{Body, COLUMNS, Coverage, Cut, Hit, PAGE_BYTES, Position, hit, line_len},
+    page::{Body, COLUMNS, Coverage, Cut, Hit, Incomplete, PAGE_BYTES, Position, hit, line_len},
     ranges::{CachedSource, display_range, read_verified_into},
     search::{EXCERPT_BYTES, match_window},
     with_deadline,
@@ -131,7 +131,7 @@ pub fn scan(
         used: 0,
         limit,
     };
-    let stopped = with_deadline(db, deadline, |db| -> Result<bool> {
+    let stopped = with_deadline(db, deadline, |db| {
         let pattern = Regex::new(pattern).context("invalid grep regex")?;
         let mut files = selected_files(db, filters, state.cursor.0)?;
         let (events, event_args) = filters.event_sql();
@@ -157,9 +157,9 @@ pub fn scan(
             &mut state,
         )
     })?
-    .unwrap_or(true);
-    if stopped {
-        state.coverage.incomplete = true;
+    .unwrap_or(Some(Incomplete::Deadline));
+    if let Some(reason) = stopped {
+        state.coverage.incomplete.insert(reason);
         state.coverage.continuation = Some(state.cursor);
     }
     Ok((state.hits, state.coverage))
@@ -173,7 +173,7 @@ fn scan_files(
     pattern: &Regex,
     deadline: Instant,
     state: &mut ScanState,
-) -> Result<bool> {
+) -> Result<Option<Incomplete>> {
     let mut file_idx = 0;
     let mut read_pos = state.cursor;
     let mut serial_left = SERIAL_PREFIX_ROWS;
@@ -195,7 +195,7 @@ fn scan_files(
         ))?;
         loop {
             if Instant::now() >= deadline {
-                return Ok(true);
+                return Ok(Some(Incomplete::Deadline));
             }
             let Some(row) = rows.next()? else {
                 state.cursor = (file.file_id, i64::MAX, i64::MAX);
@@ -207,8 +207,8 @@ fn scan_files(
             let row = RangeRow::read(row)?;
             read_pos = row.position;
             let outcome = eval_row(file, row, pattern, &mut source, &mut buf)?;
-            if commit_row(outcome, state, display)? {
-                return Ok(true);
+            if let Some(reason) = commit_row(outcome, state, display)? {
+                return Ok(Some(reason));
             }
             if serial_left == 0 {
                 break 'serial;
@@ -217,7 +217,7 @@ fn scan_files(
     }
 
     if file_idx >= files.len() {
-        return Ok(false);
+        return Ok(None);
     }
 
     // Carry any open compressed decoder into the chunked parallel phase so a
@@ -231,7 +231,7 @@ fn scan_files(
 
     while file_idx < files.len() {
         if Instant::now() >= deadline {
-            return Ok(true);
+            return Ok(Some(Incomplete::Deadline));
         }
         let batch = load_chunk_batch(
             stmt,
@@ -243,7 +243,7 @@ fn scan_files(
             deadline,
         )?;
         if batch.is_empty() {
-            return Ok(true);
+            return Ok(Some(Incomplete::Deadline));
         }
         let outcomes = run_chunk_batch(batch, pattern, deadline)?;
         for outcome in outcomes {
@@ -253,22 +253,22 @@ fn scan_files(
                 compressed_sources.insert(outcome.file_id, src);
             }
             for row in outcome.rows {
-                if commit_row(row, state, display)? {
-                    return Ok(true);
+                if let Some(reason) = commit_row(row, state, display)? {
+                    return Ok(Some(reason));
                 }
             }
             if let Some(err) = outcome.error {
                 return Err(err);
             }
             if outcome.stopped_early {
-                return Ok(true);
+                return Ok(Some(Incomplete::Deadline));
             }
             if outcome.file_done {
                 state.cursor = (outcome.file_id, i64::MAX, i64::MAX);
             }
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Whether `batch` already holds a chunk of `file_id`. A compressed file gets
@@ -443,13 +443,11 @@ fn eval_row(
     }
 }
 
-/// Commits one evaluated row into `state`, returning `true` when the page is
-/// full or `limit` has been reached.
 fn commit_row(
     outcome: RowOutcome,
     state: &mut ScanState,
     display: &mut rusqlite::Statement<'_>,
-) -> Result<bool> {
+) -> Result<Option<Incomplete>> {
     Ok(match outcome {
         RowOutcome::Hit {
             event_id,
@@ -458,34 +456,34 @@ fn commit_row(
             bytes,
         } => {
             if state.hits.len() >= state.limit {
-                return Ok(true);
+                return Ok(Some(Incomplete::Limit));
             }
             let mut item = display.query_row([event_id], hit)?;
             item.body = body;
             item.cut = cut;
             let size = line_len(&item, "hit");
             if !state.hits.is_empty() && state.used + size > PAGE_BYTES {
-                return Ok(true);
+                return Ok(Some(Incomplete::PageSize));
             }
             state.cursor = item.position;
             state.coverage.records += 1;
             state.coverage.bytes += bytes;
             state.used += size;
             state.hits.push(item);
-            state.hits.len() >= state.limit
+            (state.hits.len() == state.limit).then_some(Incomplete::Limit)
         }
         RowOutcome::Miss { position, bytes } => {
             state.cursor = position;
             state.coverage.records += 1;
             state.coverage.bytes += bytes;
-            false
+            None
         }
         RowOutcome::Unavailable { position } => {
             state.cursor = position;
             state.coverage.records += 1;
             state.coverage.unavailable_ranges += 1;
-            state.coverage.incomplete = true;
-            false
+            state.coverage.incomplete.insert(Incomplete::Unavailable);
+            None
         }
     })
 }
