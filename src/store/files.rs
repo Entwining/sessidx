@@ -13,7 +13,7 @@ use crate::{
 use anyhow::{Context, Result};
 use rusqlite::{
     Connection, OptionalExtension, ToSql, Transaction, params,
-    types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
+    types::{Assign, FromSql, FromSqlError, FromSqlResult, ValueRef},
 };
 use std::{
     fs,
@@ -30,23 +30,23 @@ pub(super) enum FileCoverage {
     BudgetExhausted,
 }
 impl ToSql for FileCoverage {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(match self {
+    fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
+        match self {
             Self::Ready => "ready",
             Self::DeferredTail => "deferred_tail",
             Self::BudgetExhausted => "budget_exhausted",
         }
-        .into())
+        .to_sql(a)
     }
 }
 impl ToSql for Label {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok((&**self).into())
+    fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
+        (**self).to_sql(a)
     }
 }
 impl ToSql for Digest {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok((&**self).into())
+    fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
+        (**self).to_sql(a)
     }
 }
 impl FromSql for FileCoverage {
