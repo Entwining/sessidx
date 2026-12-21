@@ -59,6 +59,7 @@ pub fn stream(out: &Output, exit: i32) -> Vec<Value> {
     // A lookup page states its status first as well; the rest of a test reads
     // the records after it. Rule: docs/formats.md `page_status`.
     let end = records.last().unwrap().clone();
+    assert!(end.get("next").is_some());
     if end.get("error").is_none()
         && matches!(
             end["searched"]["unit"].as_str(),
@@ -70,7 +71,11 @@ pub fn stream(out: &Output, exit: i32) -> Vec<Value> {
         assert_eq!(begin["complete"], end["complete"]);
         assert_eq!(begin["stale"], end["stale"]);
         assert_eq!(begin.get("window"), end.get("window"));
-        assert_eq!(begin["returned"], end["searched"]["returned"]);
+        assert_eq!(begin["returned"], records.len() - 1);
+        assert_eq!(end["returned"], begin["returned"]);
+        assert_eq!(end["searched"]["returned"], begin["returned"]);
+        assert_eq!(end.get("more"), begin.get("more"));
+        assert!(begin.get("next").is_none());
         if end["searched"]["unit"] == "memory_sections" {
             assert_eq!(end.get("next"), Some(&Value::Null));
             assert_eq!(begin["matched_sections"], end["matched_sections"]);

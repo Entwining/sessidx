@@ -258,8 +258,11 @@ fn merge(record: &mut Value, extra: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-fn complete(refresh: Option<&Refresh>, coverage: &Coverage) -> bool {
-    !coverage.incomplete && refresh.is_none_or(|r| !r.stale)
+fn status(refresh: Option<&Refresh>, coverage: &Coverage) -> Value {
+    json!({
+        "complete": !coverage.incomplete && refresh.is_none_or(|r| !r.stale),
+        "stale": refresh.map(|r| r.stale),
+    })
 }
 
 /// `refresh` is `None` for a command that runs no refresh, whose `stale` is
@@ -267,22 +270,22 @@ fn complete(refresh: Option<&Refresh>, coverage: &Coverage) -> bool {
 fn end(
     refresh: Option<&Refresh>,
     coverage: &Coverage,
-    cursor: Option<String>,
+    page: Option<Value>,
     unit: &str,
     returned: usize,
 ) -> Result<()> {
-    let mut record = json!({"complete": complete(refresh, coverage), "stale":refresh.map(|r| r.stale),"next":cursor,"searched":{"unit":unit,"records":coverage.records,"bytes":coverage.bytes,"returned":returned},"unavailable_ranges":coverage.unavailable_ranges});
+    let mut record = page.unwrap_or_else(|| status(refresh, coverage));
+    record["searched"] =
+        json!({"unit":unit,"records":coverage.records,"bytes":coverage.bytes,"returned":returned});
+    record["unavailable_ranges"] = json!(coverage.unavailable_ranges);
+    if record.get("next").is_none() {
+        record["next"] = Value::Null;
+    }
     if let Some(refresh) = refresh {
         record["refresh"] = json!(refresh);
     }
-    if let Some(window) = &coverage.window {
-        record["window"] = json!(window);
-    }
     if let Some(filtered_out) = &coverage.filtered_out {
         record["filtered_out"] = json!(filtered_out);
-    }
-    if let Some(ranked) = &coverage.ranked {
-        merge(&mut record, ranked)?;
     }
     emit("end", record)
 }
@@ -294,19 +297,17 @@ fn finish<T: Serialize>(
     records: &[T],
     refresh: Option<&Refresh>,
     coverage: &Coverage,
-    cursor: Option<String>,
+    page: Option<Value>,
     unit: &str,
 ) -> Result<i32> {
     for record in records {
         emit(kind, serde_json::to_value(record)?)?;
     }
-    end(refresh, coverage, cursor, unit, records.len())?;
+    end(refresh, coverage, page, unit, records.len())?;
     Ok(i32::from(records.is_empty()))
 }
 
-/// Writes a lookup page behind a `begin` record that repeats the page's status
-/// from `end`, because agents keep the first lines of a lookup with `head` or
-/// `cut` far more often than they keep its last line.
+/// Rule: docs/formats.md `page_status`.
 fn finish_page<T: Serialize>(
     kind: &str,
     records: &[T],
@@ -315,16 +316,18 @@ fn finish_page<T: Serialize>(
     cursor: Option<String>,
     unit: &str,
 ) -> Result<i32> {
-    let mut begin = json!({"complete": complete(Some(refresh), coverage), "stale": refresh.stale, "returned": records.len()});
+    let mut page = status(Some(refresh), coverage);
+    page["returned"] = json!(records.len());
     if let Some(window) = &coverage.window {
-        begin["window"] = json!(window);
+        page["window"] = json!(window);
     }
     match &coverage.ranked {
-        Some(ranked) => merge(&mut begin, ranked)?,
-        None => begin["more"] = json!(cursor.is_some()),
+        Some(ranked) => merge(&mut page, ranked)?,
+        None => page["more"] = json!(cursor.is_some()),
     }
-    emit("begin", begin)?;
-    finish(kind, records, Some(refresh), coverage, cursor, unit)
+    emit("begin", page.clone())?;
+    page["next"] = json!(cursor);
+    finish(kind, records, Some(refresh), coverage, Some(page), unit)
 }
 
 fn run(cli: Cli) -> Result<i32> {
@@ -632,9 +635,6 @@ fn memory(home: &Path, agents: &[Agent], query: &str, limit: usize) -> Result<i3
     end["stores"] = json!(found.stores);
     end["unreadable"] = json!(found.unreadable);
     end["files_left"] = json!(found.files_left);
-    end.as_object_mut()
-        .context("end record is an object")?
-        .remove("returned");
     emit("end", end)?;
     Ok(i32::from(found.hits.is_empty()))
 }
