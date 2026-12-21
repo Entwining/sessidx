@@ -231,7 +231,7 @@ fn walk_subtree(
                 root_order,
                 agent,
                 entry.path(),
-                || entry.metadata().ok(),
+                || fs::symlink_metadata(entry.path()).ok(),
                 files,
             );
         }

@@ -156,7 +156,6 @@ fn walk_command(c: &Command, out: &mut Vec<Site>, depth: usize) -> Result<(), ()
             compound(c, out, depth)?;
         }
         Command::Function(f) => compound(&f.body.0, out, depth)?,
-        Command::ExtendedTest(_, _) => {}
     }
     Ok(())
 }
@@ -197,6 +196,6 @@ fn compound(c: &CompoundCommand, out: &mut Vec<Site>, depth: usize) -> Result<()
             Ok(())
         }
         CompoundCommand::Coprocess(g) => walk_command(&g.body, out, depth),
-        CompoundCommand::Arithmetic(_) => Ok(()),
+        CompoundCommand::Arithmetic(_) | CompoundCommand::ExtendedTest(_) => Ok(()),
     }
 }
