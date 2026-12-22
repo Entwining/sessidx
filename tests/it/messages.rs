@@ -1,7 +1,9 @@
-use crate::common::{indexed, indexed_files};
+use crate::common::{body, indexed, indexed_files, search_hits};
+use serde_json::Value;
 use sessidx::adapters::{CLAUDE, CODEX, PI, Transcript};
 use sessidx::{
     model::{EventKind, SessionKind, State},
+    query::{self, Filters},
     store::Store,
 };
 use std::fs;
@@ -365,4 +367,93 @@ fn a_copied_codex_call_counts_once_and_distinct_pi_calls_sharing_a_short_id_do_n
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(outcomes, [Some(0), Some(1)]);
+}
+
+#[test]
+fn a_codex_review_thread_stores_no_quoted_conversation() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../fixtures/codex-review.json")).unwrap();
+    let lines = |name: &str| -> Vec<String> {
+        let records = fixture[name].as_array().unwrap();
+        records.iter().map(|r| format!("{r}\n")).collect()
+    };
+    let (review, ordinary) = (lines("review"), lines("ordinary"));
+    // Up to the request that leaves a quotation open: a later refresh still
+    // knows the thread and that the quotation goes on.
+    let (_dir, mut store, roots) = indexed_files(
+        &CODEX,
+        &[
+            ("review", &review[..7].concat()),
+            ("ordinary", &ordinary.concat()),
+        ],
+    );
+    fs::write(roots[0].path.join("review.jsonl"), review.concat()).unwrap();
+    store.refresh(&roots, false, None).unwrap();
+
+    let stored: Vec<(String, bool)> = store
+        .db
+        .prepare("SELECT text,text_truncated FROM events WHERE kind='message' ORDER BY ts,line_no")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let whole = |text: &str| (text.to_owned(), false);
+    let cut = |text: &str| (text.to_owned(), true);
+    assert_eq!(
+        stored,
+        [
+            cut("Assess the planned action, first request."),
+            whole("A note between two quotations."),
+            whole(">>> TRANSCRIPT START\n\nThe verdict: verdictword."),
+            cut("Assess the planned action, follow-up."),
+            whole("A note without a quotation.\nIts second part: plainsecond."),
+            cut("Assess the planned action, split request."),
+            cut(""),
+            cut(""),
+            whole("A note after the quotation."),
+            whole("Look at what I pasted.\n>>> TRANSCRIPT START\n\nuser: pastedword\n"),
+            whole("And a note after it."),
+        ]
+    );
+    for word in [
+        "quotedfirst",
+        "quotedplan",
+        "quotedretained",
+        "quoteddelta",
+        "quotedopen",
+        "quotedmiddle",
+        "quotedclosing",
+        "quotedaction",
+    ] {
+        let hits = search_hits(&mut store.db, word, &Filters::default(), 10).unwrap();
+        assert!(hits.is_empty(), "{word}");
+    }
+
+    let target = format!("{}:2", roots[0].path.join("review.jsonl").display());
+    let (messages, _) =
+        query::show_messages_snapshot(&store.db, &target, 0, None, 10, None, None, i64::MAX)
+            .unwrap();
+    assert!(matches!(
+        messages[0].body,
+        query::Body::Message {
+            truncated: true,
+            ..
+        }
+    ));
+    let (whole, _) = query::show(&store.db, &target, 0, 10, None).unwrap();
+    assert!(body(&whole[0]).contains("quotedplan"));
+
+    // The messages that only continue a quotation are still there to read.
+    let thread = roots[0].path.join("review.jsonl").display().to_string();
+    let (messages, _) =
+        query::show_messages_snapshot(&store.db, &thread, 0, None, 20, None, None, i64::MAX)
+            .unwrap();
+    let empty: Vec<bool> = (messages.iter())
+        .filter_map(|m| match &m.body {
+            query::Body::Message { text, truncated } if text.is_empty() => Some(*truncated),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(empty, [true, true]);
 }

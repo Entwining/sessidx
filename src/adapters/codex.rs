@@ -7,7 +7,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const VERSION: i64 = 1;
+pub const VERSION: i64 = 2;
 
 pub const CODEX: Adapter = Adapter {
     name: "codex",
@@ -34,6 +34,37 @@ struct Memory {
     /// The provider this rollout's own header names. Rule: docs/formats.md
     /// `request_route`.
     provider: Option<Label>,
+    /// Whether this rollout's own header makes it the automatic reviewer's
+    /// thread. Rule: docs/formats.md `codex_review_quote`.
+    review: bool,
+    /// Whether that thread's last request left a quoted transcript open.
+    quoting: bool,
+}
+
+impl Memory {
+    /// Of a review thread's user message that holds quoted conversation, what
+    /// is stored: the framing part of one that opens a transcript, and nothing
+    /// of one that only continues it. Rule: docs/formats.md
+    /// `codex_review_quote`.
+    fn quotation<'a>(&mut self, content: &'a Value) -> Option<Option<&'a Value>> {
+        let continued = self.quoting;
+        let mut opens = false;
+        for part in content.as_array().into_iter().flatten() {
+            let marker = part["text"]
+                .as_str()
+                .and_then(|t| t.strip_prefix(">>> TRANSCRIPT "));
+            match marker.map(str::trim_end) {
+                Some("START" | "DELTA START") => (opens, self.quoting) = (true, true),
+                Some("END" | "DELTA END") => self.quoting = false,
+                _ => {}
+            }
+        }
+        if opens {
+            Some(Some(&content[0]))
+        } else {
+            continued.then_some(None)
+        }
+    }
 }
 
 impl Records for Memory {
@@ -52,7 +83,7 @@ impl Records for Memory {
                 }
                 Vec::new()
             }
-            "response_item" => response_item(v, p),
+            "response_item" => response_item(v, p, self),
             // Codex request usage: tests/fixtures/usage-codex.jsonl.
             "token_usage_record" => {
                 self.usage_records = true;
@@ -105,6 +136,7 @@ fn session_meta(p: &Value, s: &mut State, m: &mut Memory) {
             s.cwd = cwd;
         }
         m.provider = label(p, "model_provider");
+        m.review = p.pointer("/source/subagent/other").and_then(Value::as_str) == Some("guardian");
         // Rule: docs/formats.md `codex_parent`.
         s.parent_id = label(p, "parent_thread_id")
             .or_else(|| label(p, "forked_from_id"))
@@ -125,15 +157,21 @@ fn session_meta(p: &Value, s: &mut State, m: &mut Memory) {
     }
 }
 
-fn response_item(v: &Value, p: &Value) -> Vec<Event> {
+fn response_item(v: &Value, p: &Value, m: &mut Memory) -> Vec<Event> {
     let typ = p["type"].as_str().unwrap_or("");
     let mut e = match typ {
         "message" => {
             let role = p["role"].as_str().unwrap_or("unknown");
             let mut e = Event::new(role, EventKind::Message, "payload.role");
             e.kind_source = "payload.type";
-            let content = text(&p["content"]);
-            e.text = Some(Redacted::new(&content));
+            let content = &p["content"];
+            let quotation = (m.review && role == "user")
+                .then(|| m.quotation(content))
+                .flatten();
+            e.text_truncated = quotation.is_some();
+            e.text = quotation
+                .unwrap_or(Some(content))
+                .map(|stored| Redacted::new(&text(stored)));
             e
         }
         "function_call" | "custom_tool_call" | "tool_search_call" => {
