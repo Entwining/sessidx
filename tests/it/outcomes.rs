@@ -417,6 +417,32 @@ fn claude_denial_kinds_map_channels_and_interruptions_record_no_denial() {
             ),
             "classifier",
         ),
+        // The program driving the session answered the prompt with no.
+        (
+            "permission-rule",
+            Some(
+                serde_json::json!({"decision":"reject","source":"user_reject","reasonCode":"unknown"}),
+            ),
+            "user_rejected",
+        ),
+        (
+            "permission-rule",
+            Some(serde_json::json!({"decision":"accept","source":"user_reject"})),
+            "permission_rule",
+        ),
+        (
+            "automode-blocked",
+            Some(serde_json::json!({"decision":"reject","source":"user_reject"})),
+            "classifier",
+        ),
+        // A driven session states user_reject for a rule's refusal too.
+        (
+            "permission-rule",
+            Some(
+                serde_json::json!({"decision":"reject","source":"user_reject","reasonType":"rule"}),
+            ),
+            "permission_rule",
+        ),
         ("future-kind", None, "native_denial"),
     ];
     for (kind, decision, source) in cases {

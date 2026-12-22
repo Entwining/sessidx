@@ -43,29 +43,23 @@ fn codex_context_arguments_and_telemetry() {
         es.iter().filter(|e| e.kind == EventKind::Message).count(),
         1
     );
-    let mut history = State::default();
-    adapters::parse(
-        Agent::Codex,
-        &serde_json::json!({"type":"session_meta","payload":{"history_base":{"thread_id":"history-parent"}}}),
-        &mut history,
-    );
-    assert_eq!(history.parent_id.as_deref(), Some("history-parent"));
+    let mut state = State::default();
     let search = adapters::parse(
         Agent::Codex,
         &serde_json::json!({"type":"response_item","payload":{"type":"tool_search_call","call_id":"search"}}),
-        &mut history,
+        &mut state,
     );
     assert_eq!(search[0].tool.as_deref(), Some("tool_search"));
     let found = adapters::parse(
         Agent::Codex,
         &serde_json::json!({"type":"response_item","payload":{"type":"tool_search_output","call_id":"search","tools":[]}}),
-        &mut history,
+        &mut state,
     );
     assert_eq!(found[0].kind, EventKind::ToolResult);
     let sent = adapters::parse(
         Agent::Codex,
         &serde_json::json!({"type":"response_item","payload":{"type":"agent_message","id":"synthetic-id","recipient":"synthetic-name","role":"assistant","content":[{"type":"input_text","text":"synthetic-text"}]}}),
-        &mut history,
+        &mut state,
     );
     assert_eq!(
         (sent[0].kind, &*sent[0].role),
@@ -75,7 +69,7 @@ fn codex_context_arguments_and_telemetry() {
     let array = adapters::parse(
         Agent::Codex,
         &serde_json::json!({"type":"response_item","payload":{"type":"function_call","name":"shell","arguments":{"command":["printf", "literal quote's"]}}}),
-        &mut history,
+        &mut state,
     );
     assert_eq!(array[0].sites[0].program.as_deref(), Some("printf"));
     assert_eq!(
@@ -341,8 +335,9 @@ fn codex_parent_fields_follow_their_precedence() {
             serde_json::json!({"source":spawn,"history_base":history}),
             Some("spawn-parent"),
         ),
+        // An undone turn: the new file builds on an earlier file of its thread.
         (
-            serde_json::json!({"id":"resumed","history_base":{"thread_id":"resumed"}}),
+            serde_json::json!({"id":"resumed","history_base":{"thread_id":"earlier-rollout"}}),
             None,
         ),
     ] {
