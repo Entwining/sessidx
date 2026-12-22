@@ -1,6 +1,6 @@
 use crate::common::{indexed_files, serial, sessidx, shell, stream, three_agents};
 use serde_json::{Value, json};
-use sessidx::adapters::{CLAUDE, CODEX};
+use sessidx::adapters::{ADAPTERS, CLAUDE, CODEX};
 use std::{
     ffi::OsStr,
     fs,
@@ -57,8 +57,9 @@ fn cli_static_help_and_version_preserve_locators_and_errors_redact_values() {
 fn cli_validates_enum_values_and_unions_agents() {
     let serial = serial();
     let (_dir, store, roots) = three_agents();
+    let agents = ADAPTERS.iter().map(|a| a.name).collect::<Vec<_>>();
     for (flag, bad, values) in [
-        ("--agent", "claude_code", vec!["claude", "codex", "pi"]),
+        ("--agent", "claude_code", agents),
         (
             "--role",
             "toolResult",
@@ -92,7 +93,12 @@ fn cli_validates_enum_values_and_unions_agents() {
         for value in values {
             assert!(error.contains(value));
         }
-        assert!(error.contains("possible values"));
+        let listed = if flag == "--agent" {
+            "It reads "
+        } else {
+            "possible values"
+        };
+        assert!(error.contains(listed), "{error}");
     }
     let rows = stream(
         &sessidx(

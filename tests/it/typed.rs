@@ -148,15 +148,17 @@ fn a_deleted_or_moved_shell_log_counts_as_a_clean_index_of_the_roots_given() {
     fs::write(&log, content).unwrap();
     run(&log, &["index"], 0);
     fs::remove_file(&log).unwrap();
+    // The log was given with --root, so its absence is trouble, and its rows
+    // are gone all the same.
     let count = run(&log, &["count", "commands"], 0);
     let end = count.last().unwrap();
     assert_eq!(
         (&end["complete"], &end["stale"]),
-        (&Value::Bool(true), &Value::Bool(false))
+        (&Value::Bool(false), &Value::Bool(true))
     );
     assert_eq!(
         typed(&log, 1),
-        (vec![], Value::Bool(true), Value::Bool(false))
+        (vec![], Value::Bool(false), Value::Bool(true))
     );
 
     fs::write(&log, content).unwrap();
@@ -199,18 +201,18 @@ fn a_shell_log_that_cannot_be_checked_keeps_its_rows_and_leaves_results_stale() 
         (&Value::Bool(false), &Value::Bool(true))
     );
     let refresh = &end["refresh"];
-    assert_eq!(refresh["missing_roots"], serde_json::json!([]));
+    let source = &refresh["sources"][0];
     assert_eq!(
-        refresh["unchecked_roots"][0]["root"],
-        format!("shell={}", log.display())
+        (&source["source"], &source["status"], &source["path"]),
+        (
+            &"shell".into(),
+            &"unreadable".into(),
+            &log.to_str().unwrap().into()
+        )
     );
-    assert!(
-        refresh["unchecked_roots"][0]["error"]
-            .as_str()
-            .unwrap()
-            .contains("ermission denied"),
-        "{refresh}"
-    );
+    let reason = source["reason"].as_str().unwrap();
+    assert!(reason.starts_with(&format!("cannot read {}: ", log.display())));
+    assert!(reason.contains("ermission denied"), "{refresh}");
     let error = full.last().unwrap()["error"].as_str().unwrap();
     assert!(error.contains("cannot be checked"), "{error}");
     let end = query(&select, 0).pop().unwrap();

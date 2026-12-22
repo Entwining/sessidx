@@ -12,7 +12,7 @@ use crate::{
     redaction::Label,
     source::{self, Source},
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rusqlite::{
     Connection, ToSql, Transaction, params,
     types::{Assign, FromSql, FromSqlError, FromSqlResult, ValueRef},
@@ -207,6 +207,19 @@ pub(super) struct IndexedFile {
     pub(super) changed: bool,
     pub(super) records: usize,
     pub(super) coverage: FileCoverage,
+    /// Why the file could not be opened; its rows stay as they were.
+    pub(super) unreadable: Option<String>,
+}
+
+impl IndexedFile {
+    fn unchanged(coverage: FileCoverage) -> Self {
+        Self {
+            changed: false,
+            records: 0,
+            coverage,
+            unreadable: None,
+        }
+    }
 }
 
 impl Store {
@@ -221,14 +234,17 @@ impl Store {
         deadline: Option<Instant>,
     ) -> Result<Option<IndexedFile>> {
         if let Some(coverage) = cached.and_then(|o| o.unchanged(kind, path, discovered)) {
-            return Ok(Some(IndexedFile {
-                changed: false,
-                records: 0,
-                coverage,
-            }));
+            return Ok(Some(IndexedFile::unchanged(coverage)));
         }
-        let Some(source) = source::open(path).context("cannot open session file")? else {
-            return Ok(None);
+        let source = match source::open(path) {
+            Ok(Some(source)) => source,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                return Ok(Some(IndexedFile {
+                    unreadable: Some(e.to_string()),
+                    ..IndexedFile::unchanged(FileCoverage::Ready)
+                }));
+            }
         };
         let tx = self.db.transaction()?;
         let old = cached.filter(|old| old.source == kind.name());
@@ -253,11 +269,7 @@ impl Store {
             RootKind::Shell => Some(index_typed(&tx, file_id, old, &source, deadline)?),
         };
         let Some(batch) = batch else {
-            return Ok(Some(IndexedFile {
-                changed: false,
-                records: 0,
-                coverage: FileCoverage::BudgetExhausted,
-            }));
+            return Ok(Some(IndexedFile::unchanged(FileCoverage::BudgetExhausted)));
         };
         let (look, cursor) = (Look::of(&source.meta), &batch.cursor);
         tx.prepare_cached("UPDATE files SET dev=?,inode=?,size=?,stamp=?,parser=?,bytes_indexed=?,records_indexed=?,parse_errors=?,status=?,state_json=? WHERE id=?")?
@@ -269,6 +281,7 @@ impl Store {
             changed: true,
             records: batch.records,
             coverage: batch.coverage,
+            unreadable: None,
         }))
     }
 }

@@ -37,6 +37,29 @@ impl Metric {
         !matches!(self, Self::Usage | Self::Compactions)
     }
 
+    /// What a count takes from the public relations, for `end.not_recorded`.
+    pub fn reads(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Commands => &[("commands", "program")],
+            Self::Failures => &[("events", "ok")],
+            Self::Denials => &[("denials", "reason_id")],
+            Self::Usage => &[
+                ("requests", "uncached_input_tokens"),
+                ("requests", "cache_read_tokens"),
+                ("requests", "cache_write_tokens"),
+                ("requests", "cache_write_5m_tokens"),
+                ("requests", "cache_write_1h_tokens"),
+                ("requests", "output_tokens"),
+                ("requests", "reasoning_tokens"),
+            ],
+            Self::Compactions => &[
+                ("compactions", "trigger"),
+                ("compactions", "tokens_before"),
+                ("compactions", "tokens_after"),
+            ],
+        }
+    }
+
     /// The grouping `--by` takes when it is not given.
     pub fn default_by(self) -> Vec<By> {
         if self.of_events() {

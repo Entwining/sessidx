@@ -5,12 +5,14 @@ use clap::{Parser, Subcommand, builder::RangedU64ValueParser};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sessidx::{
-    adapters::Adapter,
+    adapters::{self, Adapter},
     counting::{self, By, Metric},
     discovery::{self, Root, RootKind},
     memory,
     query::{self, Continuation, Coverage, Filters},
+    reads,
     redaction::redact,
+    sources::{self, Asked},
     store::{Refresh, Store},
 };
 use sha2::{Digest, Sha256};
@@ -24,18 +26,69 @@ use std::{
 #[derive(Parser)]
 #[command(
     version,
-    about = "Local Claude Code, Codex, and Pi session index",
+    about = format!("Local session index for {}", products()),
     after_help = "Examples:\n  sessidx search 'instruction hash'\n  sessidx grep 'Script error:' --agent codex\n  sessidx show /path/to/session.jsonl:42\n  sessidx count commands --program rg\n  sessidx sql 'SELECT role,count(*) FROM events GROUP BY role'\n  sessidx memory 'review preference'\n  sessidx index\n  sessidx doctor"
 )]
 struct Cli {
     /// Index database to use instead of ~/.cache/sessidx/index.db
     #[arg(long, global = true, value_name = "PATH")]
     db: Option<PathBuf>,
-    /// Session directory of an agent (claude, codex, pi), or the shell log file (shell), to read instead of the defaults; repeat for each root
-    #[arg(long = "root", global = true, value_name = "SOURCE=PATH", value_parser = root)]
+    #[arg(long = "root", global = true, value_name = "SOURCE=PATH", value_parser = root, help = format!("Session directory of an agent ({}), or the shell log file (shell), to read instead of the defaults; repeat for each root", adapters::names()))]
     roots: Vec<Root>,
     #[command(subcommand)]
     command: Command,
+}
+
+fn products() -> String {
+    let names: Vec<_> = adapters::ADAPTERS.iter().map(|a| a.product).collect();
+    names.join(", ")
+}
+
+/// The roots a command reads, and whether `--root` gave them.
+struct Roots {
+    list: Vec<Root>,
+    given: bool,
+}
+
+impl std::ops::Deref for Roots {
+    type Target = [Root];
+    fn deref(&self) -> &[Root] {
+        &self.list
+    }
+}
+
+impl Roots {
+    /// Refuses an agent asked for that `--root` leaves out, whose answer would
+    /// be empty and say it is complete. Rule: docs/formats.md
+    /// `source_root_left_out`.
+    fn cover(&self, agents: &[&Adapter]) -> Result<()> {
+        for agent in agents {
+            anyhow::ensure!(
+                !self.given || self.list.iter().any(|r| r.source.name() == agent.name),
+                "--agent {name}, but no --root given is for {name}; add --root {name}=DIR",
+                name = agent.name
+            );
+        }
+        Ok(())
+    }
+
+    /// Refuses a statement that reads the shell log that `--root` leaves out,
+    /// as [`Self::cover`] refuses an agent.
+    fn cover_shell(&self, typed: bool) -> Result<()> {
+        anyhow::ensure!(
+            !(typed && self.given) || self.list.iter().any(|r| r.source == RootKind::Shell),
+            "typed_commands is read, but no --root given is for the shell log; add --root shell=PATH"
+        );
+        Ok(())
+    }
+
+    fn asked<'a>(&self, agents: &'a [&'static Adapter], typed: bool) -> Asked<'a> {
+        Asked {
+            given: self.given,
+            agents,
+            typed,
+        }
+    }
 }
 
 #[derive(clap::Args)]
@@ -115,7 +168,7 @@ enum Command {
         /// Terms joined with AND and matched ignoring case within one Markdown section, where a bare OR, AND, or NOT is an error; quote a phrase to keep its word order
         query: String,
         /// Only this agent's memory; repeat for a union
-        #[arg(long, value_enum)]
+        #[arg(long, value_parser = adapters::agent())]
         agent: Vec<&'static Adapter>,
         /// Maximum sections, 1-1000; the result also ends within 24 KiB
         #[arg(long, default_value_t = 20, value_parser = RangedU64ValueParser::<usize>::new().range(1..=1000))]
@@ -238,7 +291,7 @@ fn merge(record: &mut Value, extra: &impl Serialize) -> Result<()> {
 
 fn status(refresh: Option<&Refresh>, coverage: &Coverage) -> Value {
     json!({
-        "complete": !coverage.incomplete && refresh.is_none_or(|r| !r.stale),
+        "complete": !coverage.incomplete && refresh.is_none_or(|r| !r.incomplete()),
         "stale": refresh.map(|r| r.stale),
     })
 }
@@ -264,6 +317,9 @@ fn end(
     }
     if let Some(filtered_out) = &coverage.filtered_out {
         record["filtered_out"] = json!(filtered_out);
+    }
+    if !coverage.not_recorded.is_empty() {
+        record["not_recorded"] = json!(coverage.not_recorded);
     }
     emit("end", record)
 }
@@ -313,11 +369,14 @@ fn run(cli: Cli) -> Result<i32> {
     let path = cli
         .db
         .unwrap_or_else(|| home.join(".cache/sessidx/index.db"));
-    let explicit_roots = !cli.roots.is_empty();
-    let roots = if cli.roots.is_empty() {
-        discovery::defaults(&home)
-    } else {
-        cli.roots
+    let given = !cli.roots.is_empty();
+    let roots = Roots {
+        list: if given {
+            cli.roots
+        } else {
+            discovery::defaults(&home)
+        },
+        given,
     };
     match cli.command {
         Command::Search {
@@ -371,7 +430,7 @@ fn run(cli: Cli) -> Result<i32> {
         } => {
             // Rule: docs/formats.md `memory_sources`.
             anyhow::ensure!(
-                !explicit_roots,
+                !given,
                 "memory reads the memory files under HOME, which --root does not replace; run it with HOME set to another directory to search that one"
             );
             memory(&home, &agent, &query, limit)
@@ -395,14 +454,21 @@ fn run(cli: Cli) -> Result<i32> {
 /// The transaction is begun in SQL and ends with the connection: a transaction
 /// guard borrows the connection, and setting a query's deadline needs it
 /// exclusively.
-fn refreshed_snapshot(path: &Path, roots: &[Root]) -> Result<(Store, Refresh)> {
+fn refreshed_snapshot(
+    path: &Path,
+    roots: &Roots,
+    agents: &[&'static Adapter],
+) -> Result<(Store, Refresh)> {
+    roots.cover(agents)?;
     let mut store = Store::open(path)?;
-    let refresh = store.refresh_and_snapshot(roots, sessidx::BUDGET)?;
+    let mut refresh = store.refresh_and_snapshot(roots, sessidx::BUDGET)?;
+    refresh.changed = sources::changed(&store.db, &refresh.observed, agents)?;
+    refresh.answer(&roots.asked(agents, false));
     Ok((store, refresh))
 }
 
-fn search(path: &Path, roots: &[Root], query: &str, filters: Filters, limit: usize) -> Result<i32> {
-    let (mut store, refresh) = refreshed_snapshot(path, roots)?;
+fn search(path: &Path, roots: &Roots, query: &str, filters: Filters, limit: usize) -> Result<i32> {
+    let (mut store, refresh) = refreshed_snapshot(path, roots, &filters.agent)?;
     let found = query::search(&mut store.db, query, &filters, limit, sessidx::BUDGET)?;
     let coverage = Coverage {
         incomplete: found.ranked.ended_by.is_some(),
@@ -421,12 +487,12 @@ fn search(path: &Path, roots: &[Root], query: &str, filters: Filters, limit: usi
     )
 }
 
-fn grep(path: &Path, roots: &[Root], pattern: &str, filters: Filters, page: Page) -> Result<i32> {
+fn grep(path: &Path, roots: &Roots, pattern: &str, filters: Filters, page: Page) -> Result<i32> {
     anyhow::ensure!(
         filters.narrowed(),
         "grep requires a narrowing filter: add --since, --until, --cwd, --session, or --agent"
     );
-    let (mut store, refresh) = refreshed_snapshot(path, roots)?;
+    let (mut store, refresh) = refreshed_snapshot(path, roots, &filters.agent)?;
     let db = &mut store.db;
     let request = json!(["grep", path, pattern, filters]);
     let from = resume(db, page.cursor.as_deref(), &request)?;
@@ -448,7 +514,7 @@ fn grep(path: &Path, roots: &[Root], pattern: &str, filters: Filters, page: Page
 )]
 fn show(
     path: &Path,
-    roots: &[Root],
+    roots: &Roots,
     target: &str,
     around: usize,
     messages: bool,
@@ -460,7 +526,7 @@ fn show(
         messages || role.is_none(),
         "--role applies to show --messages"
     );
-    let (store, refresh) = refreshed_snapshot(path, roots)?;
+    let (store, refresh) = refreshed_snapshot(path, roots, &[])?;
     let db = &store.db;
     let request = if messages {
         json!(["show_messages", path, target, around, role])
@@ -484,22 +550,29 @@ fn show(
 
 fn count(
     path: &Path,
-    roots: &[Root],
+    roots: &Roots,
     metric: Metric,
     by: &[By],
     program: Option<&str>,
     filters: &Filters,
 ) -> Result<i32> {
     counting::check(metric, by, program, filters)?;
-    let (store, refresh) = refreshed_snapshot(path, roots)?;
+    let (store, refresh) = refreshed_snapshot(path, roots, &filters.agent)?;
     let db = &store.db;
     let rows = counting::count(db, metric, by, program, filters)?;
+    // The sessions the filters on sessions keep; a time window is not one.
+    let (sessions, args) = filters.session_sql(db)?;
+    let not_recorded = sources::not_recorded(metric.reads().iter().copied(), |adapter| {
+        let args = std::iter::once(adapter.name.to_owned().into()).chain(args.clone());
+        covers(db, &sessions, args)
+    })?;
     finish(
         "count",
         &rows,
         Some(&refresh),
         &Coverage {
             records: rows.len(),
+            not_recorded,
             ..Coverage::default()
         },
         None,
@@ -507,12 +580,31 @@ fn count(
     )
 }
 
-fn doctor(path: &Path, roots: &[Root]) -> Result<i32> {
-    let (store, refresh) = refreshed_snapshot(path, roots)?;
+/// Whether a session of the agent named by the first of `args` passes
+/// `sessions`, a condition on `transcripts s`.
+fn covers(
+    db: &rusqlite::Connection,
+    sessions: &str,
+    args: impl IntoIterator<Item = rusqlite::types::Value>,
+) -> Result<bool> {
+    let sql = format!("SELECT EXISTS(SELECT 1 FROM transcripts s WHERE s.agent=? AND {sessions})");
+    Ok(db.query_row(&sql, rusqlite::params_from_iter(args), |r| r.get(0))?)
+}
+
+fn doctor(path: &Path, roots: &Roots) -> Result<i32> {
+    let (store, refresh) = refreshed_snapshot(path, roots, &[])?;
     let db = &store.db;
+    let mut doctor = counting::doctor(db)?;
+    doctor["sources"] = json!(sources::report(
+        db,
+        &refresh.observed,
+        &refresh.unreadable,
+        &refresh.changed,
+        roots.given
+    )?);
     finish(
         "doctor",
-        &[counting::doctor(db)?],
+        &[doctor],
         Some(&refresh),
         &Coverage::default(),
         None,
@@ -520,18 +612,32 @@ fn doctor(path: &Path, roots: &[Root]) -> Result<i32> {
     )
 }
 
-fn sql(path: &Path, roots: &[Root], query: &str, bind_session: Option<&str>) -> Result<i32> {
-    let (mut store, refresh) = refreshed_snapshot(path, roots)?;
+fn sql(path: &Path, roots: &Roots, query: &str, bind_session: Option<&str>) -> Result<i32> {
+    let (mut store, mut refresh) = refreshed_snapshot(path, roots, &[])?;
     let rows: Vec<Value> = counting::sql(&mut store.db, query, bind_session)?
         .into_iter()
         .map(|row| json!({"data":row}))
         .collect();
+    // Which relations the statement reads is known once it has run.
+    let read = reads::reads(&mut store.db, query)?;
+    let typed = read
+        .iter()
+        .any(|(relation, _)| relation == "typed_commands");
+    roots.cover_shell(typed)?;
+    refresh.answer(&roots.asked(&[], typed));
+    let read = read
+        .iter()
+        .map(|(relation, column)| (relation.as_str(), column.as_str()));
+    let not_recorded = sources::not_recorded(read, |adapter| {
+        covers(&store.db, "1", [adapter.name.to_owned().into()])
+    })?;
     finish(
         "row",
         &rows,
         Some(&refresh),
         &Coverage {
             records: rows.len(),
+            not_recorded,
             ..Coverage::default()
         },
         None,
@@ -564,9 +670,14 @@ fn memory(home: &Path, agents: &[&Adapter], query: &str, limit: usize) -> Result
     Ok(i32::from(found.hits.is_empty()))
 }
 
-fn index(path: &Path, roots: &[Root], full: bool) -> Result<i32> {
+fn index(path: &Path, roots: &Roots, full: bool) -> Result<i32> {
     let mut store = Store::open_for_index(path)?;
-    let report = store.refresh(roots, full, None)?;
+    let mut report = store.refresh(roots, full, None)?;
+    // A run that another's lock turned away may have no current tables to read.
+    if !report.writer_busy {
+        report.changed = sources::changed(&store.db, &report.observed, &[])?;
+    }
+    report.answer(&roots.asked(&[], false));
     emit("index", serde_json::to_value(&report)?)?;
     end(
         Some(&report),

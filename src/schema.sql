@@ -47,6 +47,8 @@ CREATE INDEX IF NOT EXISTS transcripts_session ON transcripts(session_id);
 CREATE INDEX IF NOT EXISTS transcripts_file ON transcripts(file_id);
 -- Every refresh sums them, and few transcripts have any.
 CREATE INDEX IF NOT EXISTS transcripts_parse_errors ON transcripts(parse_errors) WHERE parse_errors>0;
+-- An agent's newest sessions, which every answer looks at. Rule: docs/formats.md `source_changed`.
+CREATE INDEX IF NOT EXISTS transcripts_agent ON transcripts(agent,started_at);
 -- Every record an agent wrote, understood or not. The source is the authority: `show` and `grep`
 -- read a record there and check it against `digest`, the first 8 bytes of the SHA-256 of what was
 -- read, as a refresh does. A range includes the record's newline. Rules: docs/formats.md

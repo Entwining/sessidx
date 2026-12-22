@@ -16,6 +16,8 @@ pub const VERSION: i64 = 1;
 
 pub const PI: Adapter = Adapter {
     name: "pi",
+    product: "Pi",
+    level: "full",
     version: VERSION,
     roots: &[".pi/agent/sessions"],
     not_session: |_| false,
@@ -23,6 +25,18 @@ pub const PI: Adapter = Adapter {
     reader: super::reader::<Memory>,
     shells: &[("bash", CommandField::Line("command"))],
     links: &[],
+    not_recorded: &[
+        "events.exit_code",
+        "events.synthetic",
+        "request_passes.kind",
+        "requests.cache_write_5m_tokens",
+        "request_errors.http_status",
+        "request_errors.code",
+        "request_errors.retry_attempt",
+        "compactions.trigger",
+        "compactions.tokens_after",
+        "compactions.request_id",
+    ],
 };
 
 pub const WORDING: Wording = Wording {

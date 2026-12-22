@@ -15,6 +15,8 @@ pub const VERSION: i64 = 1;
 
 pub const CLAUDE: Adapter = Adapter {
     name: "claude",
+    product: "Claude Code",
+    level: "full",
     version: VERSION,
     roots: &[".claude/projects"],
     not_session: workflow_journal,
@@ -25,6 +27,7 @@ pub const CLAUDE: Adapter = Adapter {
         ("bash", CommandField::Line("command")),
     ],
     links: &[],
+    not_recorded: &["events.exit_code", "compactions.request_id"],
 };
 
 pub const WORDING: Wording = Wording {

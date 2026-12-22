@@ -1,6 +1,5 @@
 use crate::adapters::{ADAPTERS, Adapter};
-use anyhow::{Context, Result};
-use serde::Serialize;
+use anyhow::Result;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -90,10 +89,12 @@ pub struct Discovered {
     pub presence: Vec<Presence>,
 }
 
-/// Whether a root exists. Only a lookup that finds nothing makes a root
+/// Whether a root exists and can be read. Only a lookup that finds nothing makes a root
 /// missing; one that fails otherwise, as under a directory the process cannot
-/// search, leaves it unchecked, since it may still hold what was indexed.
+/// search, leaves it unchecked, since it may still hold what was indexed; so
+/// does a directory below it that cannot be listed.
 /// Rule: docs/formats.md `root_unchecked`.
+#[derive(Debug)]
 pub enum Presence {
     Present,
     Missing,
@@ -106,35 +107,9 @@ pub fn presence(roots: &[Root]) -> Vec<Presence> {
         .map(|root| match root.path.try_exists() {
             Ok(true) => Presence::Present,
             Ok(false) => Presence::Missing,
-            Err(e) => Presence::Unchecked(e.to_string()),
+            Err(e) => Presence::Unchecked(format!("{}: {e}", root.path.display())),
         })
         .collect()
-}
-
-/// A root whose existence could not be determined, and why.
-#[derive(Debug, Serialize)]
-pub struct UncheckedRoot {
-    pub root: String,
-    pub error: String,
-}
-
-/// Each root that does not exist and each that could not be checked, as the
-/// `SOURCE=PATH` that `--root` accepts.
-pub fn absent(roots: &[Root], presence: &[Presence]) -> (Vec<String>, Vec<UncheckedRoot>) {
-    let mut missing = Vec::new();
-    let mut unchecked = Vec::new();
-    for (root, presence) in roots.iter().zip(presence) {
-        let spelled = format!("{}={}", root.source.name(), root.path.display());
-        match presence {
-            Presence::Present => {}
-            Presence::Missing => missing.push(spelled),
-            Presence::Unchecked(error) => unchecked.push(UncheckedRoot {
-                root: spelled,
-                error: error.clone(),
-            }),
-        }
-    }
-    (missing, unchecked)
 }
 
 /// Maximum worker threads for parallel directory walking: enough to overlap
@@ -144,7 +119,8 @@ const WALK_WORKERS: usize = 8;
 pub fn files(roots: &[Root]) -> Result<Discovered> {
     let mut files = Vec::new();
     let mut subdirs = Vec::new();
-    let presence = presence(roots);
+    let mut failed = Vec::new();
+    let mut presence = presence(roots);
     // Read only top-level entries on the main thread; expand a root one level
     // further only when it has very few top-level subdirectories (such as
     // Codex's year-sharded tree), so flat project trees parallelize at once.
@@ -166,10 +142,17 @@ pub fn files(roots: &[Root]) -> Result<Discovered> {
             continue;
         };
         let mut root_dirs = Vec::new();
-        seed_dir(root_order, agent, &root.path, &mut files, &mut root_dirs)?;
+        seed_dir(
+            root_order,
+            agent,
+            &root.path,
+            &mut files,
+            &mut root_dirs,
+            &mut failed,
+        );
         if root_dirs.len() <= WALK_WORKERS {
             for (order, agent, dir) in root_dirs {
-                seed_dir(order, agent, &dir, &mut files, &mut subdirs)?;
+                seed_dir(order, agent, &dir, &mut files, &mut subdirs, &mut failed);
             }
         } else {
             subdirs.extend(root_dirs);
@@ -177,26 +160,27 @@ pub fn files(roots: &[Root]) -> Result<Discovered> {
     }
     if subdirs.len() <= 1 {
         for (order, agent, dir) in subdirs {
-            walk_subtree(order, agent, &dir, &mut files)?;
+            walk_subtree(order, agent, &dir, &mut files, &mut failed);
         }
     } else {
         let next = AtomicUsize::new(0);
         let workers = WALK_WORKERS.min(subdirs.len());
-        let chunks: Result<Vec<Vec<DiscoveredFile>>> = std::thread::scope(|scope| {
+        type Walked = (Vec<DiscoveredFile>, Vec<(usize, String)>);
+        let chunks: Result<Vec<Walked>> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..workers)
                 .map(|_| {
                     let subdirs = &subdirs;
                     let next = &next;
-                    scope.spawn(move || -> Result<Vec<DiscoveredFile>> {
-                        let mut local = Vec::new();
+                    scope.spawn(move || -> Walked {
+                        let (mut local, mut failed) = Walked::default();
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed);
                             let Some(&(order, agent, ref dir)) = subdirs.get(i) else {
                                 break;
                             };
-                            walk_subtree(order, agent, dir, &mut local)?;
+                            walk_subtree(order, agent, dir, &mut local, &mut failed);
                         }
-                        Ok(local)
+                        (local, failed)
                     })
                 })
                 .collect();
@@ -204,13 +188,18 @@ pub fn files(roots: &[Root]) -> Result<Discovered> {
                 .into_iter()
                 .map(|h| {
                     h.join()
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("session discovery panicked")))
+                        .map_err(|_| anyhow::anyhow!("session discovery panicked"))
                 })
                 .collect()
         });
-        for chunk in chunks? {
+        for (chunk, errors) in chunks? {
             files.extend(chunk);
+            failed.extend(errors);
         }
+    }
+    // What was not listed may still be there, so its root's rows stay.
+    for (root_order, error) in failed {
+        presence[root_order] = Presence::Unchecked(error);
     }
     // Preserve root order when roots overlap, and prefer the plain `.jsonl`
     // entry when both plain and `.jsonl.zst` exist during a rollout
@@ -232,21 +221,37 @@ fn seed_dir(
     dir: &Path,
     files: &mut Vec<DiscoveredFile>,
     subdirs: &mut Vec<(usize, &'static Adapter, PathBuf)>,
-) -> Result<()> {
+    failed: &mut Vec<(usize, String)>,
+) {
+    // What vanished since it was listed is gone, not unreadable: agents move
+    // and delete their directories.
+    let mut fail = |e: std::io::Error| {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            failed.push((root_order, format!("{}: {e}", dir.display())));
+        }
+    };
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
-            let meta = fs::metadata(dir).context("session discovery failed")?;
-            if meta.is_file() {
-                push_if_session(root_order, agent, dir, || Some(meta), files);
+            match fs::metadata(dir) {
+                Ok(meta) if meta.is_file() => {
+                    push_if_session(root_order, agent, dir, || Some(meta), files);
+                }
+                Ok(_) => {}
+                Err(e) => fail(e),
             }
-            return Ok(());
+            return;
         }
-        Err(e) => return Err(e).context("session discovery failed"),
+        Err(e) => return fail(e),
     };
     for entry in entries {
-        let entry = entry.context("session discovery failed")?;
-        let file_type = entry.file_type().context("session discovery failed")?;
+        let (entry, file_type) = match entry.and_then(|e| e.file_type().map(|t| (e, t))) {
+            Ok(found) => found,
+            Err(e) => {
+                fail(e);
+                continue;
+            }
+        };
         let path = entry.path();
         if file_type.is_dir() {
             subdirs.push((root_order, agent, path));
@@ -254,7 +259,6 @@ fn seed_dir(
             push_if_session(root_order, agent, &path, || entry.metadata().ok(), files);
         }
     }
-    Ok(())
 }
 
 fn walk_subtree(
@@ -262,9 +266,26 @@ fn walk_subtree(
     agent: &'static Adapter,
     dir: &Path,
     files: &mut Vec<DiscoveredFile>,
-) -> Result<()> {
+    failed: &mut Vec<(usize, String)>,
+) {
     for entry in WalkDir::new(dir).follow_links(false) {
-        let entry = entry.context("session discovery failed")?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e)
+                if e.io_error()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                continue;
+            }
+            Err(e) => {
+                let cause = match (e.path(), e.io_error()) {
+                    (Some(path), Some(cause)) => format!("{}: {cause}", path.display()),
+                    _ => format!("{}: {e}", dir.display()),
+                };
+                failed.push((root_order, cause));
+                continue;
+            }
+        };
         if entry.file_type().is_file() {
             push_if_session(
                 root_order,
@@ -275,7 +296,6 @@ fn walk_subtree(
             );
         }
     }
-    Ok(())
 }
 
 fn push_if_session(

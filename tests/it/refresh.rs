@@ -2,7 +2,8 @@ use crate::common::three_agents;
 use crate::common::{indexed, indexed_files, serial, sessidx, snapshot, stream};
 use sessidx::adapters::Adapter;
 use sessidx::adapters::{CLAUDE, CODEX, PI};
-use sessidx::discovery::RootKind;
+use sessidx::discovery::{Presence, RootKind};
+use sessidx::sources::Status;
 use sessidx::{
     discovery::Root,
     query::{self, Filters},
@@ -210,14 +211,9 @@ fn writer_lock_budget_missing_root_and_scan_cursor_are_visible() {
         .unwrap();
     assert!(busy.stale && busy.writer_busy);
     assert_eq!(busy.parse_errors, 1);
-    assert_eq!(
-        busy.missing_roots,
-        [format!("pi={}", absent.path.display())]
-    );
-    assert_eq!(
-        busy.unchecked_roots[0].root,
-        format!("claude={}", unchecked.path.display())
-    );
+    // A path the caller did not give and that never held rows is not named.
+    let sources: Vec<_> = busy.sources.iter().map(|s| (s.source, s.status)).collect();
+    assert_eq!(sources, [("claude", Status::Unreadable)]);
     drop(lock);
     let location = roots[0].path.join("token=synthetic-location-key.jsonl");
     fs::rename(roots[0].path.join("session.jsonl"), &location).unwrap();
@@ -235,11 +231,7 @@ fn writer_lock_budget_missing_root_and_scan_cursor_are_visible() {
             None,
         )
         .unwrap();
-    assert_eq!(
-        missing.missing_roots,
-        [format!("pi={}", roots[0].path.join("absent").display())]
-    );
-    assert!(!missing.stale);
+    assert!(missing.sources.is_empty() && !missing.stale);
     let filters = Filters {
         agent: vec![&CODEX],
         ..Filters::default()
@@ -273,9 +265,14 @@ fn a_missing_root_is_stale_only_when_it_held_indexed_files() {
     let (dir, mut store, roots) = indexed(&CODEX, include_str!("../fixtures/codex.jsonl"));
     fs::rename(&roots[0].path, dir.path().join("moved")).unwrap();
     let missing = store.refresh(&roots, false, None).unwrap();
+    let sources: Vec<_> = missing
+        .sources
+        .iter()
+        .map(|s| (s.source, s.path.as_str(), s.status))
+        .collect();
     assert_eq!(
-        missing.missing_roots,
-        [format!("codex={}", roots[0].path.display())]
+        sources,
+        [("codex", roots[0].path.to_str().unwrap(), Status::Missing)]
     );
     assert!(missing.stale);
     let files: i64 = store
@@ -305,27 +302,15 @@ fn an_archived_codex_thread_stays_findable_under_its_new_path() {
     .unwrap();
     let run =
         |args: &[&str], exit| stream(&sessidx(&serial, &db, &[], args).output().unwrap(), exit);
-    let claude = format!("claude={}", dir.path().join(".claude/projects").display());
-    let pi = format!("pi={}", dir.path().join(".pi/agent/sessions").display());
-    let shell = format!(
-        "shell={}",
-        dir.path().join(".local/state/zsh/commands.tsv").display()
-    );
     let index = run(&["index"], 0);
-    assert_eq!(
-        index[0]["missing_roots"],
-        serde_json::json!([claude, format!("codex={}", archived.display()), pi, shell])
-    );
+    assert!(index[0].get("sources").is_none(), "{}", index[0]);
     assert_eq!(index[0]["stale"], false);
     let before = run(&["show", "codex-fixture"], 0).len();
     let moved = archived.join("rollout.jsonl");
     fs::create_dir_all(&archived).unwrap();
     fs::rename(sessions.join("rollout.jsonl"), &moved).unwrap();
     let index = run(&["index"], 0);
-    assert_eq!(
-        index[0]["missing_roots"],
-        serde_json::json!([claude, pi, shell])
-    );
+    assert!(index[0].get("sources").is_none(), "{}", index[0]);
     let shown = run(&["show", "codex-fixture"], 0);
     assert_eq!(shown.len(), before);
     for record in shown.iter().filter(|r| r["type"] == "record") {
@@ -558,21 +543,22 @@ fn overlapping_roots_preserve_first_root_agent_and_skip_non_sessions() {
         .unwrap();
     assert_eq!(agent, "claude");
 
-    // An unreadable directory root fails discovery rather than falling into
-    // the NotADirectory file-root branch and silently dropping its contents.
+    // An unreadable directory root is reported as unchecked rather than falling
+    // into the NotADirectory file-root branch and silently dropping its
+    // contents.
     let unreadable = dir.path().join("unreadable");
     fs::create_dir(&unreadable).unwrap();
     fs::write(unreadable.join("hidden.jsonl"), &session).unwrap();
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
-    let err = sessidx::discovery::files(&[Root {
+    let found = sessidx::discovery::files(&[Root {
         source: RootKind::Agent(&CLAUDE),
         path: unreadable.clone(),
     }]);
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(
-        err.is_err(),
-        "unreadable root should error during discovery"
-    );
+    assert!(matches!(
+        found.unwrap().presence[..],
+        [Presence::Unchecked(_)]
+    ));
 }
 
 #[test]

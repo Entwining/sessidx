@@ -1,0 +1,5 @@
+{"type":"session_meta","timestamp":"2026-10-01T00:00:00Z","payload":{"id":"syn-codex","cwd":"/synthetic/project","source":"cli","model_provider":"synthetic-provider"}}
+{"type":"turn_context","timestamp":"2026-10-01T00:00:01Z","payload":{"model":"gpt-model","cwd":"/synthetic/project"}}
+{"type":"response_item","timestamp":"2026-10-01T00:00:02Z","payload":{"type":"function_call","name":"exec_command","call_id":"syn-call","arguments":"{\"cmd\":\"true\"}"}}
+{"type":"response_item","timestamp":"2026-10-01T00:00:03Z","payload":{"type":"function_call_output","call_id":"syn-call","output":"Script error:\nCommand blocked by PreToolUse hook: [policy:synthetic-guard/synthetic-reason] A synthetic command is blocked."}}
+{"type":"compacted","timestamp":"2026-10-01T00:00:04Z","payload":{"message":"synthetic summary","replacement_history":[],"window_id":"syn-window","compaction_response_id":"syn-response","latest_token_usage_record":{"response_id":"syn-response","session_id":"syn-codex","thread_id":"syn-codex","turn_id":"syn-turn","usage":{"input_tokens":30,"cached_input_tokens":20,"cache_write_input_tokens":5,"output_tokens":6,"reasoning_output_tokens":2}}}}
