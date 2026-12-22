@@ -104,9 +104,9 @@ enum Command {
     },
     /// Run one read-only SELECT/WITH over the refreshed index
     Sql {
-        /// One SELECT or WITH statement over the tables in src/schema.sql
+        /// One SELECT or WITH statement over the views in src/schema.sql
         query: String,
-        /// Bind one session ID, transcript path, or codex://threads/ link to :file_id. Use WHERE file_id = :file_id to filter rows.
+        /// Bind one session ID, transcript path, or codex://threads/ link to :session_id and :transcript_id. Use WHERE transcript_id = :transcript_id to filter rows.
         #[arg(long, value_name = "ID|PATH")]
         bind_session: Option<String>,
     },

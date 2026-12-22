@@ -138,12 +138,7 @@ fn assert_holds(store: &Store, agent: &str, truth: &Value) {
         fields.remove("how");
         let id = fields["id"].as_str().unwrap().to_owned();
         let facts = fields.remove("facts").unwrap();
-        let mut facts = facts.as_array().unwrap().clone();
-        // Pull request 4 fills the column: it adds it to the events query of
-        // `held` and drops this line.
-        for fact in &mut facts {
-            fact.as_object_mut().unwrap().remove("synthetic");
-        }
+        let facts = facts.as_array().unwrap();
         let (session, held) = held(store, agent, &id);
         assert!(
             holds(&stated, &session),
@@ -185,7 +180,7 @@ fn held(store: &Store, agent: &str, id: &str) -> (Value, Vec<Value>) {
             .collect()
     };
     let session = read(
-        "SELECT json_object('id',session_id,'parent',parent_id,'kind',session_kind,'cwd',cwd,
+        "SELECT json_object('id',session_id,'parent',parent_session_id,'kind',session_kind,'cwd',cwd,
            'first',min_ts,'last',max_ts)
          FROM sessions WHERE agent=?1 AND session_id=?2",
     );
@@ -197,6 +192,7 @@ fn held(store: &Store, agent: &str, id: &str) -> (Value, Vec<Value>) {
            'kind',iif(e.kind IN ('message','tool_call'),NULL,e.kind),
            'role',iif(e.kind='tool_call',NULL,e.role),
            'model',iif(e.role='user',NULL,e.model),
+           'synthetic',iif(e.synthetic,json('true'),NULL),
            'tool',e.tool,
            'input',iif(e.kind='tool_call',json(e.text),NULL),
            'text',iif(e.kind='tool_call',NULL,e.text),
@@ -213,22 +209,22 @@ fn held(store: &Store, agent: &str, id: &str) -> (Value, Vec<Value>) {
            AND (e.kind<>'tool_result' OR e.call_event_id IS NULL)
          UNION ALL
          SELECT q.line_no,0,0,json_object('request',q.model,'route',q.route,
-           'uncached_input_tokens',q.input,'cache_read_tokens',q.cache_read,
-           'cache_write_tokens',q.cache_write,'cache_write_5m_tokens',q.cache_write_5m,
-           'cache_write_1h_tokens',q.cache_write_1h,'output_tokens',q.output,
-           'reasoning_tokens',q.reasoning,
+           'uncached_input_tokens',q.uncached_input_tokens,'cache_read_tokens',q.cache_read_tokens,
+           'cache_write_tokens',q.cache_write_tokens,'cache_write_5m_tokens',q.cache_write_5m_tokens,
+           'cache_write_1h_tokens',q.cache_write_1h_tokens,'output_tokens',q.output_tokens,
+           'reasoning_tokens',q.reasoning_tokens,
            'passes',json((SELECT iif(count(*),json_group_array(json_object('kind',p.kind,
-               'model',p.model,'uncached_input_tokens',p.input,'cache_read_tokens',p.cache_read,
-               'cache_write_tokens',p.cache_write,'output_tokens',p.output) ORDER BY p.pass),NULL)
-             FROM request_passes p WHERE p.request_id=q.id AND p.kind IS NOT NULL)))
+               'model',p.model,'uncached_input_tokens',p.uncached_input_tokens,'cache_read_tokens',p.cache_read_tokens,
+               'cache_write_tokens',p.cache_write_tokens,'output_tokens',p.output_tokens) ORDER BY p.pass),NULL)
+             FROM request_passes p WHERE p.request_id=q.request_id AND p.kind IS NOT NULL)))
          FROM requests q WHERE q.agent=?1 AND q.session_id=?2
          UNION ALL
-         SELECT line_no,2,0,json_object('error',source,'status',status,'code',code,
+         SELECT line_no,2,0,json_object('error',source,'status',http_status,'code',code,
            'retry_attempt',retry_attempt,'route',route,'model',model)
          FROM request_errors WHERE agent=?1 AND session_id=?2
          UNION ALL
          SELECT line_no,3,0,json_object('compaction',trigger,'model',model,
-           'tokens_before',pre_tokens,'tokens_after',post_tokens,
+           'tokens_before',tokens_before,'tokens_after',tokens_after,
            'request',iif(request_id IS NULL,NULL,json('true')))
          FROM compactions WHERE agent=?1 AND session_id=?2)
          SELECT fact FROM facts ORDER BY line_no,rank,ordinal",
@@ -272,13 +268,14 @@ fn sessions(store: &Store) -> BTreeSet<String> {
     ids.map(Result::unwrap).collect()
 }
 
-/// Every event and model request with its row ID.
+/// Every event and model request with its row ID, without a call's `ok`,
+/// which its results set as they arrive.
 fn rows(store: &Store) -> BTreeSet<(i64, String)> {
     let mut stmt = (store.db)
         .prepare(
             "SELECT id,json_array(path,line_no,role,kind,model,tool,iif(kind='tool_call',NULL,ok),exit_code,text)
              FROM events UNION ALL
-             SELECT id,json_array(path,line_no,model,route,input,output) FROM requests",
+             SELECT request_id,json_array(path,line_no,model,route,uncached_input_tokens,output_tokens) FROM requests",
         )
         .unwrap();
     let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();

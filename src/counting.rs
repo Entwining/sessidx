@@ -1,7 +1,7 @@
 use crate::{
     join_views,
     model::name,
-    query::{Filters, fts_query, session_transcript, with_deadline},
+    query::{Filters, fts_query, session_binding, with_deadline},
     sql_timeout,
     store::{DAILY_COUNTS, PROGRAM_COUNTS, Rollup},
 };
@@ -313,13 +313,13 @@ fn count_records(
 ) -> Result<Vec<Json>> {
     let (window, window_args) = filters.event_sql();
     let tokens = [
-        "input",
-        "cache_read",
-        "cache_write",
-        "cache_write_5m",
-        "cache_write_1h",
-        "output",
-        "reasoning",
+        "uncached_input_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "cache_write_5m_tokens",
+        "cache_write_1h_tokens",
+        "output_tokens",
+        "reasoning_tokens",
     ];
     let (source, fields, mut args): (String, Vec<(String, String)>, Vec<Value>) = match metric {
         Metric::Usage => {
@@ -328,9 +328,9 @@ fn count_records(
             // sort reads one row per pass rather than one more per request.
             let nulls = tokens.map(|t| format!("NULL AS {t}")).join(",");
             let source = format!(
-                "SELECT file_id,substr(ts,1,10) AS day,model,kind IS NULL AS requests,1 AS passes,{} FROM request_passes e WHERE {window}
-                 UNION ALL SELECT file_id,substr(ts,1,10),model,1,0,{nulls} FROM requests e WHERE {window}
-                  AND EXISTS(SELECT 1 FROM pass_rows p WHERE p.request_id=e.id)",
+                "SELECT transcript_id,substr(ts,1,10) AS day,model,kind IS NULL AS requests,1 AS passes,{} FROM request_passes e WHERE {window}
+                 UNION ALL SELECT transcript_id,substr(ts,1,10),model,1,0,{nulls} FROM requests e WHERE {window}
+                  AND EXISTS(SELECT 1 FROM pass_rows p WHERE p.request_id=e.request_id)",
                 tokens.join(",")
             );
             let mut fields = vec![
@@ -338,11 +338,11 @@ fn count_records(
                 ("passes".to_owned(), "sum(x.passes)".to_owned()),
             ];
             fields.extend(tokens.map(|t| (t.to_owned(), format!("sum(x.{t})"))));
-            // Input and output are recorded by every pass.
+            // Uncached input and output are recorded by every pass.
             fields.extend(
                 tokens
                     .iter()
-                    .filter(|t| !matches!(**t, "input" | "output"))
+                    .filter(|t| !matches!(**t, "uncached_input_tokens" | "output_tokens"))
                     .map(|t| (format!("{t}_recorded"), format!("count(x.{t})"))),
             );
             let args = window_args.iter().chain(&window_args).cloned().collect();
@@ -350,17 +350,17 @@ fn count_records(
         }
         Metric::Compactions => (
             format!(
-                "SELECT file_id,substr(ts,1,10) AS day,model,trigger,pre_tokens,post_tokens FROM compactions e WHERE {window}"
+                "SELECT transcript_id,substr(ts,1,10) AS day,model,trigger,tokens_before,tokens_after FROM compactions e WHERE {window}"
             ),
             [
                 ("compactions", "count(*)"),
                 ("auto", "sum(x.trigger='auto')"),
                 ("manual", "sum(x.trigger='manual')"),
                 ("trigger_unknown", "sum(x.trigger='unknown')"),
-                ("pre_tokens", "sum(x.pre_tokens)"),
-                ("pre_tokens_recorded", "count(x.pre_tokens)"),
-                ("post_tokens", "sum(x.post_tokens)"),
-                ("post_tokens_recorded", "count(x.post_tokens)"),
+                ("tokens_before", "sum(x.tokens_before)"),
+                ("tokens_before_recorded", "count(x.tokens_before)"),
+                ("tokens_after", "sum(x.tokens_after)"),
+                ("tokens_after_recorded", "count(x.tokens_after)"),
             ]
             .map(|(field, sql)| (field.to_owned(), sql.to_owned()))
             .into(),
@@ -374,7 +374,8 @@ fn count_records(
     args.extend(session_args);
     // The records drive the join: joined freely, SQLite indexed the whole
     // union to probe it per session. Rule: docs/formats.md `usage_count_work`.
-    let from = format!("({source}) x CROSS JOIN transcripts s ON s.id=x.file_id WHERE {sessions}");
+    let from =
+        format!("({source}) x CROSS JOIN transcripts s ON s.id=x.transcript_id WHERE {sessions}");
     grouped(db, metric, by, None, &fields, &from, args)
 }
 
@@ -502,13 +503,7 @@ pub fn sql(db: &mut Connection, sql: &str, bind_session: Option<&str>) -> Result
             names.iter().collect::<std::collections::HashSet<_>>().len() == names.len(),
             "duplicate SQL column names; alias each column uniquely"
         );
-        let file = match (bind_session, stmt.parameter_count(), stmt.parameter_name(1)) {
-            (None, 0, _) => None,
-            (Some(selector), 1, Some(":file_id")) => Some(session_transcript(db, selector)?),
-            _ => anyhow::bail!(
-                "use --bind-session ID with WHERE file_id = :file_id or omit both. No other SQL parameters are supported"
-            ),
-        };
+        let params = bind(db, &stmt, bind_session)?;
         // Rule: docs/formats.md `sql_join_views`.
         let mut stmt = if join_views::substitute(db, sql)? {
             substituted.set(true);
@@ -517,7 +512,7 @@ pub fn sql(db: &mut Connection, sql: &str, bind_session: Option<&str>) -> Result
             stmt
         };
         let mut result = Vec::new();
-        let collected = collect(&mut stmt, file, &names, deadline, &mut result);
+        let collected = collect(&mut stmt, params, &names, deadline, &mut result);
         work.set(Some(sql_timeout::Work::of(&stmt)));
         Ok(collected?.then_some(result))
     });
@@ -527,7 +522,7 @@ pub fn sql(db: &mut Connection, sql: &str, bind_session: Option<&str>) -> Result
             "{}",
             timeout(db, sql, work.get().unwrap_or_default())
         )),
-        Err(e) => Err(with_columns(db, sql, e)),
+        Err(e) => Err(with_relations(db, e)),
     };
     if substituted.get() {
         join_views::restore(db)?;
@@ -536,16 +531,46 @@ pub fn sql(db: &mut Connection, sql: &str, bind_session: Option<&str>) -> Result
     outcome
 }
 
+/// The values of `stmt`'s parameters in their order: `:session_id` and
+/// `:transcript_id` of the session `--bind-session` names. Rule:
+/// docs/formats.md `sql_bind_session`.
+fn bind(db: &Connection, stmt: &rusqlite::Statement, selector: Option<&str>) -> Result<Vec<Value>> {
+    let names: Vec<&str> = (1..=stmt.parameter_count())
+        .map(|i| stmt.parameter_name(i).unwrap_or("?"))
+        .collect();
+    let known = |name: &&str| matches!(*name, ":session_id" | ":transcript_id");
+    anyhow::ensure!(
+        names.iter().all(known) && names.is_empty() == selector.is_none(),
+        "use --bind-session ID with :transcript_id or :session_id in the statement, as in WHERE transcript_id = :transcript_id, or omit both. No other SQL parameters are supported"
+    );
+    let Some(selector) = selector else {
+        return Ok(Vec::new());
+    };
+    let (session_id, transcript) = session_binding(db, selector)?;
+    let transcript = if names.contains(&":transcript_id") {
+        Some(transcript?)
+    } else {
+        None
+    };
+    Ok(names
+        .into_iter()
+        .map(|name| match (name, transcript) {
+            (":transcript_id", Some(id)) => Value::Integer(id),
+            _ => Value::Text(session_id.clone()),
+        })
+        .collect())
+}
+
 /// Reads `stmt`'s rows into `result` as JSON objects named by `names`, and
 /// returns whether it read them all before `deadline`.
 fn collect(
     stmt: &mut rusqlite::Statement,
-    file: Option<i64>,
+    params: Vec<Value>,
     names: &[String],
     deadline: Instant,
     result: &mut Vec<Json>,
 ) -> Result<bool> {
-    let mut rows = stmt.query(rusqlite::params_from_iter(file))?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
     while let Some(row) = rows.next()? {
         if Instant::now() >= deadline {
             return Ok(false);
@@ -572,12 +597,9 @@ fn collect(
 
 /// The relations `sql` documents for callers (`docs/cli.md`); the other
 /// tables and views are index storage.
-pub const RELATIONS: [&str; 12] = [
+pub const RELATIONS: [&str; 9] = [
     "sessions",
-    "user_lines",
     "events",
-    "canonical_events",
-    "call_outcomes",
     "commands",
     "denials",
     "requests",
@@ -587,23 +609,21 @@ pub const RELATIONS: [&str; 12] = [
     "typed_commands",
 ];
 
-/// A statement that names a column no relation has fails before it runs,
-/// and the caller's next call would only list the columns, so the error
-/// lists them for each documented relation the statement names. A name in a
-/// string literal or a comment lists that relation too, which costs only
-/// length. Rule: docs/formats.md `sql_missing_column`.
-fn with_columns(db: &Connection, sql: &str, error: anyhow::Error) -> anyhow::Error {
+/// A statement that names a relation or column that does not exist fails
+/// before it runs, and the caller's next call would only look for the right
+/// one, so the error lists them all. Rule: docs/formats.md `sql_missing_name`.
+fn with_relations(db: &Connection, error: anyhow::Error) -> anyhow::Error {
     let message = error.to_string();
-    if !message.starts_with("no such column: ") {
+    let unknown_name = [
+        "no such column: ",
+        "no such table: ",
+        "cannot join using column ",
+    ];
+    if !unknown_name.iter().any(|start| message.starts_with(start)) {
         return error;
     }
-    let words: std::collections::HashSet<String> = sql
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .map(str::to_ascii_lowercase)
-        .collect();
     let listed: Vec<String> = RELATIONS
         .into_iter()
-        .filter(|relation| words.contains(*relation))
         .filter_map(|relation| {
             let columns: Vec<String> = db
                 .prepare("SELECT name FROM pragma_table_info(?1)")
@@ -612,11 +632,8 @@ fn with_columns(db: &Connection, sql: &str, error: anyhow::Error) -> anyhow::Err
             Some(format!("{relation}({})", columns.join(", ")))
         })
         .collect();
-    if listed.is_empty() {
-        return error;
-    }
     anyhow::anyhow!(
-        "{message}. Columns of the relations the query names: {}",
+        "{message}. The relations and their columns: {}; fts(text) for MATCH. If a skill taught you this name, it is older than this binary: run `sessidx skill show`",
         listed.join("; ")
     )
 }
@@ -635,7 +652,7 @@ fn timeout(db: &Connection, sql: &str, work: sql_timeout::Work) -> String {
     let steps = join_views::query_plan(db, sql).unwrap_or_default();
     let causes = sql_timeout::causes(&steps, work);
     let mut error = if causes.is_empty() {
-        "SQL exceeded two seconds, and neither its plan nor SQLite's counters single out a step; narrow it by `ts`, `file_id`, or a session's transcripts, or aggregate fewer rows".to_owned()
+        "SQL exceeded two seconds, and neither its plan nor SQLite's counters single out a step; narrow it by `ts`, `transcript_id`, or `session_id`, or aggregate fewer rows".to_owned()
     } else {
         let numbered: Vec<String> = causes
             .iter()

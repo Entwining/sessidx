@@ -398,7 +398,12 @@ fn unmatched_session_selectors_fail_naming_the_selector() {
         ("claude-sess", vec!["show", "claude-sess"]),
         (
             "claude-sess",
-            vec!["sql", "--bind-session", "claude-sess", "SELECT :file_id"],
+            vec![
+                "sql",
+                "--bind-session",
+                "claude-sess",
+                "SELECT :transcript_id",
+            ],
         ),
         (
             "claude-sess",
@@ -509,7 +514,7 @@ fn sql_answers_after_refreshing_the_index() {
 }
 
 #[test]
-fn sql_binds_one_transcript_and_refuses_ambiguous_or_unused_bindings() {
+fn sql_binds_one_session_and_refuses_ambiguous_or_unused_bindings() {
     let serial = serial();
     let fixture = include_str!("../fixtures/codex.jsonl");
     let (_dir, store, roots) = indexed_files(&CODEX, &[("one", fixture)]);
@@ -520,34 +525,73 @@ fn sql_binds_one_transcript_and_refuses_ambiguous_or_unused_bindings() {
         stream(&out, exit)
     };
     let link = "codex://threads/codex-fixture";
-    let query = "SELECT DISTINCT path, :file_id AS id FROM events WHERE file_id = :file_id";
+    let query = "SELECT DISTINCT path, :transcript_id AS id FROM events WHERE transcript_id = :transcript_id";
+    let by_session = "SELECT DISTINCT path, :session_id AS id FROM events WHERE session_id = :session_id ORDER BY path";
     let first = roots[0].path.join("one.jsonl");
     let second = roots[0].path.join("two.jsonl");
     let single = sql(&["sql", "--bind-session", link, query], 0);
     assert_eq!(single[0]["data"]["path"], json!(first));
+    // A second transcript of the same parent: parts of one session.
     fs::write(&second, fixture).unwrap();
-    let ambiguous = sql(&["sql", "--bind-session", link, query], 2);
-    let error = ambiguous[0]["error"].as_str().unwrap();
+    let rows = sql(&["sql", "--bind-session", link, by_session], 0);
+    assert_eq!(
+        rows[1]["data"],
+        json!({"path": second, "id": "codex-fixture"})
+    );
+    let parts = sql(&["sql", "--bind-session", link, query], 2);
+    let error = parts[0]["error"].as_str().unwrap();
+    assert!(
+        error.contains("parts of one session")
+            && error.ends_with(&format!("{}, {}", first.display(), second.display())),
+        "{error}"
+    );
     for path in [&first, &second] {
         let path = path.to_str().unwrap();
-        assert!(error.contains(path), "{error}");
         let rows = sql(&["sql", "--bind-session", path, query], 0);
         assert_eq!(rows[0]["data"]["path"], path);
         assert_eq!(rows.len(), 2);
     }
+    // Under another parent the ID names two sessions, whatever is read.
+    let child = fixture.replacen(
+        r#""id":"codex-fixture","#,
+        r#""id":"codex-fixture","source":{"subagent":{"thread_spawn":{"parent_thread_id":"other"}}},"#,
+        1,
+    );
+    assert_ne!(child, fixture);
+    fs::write(&second, child).unwrap();
+    let two = sql(&["sql", "--bind-session", link, by_session], 2);
+    let error = two[0]["error"].as_str().unwrap();
+    assert!(
+        error.contains("different sessions") && error.contains(second.to_str().unwrap()),
+        "{error}"
+    );
     let path = first.to_str().unwrap();
     for args in [
         &["sql", query][..],
-        &["sql", "--bind-session", path, "SELECT ':file_id'"],
+        &["sql", "--bind-session", path, "SELECT ':transcript_id'"],
         &["sql", "--bind-session", path, "SELECT :other"],
-        &["sql", "--bind-session", path, "SELECT :file_id, ?"],
+        &["sql", "--bind-session", path, "SELECT :transcript_id, ?"],
     ] {
         let rows = sql(args, 2);
         let error = rows[0]["error"].as_str().unwrap();
         assert!(
-            error.contains("--bind-session") && error.contains(":file_id"),
+            error.contains("--bind-session") && error.contains(":transcript_id"),
             "{error}"
         );
+    }
+}
+
+#[test]
+fn a_search_session_states_an_unknown_cwd_and_parent_as_null() {
+    let serial = serial();
+    let record = r#"{"type":"user","uuid":"u","sessionId":"bare","timestamp":"2026-10-01T00:00:00Z","message":{"role":"user","content":"quokka"}}"#;
+    let (_dir, store, roots) = indexed_files(&CLAUDE, &[("bare", &format!("{record}\n"))]);
+    let out = sessidx(&serial, &store.path, &roots, &["search", "quokka"])
+        .output()
+        .unwrap();
+    let session = stream(&out, 0).remove(0);
+    for field in ["cwd", "parent_session_id"] {
+        assert_eq!(session.get(field), Some(&json!(null)), "{field}: {session}");
     }
 }
 
@@ -710,7 +754,7 @@ fn a_complete_window_links_to_the_question_and_a_later_correction() {
             "sql",
             "--bind-session",
             "plan",
-            "SELECT line_no FROM user_lines WHERE file_id=:file_id ORDER BY line_no",
+            "SELECT DISTINCT line_no FROM events WHERE transcript_id=:transcript_id AND role='user' AND synthetic=0 ORDER BY line_no",
         ],
         0,
     );

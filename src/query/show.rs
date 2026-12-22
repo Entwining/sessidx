@@ -118,7 +118,7 @@ fn window(
         length <= MAX_RECORD as u64,
         "cannot show {path}:{line}: the record has {length} bytes, more than the {MAX_RECORD} that are read of one"
     );
-    // Rule: docs/formats.md `user_lines`.
+    // Rule: docs/formats.md `user_neighbors`.
     let user = |bound: &str, line: i64| -> Result<Option<String>> {
         let line = db
             .prepare_cached(&format!(

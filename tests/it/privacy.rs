@@ -486,7 +486,7 @@ fn pi_sections_share_the_native_message_and_are_redacted() {
     let messages: i64 = store
         .db
         .query_row(
-            "SELECT count(*) FROM canonical_events WHERE kind='message'",
+            "SELECT count(*) FROM events WHERE canonical=1 AND kind='message'",
             [],
             |r| r.get(0),
         )

@@ -27,6 +27,19 @@ pub const CODEX: Adapter = Adapter {
     links: &["codex://threads/"],
 };
 
+/// How the content items start that Codex writes into the user's role
+/// without naming their kind.
+const WRAPPERS: [&str; 8] = [
+    "# AGENTS.md instructions",
+    "<environment_context>",
+    "<skill>",
+    "<recommended_plugins>",
+    "<subagent_notification>",
+    "<codex_internal_context",
+    "<turn_aborted>",
+    "<goal_context>",
+];
+
 #[derive(Default, Serialize, Deserialize)]
 struct Memory {
     /// Whether this rollout has written a `token_usage_record`, and the
@@ -177,7 +190,8 @@ fn response_item(p: &Value, m: &mut Memory) -> Option<Item> {
             }
             Item::Message {
                 role: Role::from_str(role, false).unwrap_or(Role::Unknown),
-                synthetic: false,
+                // Rule: docs/formats.md `codex_synthetic`.
+                synthetic: role == "user" && (m.review || from_program(p)),
                 text: Redacted::new(&stored),
                 truncated,
                 id: own(),
@@ -226,6 +240,26 @@ fn response_item(p: &Value, m: &mut Memory) -> Option<Item> {
             id: own(),
         },
         _ => return None,
+    })
+}
+
+/// Whether a user-role message shows that Codex wrote it: by the kinds Codex
+/// names for its content items, and where it names none, by how every item
+/// starts. Rule: docs/formats.md `codex_synthetic`.
+fn from_program(p: &Value) -> bool {
+    let kinds = p["internal_chat_message_metadata_passthrough"]["content_item_kinds"].as_array();
+    let mut known = (kinds.into_iter().flatten())
+        .filter_map(Value::as_str)
+        .filter(|kind| *kind != "unknown")
+        .peekable();
+    if known.peek().is_some() {
+        return !known.any(|kind| kind.starts_with("user."));
+    }
+    p["content"].as_array().is_some_and(|items| {
+        items.iter().all(|item| {
+            (item["text"].as_str())
+                .is_some_and(|text| WRAPPERS.iter().any(|head| text.starts_with(head)))
+        })
     })
 }
 

@@ -124,7 +124,7 @@ fn an_unflagged_claude_result_succeeds_unless_a_flag_or_denial_says_otherwise() 
     );
     let mut stmt = store
         .db
-        .prepare("SELECT tool,ok,ok_source FROM call_outcomes ORDER BY line_no")
+        .prepare("SELECT tool,ok,ok_source FROM events WHERE kind='tool_call' AND canonical=1 ORDER BY line_no")
         .unwrap();
     let outcomes = stmt
         .query_map([], |r| {
@@ -192,7 +192,7 @@ fn claude_hook_check_errors_respect_native_success_flags() {
 }
 
 #[test]
-fn call_outcomes_are_isolated_by_agent() {
+fn tool_outcomes_are_isolated_by_agent() {
     let (dir, mut store, _) = indexed(
         &CLAUDE,
         "{\"type\":\"assistant\",\"sessionId\":\"shared-session\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"shared-call\",\"name\":\"Bash\",\"input\":{\"command\":\"rg word\"}}]}}\n{\"type\":\"user\",\"sessionId\":\"shared-session\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"shared-call\",\"is_error\":true}]}}\n",
@@ -282,7 +282,7 @@ fn a_call_pairs_with_its_result_across_transcripts_of_one_session() {
     );
     let outcomes: Vec<(Option<i64>, String)> = store
         .db
-        .prepare("SELECT ok,ok_source FROM call_outcomes ORDER BY line_no")
+        .prepare("SELECT ok,ok_source FROM events WHERE kind='tool_call' AND canonical=1 ORDER BY line_no")
         .unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap()

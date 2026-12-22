@@ -208,6 +208,7 @@ pub const IN_FLIGHT_LOOKUP: &str = "EXISTS (SELECT 1 FROM event_rows c JOIN comm
 /// A transcript that a session selector names.
 struct Named {
     id: i64,
+    session_id: String,
     path: String,
     parent: Option<String>,
 }
@@ -221,13 +222,14 @@ fn named(db: &Connection, selector: &str) -> Result<Vec<Named>> {
         .unwrap_or(selector);
     let named: Vec<Named> = db
         .prepare_cached(
-            "SELECT id,path,parent_session_id FROM transcripts WHERE session_id=? OR path=? ORDER BY started_at,path",
+            "SELECT id,session_id,path,parent_session_id FROM transcripts WHERE session_id=? OR path=? ORDER BY started_at,path",
         )?
         .query_map([id, selector], |r| {
             Ok(Named {
                 id: r.get(0)?,
-                path: r.get(1)?,
-                parent: r.get(2)?,
+                session_id: r.get(1)?,
+                path: r.get(2)?,
+                parent: r.get(3)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -237,13 +239,25 @@ fn named(db: &Connection, selector: &str) -> Result<Vec<Named>> {
     Ok(named)
 }
 
+/// The error for an ID that names several transcripts where one is needed:
+/// parts of one session, to be read in turn, or different sessions, of which
+/// the caller picks one.
 fn ambiguous(selector: &str, named: &[Named]) -> anyhow::Error {
     let paths: Vec<&str> = named.iter().map(|t| t.path.as_str()).collect();
-    anyhow::anyhow!(
-        "session ID {selector} names {} transcripts; pass one of their paths: {}",
-        paths.len(),
-        paths.join(", ")
-    )
+    let (count, paths) = (paths.len(), paths.join(", "));
+    if of_one_parent(named) {
+        anyhow::anyhow!(
+            "session ID {selector} names {count} transcripts, parts of one session; read them one after the other by path, in the order they began: {paths}"
+        )
+    } else {
+        anyhow::anyhow!(
+            "session ID {selector} names {count} transcripts of different sessions, whose parents differ; pass the path of the one you mean: {paths}"
+        )
+    }
+}
+
+fn of_one_parent(named: &[Named]) -> bool {
+    named.iter().all(|t| t.parent == named[0].parent)
 }
 
 /// The transcripts a session selector opens, in the order they began: a
@@ -253,19 +267,25 @@ fn ambiguous(selector: &str, named: &[Named]) -> anyhow::Error {
 /// merged. Rule: docs/formats.md `session_selector`.
 pub fn session_transcripts(db: &Connection, selector: &str) -> Result<Vec<i64>> {
     let named = named(db, selector)?;
-    if named.iter().any(|t| t.parent != named[0].parent) {
+    if !of_one_parent(&named) {
         return Err(ambiguous(selector, &named));
     }
     Ok(named.into_iter().map(|t| t.id).collect())
 }
 
-/// The transcript a session selector names, for a caller that can read only
-/// one.
-pub fn session_transcript(db: &Connection, selector: &str) -> Result<i64> {
-    match named(db, selector)?.as_slice() {
+/// What `sql --bind-session` binds: the session ID of a selector's
+/// transcripts, and its one transcript, or the error for a statement that
+/// reads `:transcript_id` when there are several.
+pub fn session_binding(db: &Connection, selector: &str) -> Result<(String, Result<i64>)> {
+    let named = named(db, selector)?;
+    if !of_one_parent(&named) {
+        return Err(ambiguous(selector, &named));
+    }
+    let transcript = match named.as_slice() {
         [one] => Ok(one.id),
         several => Err(ambiguous(selector, several)),
-    }
+    };
+    Ok((named[0].session_id.clone(), transcript))
 }
 
 /// A selector that names no transcript fails rather than selecting nothing,

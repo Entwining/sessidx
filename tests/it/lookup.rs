@@ -92,7 +92,7 @@ fn transcript_path_access_is_indexed_and_counts_stay_per_transcript() {
     let counts_query = |key: &str| {
         format!(
             "SELECT s.path,(SELECT count(*) FROM events e WHERE {key} AND e.kind='tool_call') AS calls
-             FROM sessions s WHERE s.started_at >= '2026-10-01' ORDER BY s.file_id"
+             FROM sessions s WHERE s.started_at >= '2026-10-01' ORDER BY s.transcript_id"
         )
     };
     let path_query = counts_query("e.path=s.path");
@@ -131,7 +131,7 @@ fn transcript_path_access_is_indexed_and_counts_stay_per_transcript() {
             .unwrap()
     };
     let by_path = counts("e.path=s.path");
-    assert_eq!(by_path, counts("e.file_id=s.file_id"));
+    assert_eq!(by_path, counts("e.transcript_id=s.transcript_id"));
     assert_eq!(
         by_path.iter().map(|(_, n)| *n).collect::<Vec<_>>(),
         [2, 3, 1]
@@ -144,7 +144,7 @@ fn transcript_path_access_is_indexed_and_counts_stay_per_transcript() {
         [5, 5, 1]
     );
     let path = "/synthetic/transcript-1.jsonl";
-    assert_eq!(query::session_transcript(&store.db, path).unwrap(), 1);
+    assert_eq!(query::session_transcripts(&store.db, path).unwrap(), [1]);
     assert!(
         store
             .db
@@ -184,7 +184,7 @@ fn transcript_path_access_is_indexed_and_counts_stay_per_transcript() {
         steps.load(Ordering::Relaxed)
     };
     let (indexed_file, indexed_show) = (
-        work(&|| assert_eq!(query::session_transcript(&store.db, path).unwrap(), 1)),
+        work(&|| assert_eq!(query::session_transcripts(&store.db, path).unwrap(), [1])),
         work(&|| {
             let (hits, _) = query::show(&store.db, path, 0, 10, None).unwrap();
             assert_eq!(hits.len(), 2);
@@ -195,7 +195,7 @@ fn transcript_path_access_is_indexed_and_counts_stay_per_transcript() {
         .execute_batch("DROP INDEX transcripts_path")
         .unwrap();
     let (unindexed_file, unindexed_show) = (
-        work(&|| assert_eq!(query::session_transcript(&store.db, path).unwrap(), 1)),
+        work(&|| assert_eq!(query::session_transcripts(&store.db, path).unwrap(), [1])),
         work(&|| {
             let (hits, _) = query::show(&store.db, path, 0, 10, None).unwrap();
             assert_eq!(hits.len(), 2);
@@ -267,7 +267,7 @@ fn session_access_uses_indexes_and_grep_bounds_the_first_sqlite_step() {
                 .join(" ")
         };
         let anchor = plan(
-            "SELECT line_no FROM user_lines WHERE file_id=1 AND id<=999999 AND line_no<500000 ORDER BY line_no DESC LIMIT 1",
+            "SELECT line_no FROM event_rows WHERE transcript_id=1 AND role='user' AND synthetic=0 AND line_no<=999999 AND line_no<500000 ORDER BY line_no DESC LIMIT 1",
         );
         assert!(anchor.contains("events_user_line"), "{anchor}");
         let messages = plan(

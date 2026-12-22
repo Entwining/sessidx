@@ -39,6 +39,20 @@ pub const WORDING: Wording = Wording {
     },
 };
 
+/// How the two texts start that Claude Code gives a subagent as its task.
+const TASK_WRAPPERS: [&str; 2] = ["<teammate-message", "Base directory for this skill:"];
+
+/// How the other texts start that Claude Code writes into the user's role
+/// without another sign, and that nobody's words follow.
+const WRAPPERS: [&str; 6] = [
+    "[Request interrupted by user",
+    "<local-command-stdout>",
+    "<local-command-stderr>",
+    "<bash-stdout>",
+    "<task-notification>",
+    "Another Claude session sent a message:",
+];
+
 /// Claude Code writes a workflow run's journal of agent starts and results
 /// beside its agents' transcripts; it is not a session. Rule: docs/formats.md
 /// `claude_workflow_journal`.
@@ -51,9 +65,13 @@ fn workflow_journal(path: &Path) -> bool {
             .is_some_and(|n| n == "workflows")
 }
 
-/// A Claude Code record states by itself what it says.
 #[derive(Default, Serialize, Deserialize)]
-struct Memory;
+struct Memory {
+    /// Whether a user-role message of this transcript has been read: the
+    /// first one of a subagent can be its task. Rule: docs/formats.md
+    /// `claude_synthetic`.
+    prompted: bool,
+}
 
 impl Records for Memory {
     fn parse(&mut self, v: &Value, s: &mut State) -> Vec<Item> {
@@ -115,6 +133,17 @@ impl Records for Memory {
             return Vec::new();
         }
         let mut items = message(v, typ, model.as_ref());
+        if let Some(Item::Message {
+            role: Role::User,
+            synthetic,
+            text,
+            ..
+        }) = items.first_mut()
+        {
+            let first_of_subagent = s.session_kind == SessionKind::Subagent && !self.prompted;
+            *synthetic = from_program(v, text, first_of_subagent);
+            self.prompted = true;
+        }
         for b in content.as_array().into_iter().flatten() {
             let bt = b["type"].as_str().unwrap_or("");
             items.push(match bt {
@@ -285,6 +314,34 @@ fn message(v: &Value, typ: &str, model: Option<&Label>) -> Vec<Item> {
         });
     }
     items
+}
+
+/// Whether the record shows that Claude Code put this text into the user's
+/// role; the first evidence that applies decides. Rule: docs/formats.md
+/// `claude_synthetic`.
+fn from_program(v: &Value, text: &str, first_of_subagent: bool) -> bool {
+    if first_of_subagent && TASK_WRAPPERS.iter().any(|head| text.starts_with(head)) {
+        return false;
+    }
+    match v["promptSource"].as_str() {
+        Some("system") => return true,
+        Some("typed" | "queued" | "sdk") => return false,
+        _ => {}
+    }
+    if let Some(kind) = v.pointer("/origin/kind") {
+        return kind != "human";
+    }
+    let wrapped =
+        |block: &str| (TASK_WRAPPERS.iter().chain(&WRAPPERS)).any(|head| block.starts_with(head));
+    let content = &v["message"]["content"];
+    v["isMeta"] == true
+        || text == "Tool loaded."
+        || match content.as_array() {
+            Some(blocks) => (blocks.iter())
+                .filter(|b| b["type"] == "text")
+                .all(|b| b["text"].as_str().is_some_and(wrapped)),
+            None => wrapped(text),
+        }
 }
 
 fn tool_use(b: &Value, bt: &str) -> Item {

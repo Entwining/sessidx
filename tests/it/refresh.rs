@@ -643,7 +643,7 @@ fn append(path: &Path, log: &str) {
 fn events(store: &Store) -> Vec<(String, i64)> {
     store
         .db
-        .prepare("SELECT text,id FROM events ORDER BY file_id,line_no")
+        .prepare("SELECT text,id FROM events ORDER BY transcript_id,line_no")
         .unwrap()
         .query_map([], |r| r.try_into())
         .unwrap()

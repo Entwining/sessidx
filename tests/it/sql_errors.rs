@@ -1,5 +1,5 @@
 //! `sql` errors name what a caller needs for its next query. Rules:
-//! docs/formats.md `sql_timeout_cause` and `sql_missing_column`.
+//! docs/formats.md `sql_timeout_cause` and `sql_missing_name`.
 
 use crate::common::indexed_files;
 use sessidx::adapters::CODEX;
@@ -70,9 +70,9 @@ fn quoted<'a>(cause: &'a str, after: &str) -> &'a str {
 fn a_materialized_view_is_a_possible_cause_whose_rewrite_returns_the_same_rows() {
     let (_dir, mut store) = store();
     let none = Work::default();
-    // Files 1 and 2 share a session and file 4 has no event, so a join on
-    // `file_id` in place of `session_id` would count other rows.
-    let sql = "SELECT d.file_id,count(x.id) AS n FROM sessions d LEFT JOIN events x ON x.session_id = d.session_id GROUP BY 1";
+    // Transcripts 1 and 2 share a session and transcript 4 has no event, so a join on
+    // `transcript_id` in place of `session_id` would count other rows.
+    let sql = "SELECT d.transcript_id,count(x.id) AS n FROM sessions d LEFT JOIN events x ON x.session_id = d.session_id GROUP BY 1";
     let (plan, _) = run(&store, sql);
     let found = causes(&plan, none);
     assert_eq!(
@@ -81,17 +81,20 @@ fn a_materialized_view_is_a_possible_cause_whose_rewrite_returns_the_same_rows()
         "{found:?}"
     );
     let condition = quoted(&found[0], "such as ");
-    let rewritten = sql.replace(condition, quoted(&found[0], "written on `file_id` as "));
+    let rewritten = sql.replace(
+        condition,
+        quoted(&found[0], "written on `transcript_id` as "),
+    );
     assert_ne!(rewritten, sql);
     let (rows, materialized) = answer(&mut store, sql);
     assert!(materialized);
     assert_eq!(
         rows,
         [
-            r#"{"file_id":1,"n":10}"#,
-            r#"{"file_id":2,"n":10}"#,
-            r#"{"file_id":3,"n":3}"#,
-            r#"{"file_id":4,"n":0}"#
+            r#"{"n":0,"transcript_id":4}"#,
+            r#"{"n":10,"transcript_id":1}"#,
+            r#"{"n":10,"transcript_id":2}"#,
+            r#"{"n":3,"transcript_id":3}"#
         ]
     );
     assert_eq!(answer(&mut store, &rewritten), (rows, false), "{rewritten}");
@@ -100,15 +103,14 @@ fn a_materialized_view_is_a_possible_cause_whose_rewrite_returns_the_same_rows()
     let sql = "SELECT d.id,x.id AS result FROM events d LEFT JOIN events x ON x.call_event_id=d.id WHERE d.session_id = 'thread-3'";
     let rewritten = sql.replace(
         "d.session_id = 'thread-3'",
-        "d.file_id IN (SELECT file_id FROM sessions WHERE session_id = 'thread-3')",
+        "d.transcript_id IN (SELECT transcript_id FROM sessions WHERE session_id = 'thread-3')",
     );
     let (rows, materialized) = answer(&mut store, sql);
     assert!(materialized && rows.len() == 3, "{rows:?}");
     assert_eq!(answer(&mut store, &rewritten), (rows, false));
 
     // An outer DISTINCT, applied to a materialized subquery without one.
-    let inner =
-        "SELECT x.id FROM sessions d LEFT JOIN events x ON x.file_id=d.file_id WHERE d.file_id=1";
+    let inner = "SELECT x.id FROM sessions d LEFT JOIN events x ON x.transcript_id=d.transcript_id WHERE d.transcript_id=1";
     let sql = inner.replacen("SELECT", "SELECT DISTINCT", 1);
     let (plan, _) = run(&store, &sql);
     let found = causes(&plan, none);
@@ -227,21 +229,14 @@ fn possible_causes_come_from_the_plan_alone() {
     assert!(work.scanned > 0, "{work:?}");
     assert!(named(&plan, few(work)).is_empty(), "{plan:?}");
 
-    // Text read per row is a possible cause from the plan alone, in
-    // `canonical_events` as in `events`.
-    let sql = "SELECT count(*) AS n FROM events WHERE file_id=1 AND text LIKE '%a%'";
+    // Text read per row is a possible cause from the plan alone.
+    let sql = "SELECT count(*) AS n FROM events WHERE transcript_id=1 AND text LIKE '%a%'";
     let (plan, _) = run(&store, sql);
     assert_eq!(
         named(&plan, none),
         ["possibly each row's `text` or `text_truncated`, read through a subquery"]
     );
-    let sql = "SELECT count(*) AS n FROM canonical_events WHERE file_id=1 AND text LIKE '%a%'";
-    let (plan, _) = run(&store, sql);
-    assert_eq!(
-        named(&plan, none),
-        ["possibly each row's `text` or `text_truncated`, read through a subquery"]
-    );
-    let sql = "SELECT count(*) AS n FROM events WHERE file_id=1";
+    let sql = "SELECT count(*) AS n FROM events WHERE transcript_id=1";
     let (plan, _) = run(&store, sql);
     assert!(
         named(
@@ -293,25 +288,38 @@ fn a_query_that_runs_out_of_time_names_its_cause_before_its_plan() {
 }
 
 #[test]
-fn a_missing_column_lists_the_columns_of_the_relations_the_query_names() {
+fn a_name_that_does_not_exist_is_answered_with_every_relation_and_column() {
     let (_dir, mut store) = store();
-    let err = counting::sql(&mut store.db, "SELECT e.nope FROM Events e", None)
-        .unwrap_err()
-        .to_string();
-    assert!(err.starts_with("no such column: e.nope"), "{err}");
-    let (_, listed) = err
-        .split_once(". Columns of the relations the query names: ")
-        .unwrap();
+    let mut fail = |sql| {
+        counting::sql(&mut store.db, sql, None)
+            .unwrap_err()
+            .to_string()
+    };
+    let column = fail("SELECT file_id FROM events");
+    let table = fail("SELECT count(*) FROM canonical_events");
+    // Without the switch, SQLite takes the quoted name for a string.
+    let quoted = fail(r#"SELECT count(DISTINCT "file_id") FROM events"#);
+    let joined = fail("SELECT count(*) FROM events JOIN commands USING (file_id)");
+    assert!(quoted.starts_with("no such column: "), "{quoted}");
+    assert!(joined.starts_with("cannot join using column "), "{joined}");
+    assert!(column.starts_with("no such column: file_id"), "{column}");
     assert!(
-        listed.starts_with("events(id, agent, session_id, path,"),
-        "{listed}"
+        table.starts_with("no such table: canonical_events"),
+        "{table}"
     );
-    assert!(!listed.contains("sessions("), "{listed}");
-    // A query that names no documented relation keeps SQLite's message.
-    let err = counting::sql(&mut store.db, "SELECT nope FROM (SELECT 1 AS n)", None)
-        .unwrap_err()
-        .to_string();
-    assert!(!err.contains("Columns of"), "{err}");
+    for error in [&column, &table, &quoted, &joined] {
+        for listed in [
+            "sessions(agent, session_id, parent_session_id,",
+            "events(id, agent, session_id, session_kind, transcript_id,",
+            "typed_commands(line_no,",
+        ] {
+            assert!(error.contains(listed), "{error}");
+        }
+        assert!(error.ends_with("run `sessidx skill show`"), "{error}");
+    }
+    // Any other error stays SQLite's own.
+    let other = fail("SELECT abs(-9223372036854775808)");
+    assert!(!other.contains("skill"), "{other}");
     // The documented relations are the ones `docs/cli.md` lists for `sql`.
     let cli = include_str!("../../docs/cli.md");
     let listed = cli
@@ -321,15 +329,4 @@ fn a_missing_column_lists_the_columns_of_the_relations_the_query_names() {
         .unwrap();
     let names: Vec<&str> = listed.split('`').skip(1).step_by(2).collect();
     assert_eq!(names, counting::RELATIONS);
-    for relation in counting::RELATIONS {
-        let columns: i64 = store
-            .db
-            .query_row(
-                "SELECT count(*) FROM pragma_table_info(?1)",
-                [relation],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(columns > 0, "{relation}");
-    }
 }

@@ -1,14 +1,14 @@
-//! Dual access to the public views that join `transcripts`. Rule:
+//! Dual access to the public views that join a transcript to rows. Rule:
 //! docs/formats.md `sql_join_views`.
 //!
 //! SQLite cannot flatten a join into the right side of a `LEFT JOIN`, so there
-//! it materializes such a view whole, every event joined with its transcript,
-//! before the join can probe it. Each of these views defines its other
-//! columns in a `_base` view of one table, which does flatten there. For a
+//! it materializes such a view whole, every event joined with its
+//! transcript, before the join can probe it. Each of these views has a `_base`
+//! view of one table, which does flatten there. For a
 //! statement whose plan materializes one of them, `sql` defines a temporary
-//! view of the same name over the `_base` view that reads the session's
-//! columns through subqueries on `file_id`, and keeps it only when the plan
-//! it gives materializes none of these views, keeps the `transcripts` index
+//! view of the same name over the `_base` view that reads the transcript's
+//! columns through subqueries on `transcript_id`, and keeps it only when the
+//! plan it gives materializes none of these views, keeps the `transcripts` index
 //! searches the original made outside its materializations, and makes no
 //! more whole reads and searches that no equality narrows, such as one for a
 //! range of times, than the original made outside them.
@@ -17,8 +17,8 @@ use anyhow::Result;
 use rusqlite::Connection;
 use std::collections::HashSet;
 
-/// The views that join `transcripts` and have a `_base` view.
-const VIEWS: [&str; 4] = ["events", "canonical_events", "call_outcomes", "requests"];
+/// The views that have a `_base` view.
+const VIEWS: [&str; 4] = ["events", "requests", "commands", "denials"];
 
 const SAVEPOINT: &str = "join_views";
 
@@ -119,7 +119,8 @@ impl Step {
     }
 }
 
-/// The steps that materialize one of `VIEWS`, with the view.
+/// The steps that materialize one of the views that have a `_base` view, with
+/// the view.
 pub fn materialized_views(plan: &[Step]) -> Vec<(&'static str, &Step)> {
     plan.iter()
         .filter_map(|step| {
@@ -187,8 +188,9 @@ fn define(db: &Connection, views: &[&str]) -> Result<()> {
 }
 
 /// `view` with its columns in order: those of `{view}_base` as they are, and
-/// each other one, a column of the row's transcript, by subquery. Every row
-/// has a transcript, so the rows equal those of the join.
+/// each other one, a column of the row's transcript, by subquery. Every row's
+/// event and transcript exist, because the writer inserts them in the same
+/// transaction, so the rows equal those of the join.
 fn definition(db: &Connection, view: &str) -> Result<String> {
     let columns = |name: &str| -> rusqlite::Result<Vec<String>> {
         db.prepare("SELECT name FROM pragma_table_info(?1)")?
@@ -203,7 +205,7 @@ fn definition(db: &Connection, view: &str) -> Result<String> {
                 format!("{view}_row.\"{column}\"")
             } else {
                 format!(
-                    "(SELECT {view}_session.\"{column}\" FROM sessions {view}_session WHERE {view}_session.file_id={view}_row.file_id) AS \"{column}\""
+                    "(SELECT {view}_session.\"{column}\" FROM sessions {view}_session WHERE {view}_session.transcript_id={view}_row.transcript_id) AS \"{column}\""
                 )
             }
         })

@@ -34,12 +34,12 @@ pub const HISTORY: i64 = 100_000;
 
 /// Columns a stored index serves for a join, as an automatic index's key
 /// names them.
-const INDEXED: [&str; 5] = ["id", "file_id", "transcript_id", "ts", "call_event_id"];
+const INDEXED: [&str; 5] = ["id", "event_id", "transcript_id", "ts", "call_event_id"];
 
 /// How to keep a condition on a view's session column while letting its
 /// rows be searched: a row's session columns are those of the `sessions`
-/// row with its `file_id`.
-const SESSION_REWRITE: &str = "a condition on a view's session column, such as `x.session_id = d.session_id`, returns the same rows written on `file_id` as `x.file_id IN (SELECT file_id FROM sessions WHERE session_id = d.session_id)`";
+/// row with its `transcript_id`.
+const SESSION_REWRITE: &str = "a condition on a view's session column, such as `x.session_id = d.session_id`, returns the same rows written on `transcript_id` as `x.transcript_id IN (SELECT transcript_id FROM sessions WHERE session_id = d.session_id)`";
 
 /// The causes the plan and the counters support: those the counters confirm,
 /// then those only the plan suggests, which say "possibly", each a sentence
@@ -60,7 +60,7 @@ pub fn causes(plan: &[Step], work: Work) -> Vec<String> {
             "they match on columns that stored indexes serve, so SQLite indexes a result it built first, such as a materialized view or subquery".to_owned()
         } else {
             format!(
-                "a join on `id`, `file_id`, `ts`, or `call_event_id` uses a stored index; change a join only where the new one pairs the same rows: {SESSION_REWRITE}, and a tool call `c` pairs with its results `r` as `r.call_event_id = c.id`"
+                "a join on `id`, `transcript_id`, `ts`, or `call_event_id` uses a stored index; change a join only where the new one pairs the same rows: {SESSION_REWRITE}, and a tool call `c` pairs with its results `r` as `r.call_event_id = c.id`"
             )
         };
         causes.push(format!(
@@ -72,7 +72,7 @@ pub fn causes(plan: &[Step], work: Work) -> Vec<String> {
     let scans: Vec<&Step> = plan.iter().filter(|step| step.scans_whole()).collect();
     if !scans.is_empty() && work.scanned >= HISTORY {
         causes.push(format!(
-            "it stepped through {} rows of whole scans ({}): bound the scanned relation by an indexed column, such as the question's own `ts` window, `file_id`, or a session's transcripts from `sessions`",
+            "it stepped through {} rows of whole scans ({}): bound the scanned relation by an indexed column, such as the question's own `ts` window, `transcript_id`, or a session's transcripts from `sessions`",
             work.scanned,
             details(&scans)
         ));
@@ -81,7 +81,7 @@ pub fn causes(plan: &[Step], work: Work) -> Vec<String> {
     if let Some((view, _)) = materialized.first() {
         let steps: Vec<&Step> = materialized.iter().map(|(_, step)| *step).collect();
         causes.push(format!(
-            "possibly SQLite building every row of `{view}` with its session ({}) before the join can search it, which a plan shows whether or not it ran. It does so for a view that joins `sessions` on the right side of a `LEFT JOIN` that matches on none of `id`, `file_id`, and `call_event_id`, or under an outer `DISTINCT`. These return the same rows: {SESSION_REWRITE}, and an outer `DISTINCT` applied as `WITH r AS MATERIALIZED (the query without it) SELECT DISTINCT … FROM r`",
+            "possibly SQLite building every row of `{view}` with its session ({}) before the join can search it, which a plan shows whether or not it ran. It does so for `events`, `requests`, `commands`, and `denials` on the right side of a `LEFT JOIN` that matches on none of `id`, `request_id`, `event_id`, `transcript_id`, and `call_event_id`, or under an outer `DISTINCT`. These return the same rows: {SESSION_REWRITE}, and an outer `DISTINCT` applied as `WITH r AS MATERIALIZED (the query without it) SELECT DISTINCT … FROM r`",
             details(&steps)
         ));
     }
@@ -92,7 +92,7 @@ pub fn causes(plan: &[Step], work: Work) -> Vec<String> {
         && work.scanned > 0
     {
         causes.push(format!(
-            "possibly the outermost loop, which reads {} ({}) and then what each of those rows joins: narrow that relation by an indexed column, such as the question's own `ts` window, `file_id`, or `id`",
+            "possibly the outermost loop, which reads {} ({}) and then what each of those rows joins: narrow that relation by an indexed column, such as the question's own `ts` window, `transcript_id`, or `id`",
             step.relation(),
             step.detail
         ));

@@ -1,5 +1,5 @@
-use crate::common::{body, denials, indexed, indexed_files, search_hits};
-use serde_json::Value;
+use crate::common::{body, denials, indexed, indexed_files, parse_one, search_hits, transcript};
+use serde_json::{Value, json};
 use sessidx::adapters::{CLAUDE, CODEX, PI, Transcript};
 use sessidx::{
     model::{Item, SessionKind, State},
@@ -16,7 +16,7 @@ fn native_message_fragments_empty_replies_summary_and_history_dedup() {
     assert_eq!(
         scalar(
             &store,
-            "SELECT count(*) FROM canonical_events WHERE kind='message' AND role='assistant'"
+            "SELECT count(*) FROM events WHERE canonical=1 AND kind='message' AND role='assistant'"
         ),
         1
     );
@@ -30,7 +30,7 @@ fn native_message_fragments_empty_replies_summary_and_history_dedup() {
     assert_eq!(
         scalar(
             &store,
-            "SELECT count(*) FROM canonical_events WHERE kind='message' AND role='user'"
+            "SELECT count(*) FROM events WHERE canonical=1 AND kind='message' AND role='user'"
         ),
         2
     );
@@ -43,7 +43,7 @@ fn native_message_fragments_empty_replies_summary_and_history_dedup() {
     assert_eq!(
         scalar(
             &store,
-            "SELECT count(*) FROM canonical_events WHERE kind='message' AND role='user'"
+            "SELECT count(*) FROM events WHERE canonical=1 AND kind='message' AND role='user'"
         ),
         2
     );
@@ -75,7 +75,7 @@ fn full_text_rows_hold_each_record_text() {
     for filter in [matched, "text LIKE '%visible%'"] {
         assert_eq!(
             rows(&format!(
-                "SELECT line_no, canonical FROM canonical_events WHERE {filter}"
+                "SELECT line_no, canonical FROM events WHERE canonical=1 AND {filter}"
             )),
             [(2, 1)]
         );
@@ -83,7 +83,7 @@ fn full_text_rows_hold_each_record_text() {
 }
 
 #[test]
-fn canonical_events_keep_every_text_of_a_reply_and_drop_copies() {
+fn canonical_rows_keep_every_text_of_a_reply_and_drop_copies() {
     let fragments = include_str!("../fixtures/fragments.jsonl");
     let resumed = format!(
         "{fragments}{}\n",
@@ -93,7 +93,7 @@ fn canonical_events_keep_every_text_of_a_reply_and_drop_copies() {
         indexed_files(&CLAUDE, &[("fragments", fragments), ("resumed", &resumed)]);
     let rows = store
         .db
-        .prepare("SELECT path, line_no, text FROM canonical_events WHERE (kind='message' AND role='assistant') OR kind='tool_result' ORDER BY line_no")
+        .prepare("SELECT path, line_no, text FROM events WHERE canonical=1 AND ((kind='message' AND role='assistant') OR kind='tool_result') ORDER BY line_no")
         .unwrap()
         .query_map([], |r| {
             Ok((
@@ -118,17 +118,6 @@ fn canonical_events_keep_every_text_of_a_reply_and_drop_copies() {
             (false, 11, "copy only".to_owned()),
         ]
     );
-    let columns = |view: &str| {
-        store
-            .db
-            .prepare(&format!("SELECT name FROM pragma_table_info('{view}')"))
-            .unwrap()
-            .query_map([], |r| r.get::<_, String>(0))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap()
-    };
-    assert_eq!(columns("canonical_events"), columns("events"));
 }
 
 #[test]
@@ -150,7 +139,7 @@ fn pi_empty_response_and_explicit_message_model_override() {
     let count: i64 = store
         .db
         .query_row(
-            "SELECT count(*) FROM canonical_events WHERE kind='message' AND model='new-model'",
+            "SELECT count(*) FROM events WHERE canonical=1 AND kind='message' AND model='new-model'",
             [],
             |r| r.get(0),
         )
@@ -238,7 +227,7 @@ fn native_copy_ownership_uses_origin_time_before_filename() {
         store
             .db
             .query_row(
-                "SELECT count(*) FROM canonical_events WHERE session_id='origin'",
+                "SELECT count(*) FROM events WHERE canonical=1 AND session_id='origin'",
                 [],
                 |r| r.get::<_, i64>(0)
             )
@@ -283,7 +272,7 @@ fn inherited_models_change_retrospective_group_counts() {
         let n: i64 = store
             .db
             .query_row(
-                "SELECT count(*) FROM canonical_events WHERE model=? AND kind=? AND role=?",
+                "SELECT count(*) FROM events WHERE canonical=1 AND model=? AND kind=? AND role=?",
                 [model, kind, role],
                 |r| r.get(0),
             )
@@ -342,7 +331,7 @@ fn a_copied_codex_call_counts_once_and_distinct_pi_calls_sharing_a_short_id_do_n
         store
             .db
             .query_row(
-                "SELECT count(*) FROM canonical_events WHERE kind=?",
+                "SELECT count(*) FROM events WHERE canonical=1 AND kind=?",
                 [kind],
                 |r| r.get(0),
             )
@@ -353,7 +342,7 @@ fn a_copied_codex_call_counts_once_and_distinct_pi_calls_sharing_a_short_id_do_n
     assert_eq!(canonical(&pi, "tool_call"), 5);
     let outcomes: Vec<Option<i64>> = pi
         .db
-        .prepare("SELECT ok FROM call_outcomes WHERE path LIKE '%pi-c%' ORDER BY line_no")
+        .prepare("SELECT ok FROM events WHERE kind='tool_call' AND canonical=1 AND path LIKE '%pi-c%' ORDER BY line_no")
         .unwrap()
         .query_map([], |r| r.get(0))
         .unwrap()
@@ -445,4 +434,243 @@ fn a_codex_review_thread_stores_no_quoted_conversation() {
         })
         .collect();
     assert_eq!(empty, [true, true]);
+}
+
+/// The `synthetic` of each message among the items.
+fn synthetics(items: &[Item]) -> Vec<bool> {
+    (items.iter())
+        .filter_map(|item| match item {
+            Item::Message { synthetic, .. } => Some(*synthetic),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A Claude Code `user` record with `fields` beside its content.
+fn claude_user(content: Value, fields: Value) -> Value {
+    let mut record = json!({"type": "user", "uuid": "u",
+        "message": {"role": "user", "content": content}});
+    for (key, value) in fields.as_object().unwrap() {
+        record[key] = value.clone();
+    }
+    record
+}
+
+#[test]
+fn claude_text_is_synthetic_only_where_the_record_shows_it() {
+    let text = |text: &str| json!([{"type": "text", "text": text}]);
+    let wrapped = "<local-command-stdout>invented</local-command-stdout>";
+    let system = json!({"promptSource": "system"});
+    let cases = [
+        (claude_user(json!("invented words"), json!({})), false),
+        (
+            claude_user(json!("<command-name>/invented</command-name>"), json!({})),
+            false,
+        ),
+        (claude_user(json!("invented words"), system.clone()), true),
+        // A person's prompt says so, whatever its text starts with.
+        (
+            claude_user(text(wrapped), json!({"promptSource": "typed"})),
+            false,
+        ),
+        (
+            claude_user(text(wrapped), json!({"promptSource": "queued"})),
+            false,
+        ),
+        (
+            claude_user(text(wrapped), json!({"promptSource": "sdk"})),
+            false,
+        ),
+        (
+            claude_user(
+                text(wrapped),
+                json!({"origin": {"kind": "human"}, "isMeta": true}),
+            ),
+            false,
+        ),
+        (
+            claude_user(json!("invented words"), json!({"origin": {"kind": "peer"}})),
+            true,
+        ),
+        // Two signs.
+        (
+            claude_user(
+                text(wrapped),
+                json!({"promptSource": "system",
+            "origin": {"kind": "task-notification"}}),
+            ),
+            true,
+        ),
+        (
+            claude_user(json!("invented words"), json!({"isMeta": true})),
+            true,
+        ),
+        (
+            claude_user(text("[Request interrupted by user]"), json!({})),
+            true,
+        ),
+        (claude_user(text(wrapped), json!({})), true),
+        (
+            claude_user(json!("<local-command-stderr>invented"), json!({})),
+            true,
+        ),
+        (claude_user(json!("<bash-stdout>invented"), json!({})), true),
+        (
+            claude_user(json!("<task-notification>invented"), json!({})),
+            true,
+        ),
+        (
+            claude_user(
+                json!("Another Claude session sent a message: invented"),
+                json!({}),
+            ),
+            true,
+        ),
+        (
+            claude_user(
+                json!("<teammate-message teammate_id=\"a\">invented"),
+                json!({}),
+            ),
+            true,
+        ),
+        (
+            claude_user(json!("Base directory for this skill: /invented"), json!({})),
+            true,
+        ),
+        (claude_user(json!("Tool loaded."), json!({})), true),
+        (
+            claude_user(json!("Tool loaded. invented words"), json!({})),
+            false,
+        ),
+        // A person's own words follow the wrapper.
+        (
+            claude_user(
+                json!([{"type": "text", "text": wrapped},
+            {"type": "text", "text": "invented words"}]),
+                json!({}),
+            ),
+            false,
+        ),
+        (
+            json!({"type": "assistant", "uuid": "a", "isMeta": true,
+            "message": {"role": "assistant", "content": text(wrapped)}}),
+            false,
+        ),
+        // A queued prompt.
+        (
+            json!({"type": "attachment", "uuid": "q", "isMeta": true, "attachment":
+            {"type": "queued_command", "commandMode": "prompt", "prompt": wrapped}}),
+            false,
+        ),
+    ];
+    for (record, synthetic) in cases {
+        assert_eq!(
+            synthetics(&parse_one(&CLAUDE, &record)),
+            [synthetic],
+            "{record}"
+        );
+    }
+}
+
+/// Only a subagent's first user-role message can be the task it was given.
+#[test]
+fn claude_task_of_a_subagent_is_not_synthetic() {
+    for task in [
+        "<teammate-message teammate_id=\"a\">invented",
+        "Base directory for this skill: /i",
+    ] {
+        let record = claude_user(
+            json!(task),
+            json!({"agentId": "agent", "isSidechain": true}),
+        );
+        let mut reader = transcript(&CLAUDE);
+        assert_eq!(synthetics(&reader.parse(&record).1), [false], "{task}");
+        let saved = reader.save().unwrap();
+        let mut resumed = Transcript::resume(&CLAUDE, &saved).unwrap();
+        assert_eq!(synthetics(&resumed.parse(&record).1), [true], "{task}");
+    }
+}
+
+/// A Codex user-role message with the kinds Codex names for its items.
+fn codex_user(texts: &[&str], kinds: Value) -> Value {
+    let content: Vec<Value> = (texts.iter())
+        .map(|text| json!({"type": "input_text", "text": text}))
+        .collect();
+    json!({"type": "response_item", "payload": {"type": "message", "role": "user",
+        "content": content,
+        "internal_chat_message_metadata_passthrough": {"content_item_kinds": kinds}}})
+}
+
+#[test]
+fn codex_text_is_synthetic_by_its_kinds_else_by_every_item() {
+    let wrapped = "<environment_context>invented</environment_context>";
+    let mut developer = codex_user(&[wrapped], json!([]));
+    developer["payload"]["role"] = json!("developer");
+    let mut cases = vec![
+        // Two signs.
+        (codex_user(&[wrapped], json!(["environment_context"])), true),
+        (
+            codex_user(&["invented words"], json!(["invented.kind"])),
+            true,
+        ),
+        (codex_user(&[wrapped], json!(["user.text"])), false),
+        (
+            codex_user(
+                &[wrapped, "invented words"],
+                json!(["invented.kind", "user.text"]),
+            ),
+            false,
+        ),
+        (codex_user(&[wrapped], json!(["unknown"])), true),
+        (codex_user(&["invented words"], json!(["unknown"])), false),
+        // A person's own words follow the wrapper.
+        (codex_user(&[wrapped, "invented words"], Value::Null), false),
+        (codex_user(&["<heartbeat>invented"], Value::Null), false),
+        (developer, false),
+    ];
+    for wrapper in [
+        "# AGENTS.md instructions",
+        "<environment_context>",
+        "<skill>",
+        "<recommended_plugins>",
+        "<subagent_notification>",
+        "<codex_internal_context",
+        "<turn_aborted>",
+        "<goal_context>",
+    ] {
+        cases.push((
+            codex_user(&[&format!("{wrapper} invented")], Value::Null),
+            true,
+        ));
+    }
+    for (record, synthetic) in cases {
+        assert_eq!(
+            synthetics(&parse_one(&CODEX, &record)),
+            [synthetic],
+            "{record}"
+        );
+    }
+}
+
+/// Codex's own program writes what its reviewer is asked, whatever the kinds
+/// say, and also where the quoted text is not stored.
+#[test]
+fn codex_review_thread_requests_are_synthetic() {
+    let mut reader = transcript(&CODEX);
+    reader.parse(&json!({"type": "session_meta", "payload":
+        {"id": "review", "source": {"subagent": {"other": "guardian"}}}}));
+    for record in [
+        codex_user(&["invented words"], json!(["user.text"])),
+        codex_user(&["", ">>> TRANSCRIPT START\n"], Value::Null),
+    ] {
+        assert_eq!(synthetics(&reader.parse(&record).1), [true], "{record}");
+    }
+    // One that only continues the open quotation is stored without text.
+    let record = codex_user(&["invented quoted line"], Value::Null);
+    let (_, items) = reader.parse(&record);
+    assert!(
+        matches!(&items[..], [Item::Message { text, .. }] if text.is_empty()),
+        "{items:?}"
+    );
+    assert_eq!(synthetics(&items), [true]);
 }

@@ -79,9 +79,9 @@ pub struct Session {
     pub agent: String,
     pub session_id: String,
     pub session_kind: String,
-    pub parent_id: Option<String>,
+    pub parent_session_id: Option<String>,
     pub path: String,
-    pub cwd: String,
+    pub cwd: Option<String>,
     pub started_at: Option<String>,
     pub matched_hits: usize,
     #[serde(serialize_with = "ranked_hits")]
@@ -216,7 +216,7 @@ fn rank(
           ) AS n FROM matches m JOIN heads h USING(transcript_id)
         )
         SELECT {COLUMNS},h.n,(SELECT count(*) FROM all_heads),
-          s.session_kind,s.parent_session_id,coalesce(s.cwd,''),s.started_at
+          s.session_kind,s.parent_session_id,s.cwd,s.started_at
         FROM ranked r CROSS JOIN event_rows e ON e.id=r.id CROSS JOIN transcripts s ON s.id=e.transcript_id
         JOIN heads h ON h.transcript_id=e.transcript_id
         WHERE r.n<=3 ORDER BY h.score,h.ts DESC,h.transcript_id,r.n"
@@ -235,7 +235,7 @@ fn rank(
                 agent: hit.agent.clone(),
                 session_id: hit.session_id.clone(),
                 session_kind: r.get(12)?,
-                parent_id: r.get(13)?,
+                parent_session_id: r.get(13)?,
                 path: hit.path.clone(),
                 cwd: r.get(14)?,
                 started_at: r.get(15)?,
