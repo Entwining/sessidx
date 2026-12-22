@@ -701,3 +701,21 @@ fn marker_and_legacy_denial_rows_reach_the_sql_table() {
         ]
     );
 }
+
+/// Each record states the channel Codex's words give, or none where the same
+/// words are not Codex refusing this call.
+#[test]
+fn codex_says_itself_that_it_did_not_run_a_call() {
+    let cases: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/codex-rejections.json")).unwrap();
+    for case in cases.as_array().unwrap() {
+        let record = serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":case["output"]}});
+        let event = parse_one(&CODEX, &record).remove(0);
+        let sources: Vec<_> = event.denials.iter().map(|d| d.source).collect();
+        let expected: Vec<_> = case["source"].as_str().into_iter().collect();
+        assert_eq!(sources, expected, "{case}");
+        if !expected.is_empty() {
+            assert_eq!(event.ok, Some(false), "{case}");
+        }
+    }
+}
