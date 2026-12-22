@@ -39,6 +39,8 @@ pub struct Observed {
     pub presence: Presence,
     /// The index holds rows read under this root.
     pub held: bool,
+    /// What its listing says all of the newest sessions lack.
+    pub sign: Option<&'static str>,
 }
 
 /// What a command asked, which decides the sources its answer names.
@@ -267,19 +269,24 @@ pub fn changed(
         let RootKind::Agent(adapter) = seen.root.source else {
             continue;
         };
-        if !asked.about(seen.root.source)
-            || !matches!(seen.presence, Presence::Present)
-            || !looked.insert(adapter.name)
-        {
+        if !asked.about(seen.root.source) || !matches!(seen.presence, Presence::Present) {
             continue;
         }
-        if let Some(sign) = sign(db, adapter.name)? {
+        let first = looked.insert(adapter.name);
+        // The index holds nothing of a session whose log was not found.
+        let found = match seen.sign {
+            Some(lacks) => Some((lacks, "what they hold is not searched")),
+            None if first => sign(db, adapter.name)?
+                .map(|lacks| (lacks, "`grep` and `show` still read the records")),
+            None => None,
+        };
+        if let Some((lacks, then)) = found {
             named.push(Trouble {
                 source: adapter.name,
                 path: seen.root.path.display().to_string(),
                 status: Status::Changed,
                 reason: format!(
-                    "the newest five sessions of {product} have {sign}, so {product} may write a form this version of Sessidx does not know. Look for a newer Sessidx; `grep` and `show` still read the records",
+                    "the newest five sessions of {product} have {lacks}, so {product} may write a form this version of Sessidx does not know. Look for a newer Sessidx; {then}",
                     product = adapter.product
                 ),
             });

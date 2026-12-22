@@ -1,6 +1,6 @@
 # Sessidx
 
-Search, query, and count your Claude Code, Codex, and Pi history in one local SQLite index. Use it from your shell or let your agent look up earlier work.
+Search, query, and count your Claude Code, Codex, Pi, and Antigravity CLI history in one local SQLite index. Use it from your shell or let your agent look up earlier work.
 
 ## Find the discussion behind a commit
 

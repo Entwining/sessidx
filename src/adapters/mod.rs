@@ -1,3 +1,4 @@
+mod agy;
 mod claude;
 mod codex;
 mod pi;
@@ -12,9 +13,15 @@ use clap::builder::{OsStringValueParser, TypedValueParser};
 use jiff::Timestamp;
 use serde::{Serialize, Serializer, de::DeserializeOwned};
 use serde_json::Value;
-use std::path::Path;
+use std::{
+    ffi::OsStr,
+    fs::Metadata,
+    io,
+    path::{Path, PathBuf},
+};
 
 pub use crate::model::Item;
+pub use agy::AGY;
 pub use claude::{CLAUDE, WORDING as CLAUDE_WORDING};
 pub use codex::CODEX;
 pub(crate) use codex::{reject, rejection};
@@ -29,6 +36,7 @@ pub const ADAPTERS: &[&Adapter] = &[
     &claude::CLAUDE,
     &codex::CODEX,
     &pi::PI,
+    &agy::AGY,
 ];
 
 /// What the core knows about one agent.
@@ -47,8 +55,10 @@ pub struct Adapter {
     pub version: i64,
     /// The default session directories, below the home directory.
     pub roots: &'static [&'static str],
-    /// Whether a file under a root is not a session.
-    pub not_session: fn(&Path) -> bool,
+    /// The ID of a log's session before any record states one.
+    pub session: fn(&Path) -> Option<&OsStr>,
+    /// How its sessions are found below a root.
+    pub find: Find,
     /// How a line becomes a JSON value.
     pub record: fn(&[u8]) -> serde_json::Result<Value>,
     /// A reader of one transcript, with the memory an earlier one saved.
@@ -60,6 +70,24 @@ pub struct Adapter {
     /// The public relations and `relation.column`s it never fills; a final `*`
     /// stands for the rest of a name. Rule: docs/formats.md `not_recorded`.
     pub not_recorded: &'static [&'static str],
+}
+
+/// How the sessions of an agent are found below a root.
+#[derive(Debug)]
+pub enum Find {
+    /// Every log below the root but those named here.
+    Walk { not_session: fn(&Path) -> bool },
+    /// The sessions the agent itself lists. An error leaves the root unchecked.
+    List(fn(&Path) -> io::Result<Listing>),
+}
+
+/// What a [`Find::List`] saw of one root.
+#[derive(Debug, Default)]
+pub struct Listing {
+    pub logs: Vec<(PathBuf, Metadata)>,
+    /// What all of the newest sessions lack, when that says the agent's program
+    /// writes a form its adapter does not know.
+    pub sign: Option<&'static str>,
 }
 
 /// The input field that states a shell tool's command.

@@ -488,7 +488,11 @@ fn index_log(
     let mut transcript = Transcript::new(
         adapter,
         State {
-            session_id: Label::new(&path.file_stem().unwrap_or_default().to_string_lossy()),
+            session_id: Label::new(
+                &(adapter.session)(path)
+                    .unwrap_or_default()
+                    .to_string_lossy(),
+            ),
             ..State::default()
         },
     );

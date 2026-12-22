@@ -1,6 +1,6 @@
 use crate::common::three_agents;
 use crate::common::{indexed, indexed_files, serial, sessidx, snapshot, stream};
-use sessidx::adapters::Adapter;
+use sessidx::adapters::{Adapter, Find};
 use sessidx::adapters::{CLAUDE, CODEX, PI};
 use sessidx::discovery::{Presence, RootKind};
 use sessidx::sources::Status;
@@ -784,11 +784,13 @@ fn a_log_is_gone_only_when_two_walks_do_not_list_it() {
     static MOVES: Mutex<Vec<[PathBuf; 2]>> = Mutex::new(Vec::new());
     // A walk comes to its one file between the roots before and after it.
     static BETWEEN: Adapter = Adapter {
-        not_session: |_| {
-            if let Some([from, to]) = MOVES.lock().unwrap().pop() {
-                fs::rename(from, to).unwrap();
-            }
-            true
+        find: Find::Walk {
+            not_session: |_| {
+                if let Some([from, to]) = MOVES.lock().unwrap().pop() {
+                    fs::rename(from, to).unwrap();
+                }
+                true
+            },
         },
         ..CLAUDE
     };

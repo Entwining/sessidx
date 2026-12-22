@@ -1,0 +1,3 @@
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-10-01T00:00:00Z","content":"<USER_REQUEST>\nsynthetic start\n<truncated 9 bytes>\n\nNOTE: synthetic notice"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-10-01T00:00:01Z","model":"synthetic-model","content":"synthetic reply"}
+{"step_index":2,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","created_at":"2026-10-01T00:00:02Z","error_code":503,"error":"API error (attempt 1): synthetic overload"}

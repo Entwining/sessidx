@@ -1,4 +1,4 @@
-use super::{Adapter, CommandField, Records};
+use super::{Adapter, CommandField, Find, Records};
 use crate::{
     model::{Denial, Item, Outcome, Pass, Route, SessionKind, State, Trigger, Usage},
     normalize::{arguments, hash, label, message_text, native_id, record_id},
@@ -19,7 +19,10 @@ pub const CLAUDE: Adapter = Adapter {
     level: "full",
     version: VERSION,
     roots: &[".claude/projects"],
-    not_session: workflow_journal,
+    session: std::path::Path::file_stem,
+    find: Find::Walk {
+        not_session: workflow_journal,
+    },
     record: crate::normalize::record_without_opaque_blocks,
     reader: super::reader::<Memory>,
     shells: &[

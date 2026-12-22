@@ -1,7 +1,7 @@
-use crate::adapters::{ADAPTERS, Adapter};
+use crate::adapters::{ADAPTERS, Adapter, Find, Listing};
 use anyhow::Result;
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -87,6 +87,8 @@ pub struct Discovered {
     pub files: Vec<DiscoveredFile>,
     /// Whether each root exists, in the order of the roots.
     pub presence: Vec<Presence>,
+    /// The [`crate::adapters::Listing::sign`] of each root that was listed.
+    pub signs: Vec<Option<&'static str>>,
 }
 
 /// Whether a root exists and can be read. Only a lookup that finds nothing makes a root
@@ -121,6 +123,7 @@ pub fn files(roots: &[Root]) -> Result<Discovered> {
     let mut subdirs = Vec::new();
     let mut failed = Vec::new();
     let mut presence = presence(roots);
+    let mut signs = vec![None; roots.len()];
     // Read only top-level entries on the main thread; expand a root one level
     // further only when it has very few top-level subdirectories (such as
     // Codex's year-sharded tree), so flat project trees parallelize at once.
@@ -141,6 +144,13 @@ pub fn files(roots: &[Root]) -> Result<Discovered> {
             });
             continue;
         };
+        if let Find::List(list) = agent.find {
+            match listed(root_order, root.source, list(&root.path), &mut files) {
+                Ok(sign) => signs[root_order] = sign,
+                Err(e) => failed.push((root_order, e.to_string())),
+            }
+            continue;
+        }
         let mut root_dirs = Vec::new();
         seed_dir(
             root_order,
@@ -212,7 +222,30 @@ pub fn files(roots: &[Root]) -> Result<Discovered> {
     });
     // A rollout caught between its plain and compressed forms is one session.
     files.dedup_by(|a, b| a.path == b.path);
-    Ok(Discovered { files, presence })
+    Ok(Discovered {
+        files,
+        presence,
+        signs,
+    })
+}
+
+/// Takes in what an agent's own list of one root's sessions holds, and returns
+/// its sign.
+fn listed(
+    root_order: usize,
+    source: RootKind,
+    listing: io::Result<Listing>,
+    files: &mut Vec<DiscoveredFile>,
+) -> io::Result<Option<&'static str>> {
+    let Listing { logs, sign } = listing?;
+    files.extend(logs.into_iter().map(|(path, meta)| DiscoveredFile {
+        source,
+        path,
+        plain_on_disk: true,
+        meta: Some(meta),
+        root_order,
+    }));
+    Ok(sign)
 }
 
 fn seed_dir(
@@ -305,7 +338,8 @@ fn push_if_session(
     metadata: impl FnOnce() -> Option<fs::Metadata>,
     files: &mut Vec<DiscoveredFile>,
 ) {
-    if !(agent.not_session)(disk_path)
+    if let Find::Walk { not_session } = agent.find
+        && !not_session(disk_path)
         && let Some(plain) = crate::source::plain_path(disk_path)
     {
         let plain_on_disk = plain == disk_path;

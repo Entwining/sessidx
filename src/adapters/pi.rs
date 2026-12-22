@@ -1,4 +1,4 @@
-use super::{Adapter, CommandField, Records};
+use super::{Adapter, CommandField, Find, Records};
 use crate::{
     model::{Item, Outcome, Route, SessionKind, State, Trigger, Usage},
     normalize::{
@@ -20,7 +20,10 @@ pub const PI: Adapter = Adapter {
     level: "full",
     version: VERSION,
     roots: &[".pi/agent/sessions"],
-    not_session: |_| false,
+    session: std::path::Path::file_stem,
+    find: Find::Walk {
+        not_session: |_| false,
+    },
     record: crate::normalize::record_without_opaque_blocks,
     reader: super::reader::<Memory>,
     shells: &[("bash", CommandField::Line("command"))],
