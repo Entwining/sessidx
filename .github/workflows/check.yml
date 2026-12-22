@@ -51,7 +51,7 @@ jobs:
             echo "PARSER_VERSION in src/store.rs is lower than at $release" >&2
             exit 1
           fi
-          if { changed src/adapters/mod.rs src/code_mode.rs src/model.rs src/normalize.rs src/outcomes.rs src/redaction.rs src/shell.rs src/source.rs \
+          if { changed src/adapters/mod.rs src/code_mode.rs src/model.rs src/normalize.rs src/outcomes.rs src/redaction.rs src/shell.rs src/source.rs src/store/rows.rs \
             || test "$old_brush" != "$new_brush"; } \
             && test "$new_parser" -le "$old_parser"; then
             echo "Shared parser sources or Brush changed since $release; raise PARSER_VERSION in src/store.rs" >&2

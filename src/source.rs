@@ -85,14 +85,15 @@ impl Source {
     /// Decoded bytes from `offset`. A plain file is bounded to the length seen at
     /// open because its writer may still be appending; a compressed file is not
     /// written again, so it is read to its end, across any number of frames.
-    pub fn records_from(mut self, offset: u64) -> io::Result<Box<dyn BufRead>> {
+    pub fn records_from(&self, offset: u64) -> io::Result<Box<dyn BufRead + '_>> {
+        let mut file = &self.file;
         if !self.compressed {
-            self.file.seek(SeekFrom::Start(offset))?;
+            file.seek(SeekFrom::Start(offset))?;
             let len = self.meta.len() - offset;
-            return Ok(Box::new(BufReader::new(self.file.take(len))));
+            return Ok(Box::new(BufReader::new(file.take(len))));
         }
-        self.file.seek(SeekFrom::Start(0))?;
-        let mut decoded = BufReader::new(zstd::stream::read::Decoder::new(self.file)?);
+        file.seek(SeekFrom::Start(0))?;
+        let mut decoded = BufReader::new(zstd::stream::read::Decoder::new(file)?);
         skip(&mut decoded, offset)?;
         Ok(Box::new(decoded))
     }

@@ -5,6 +5,7 @@ use sessidx::discovery::RootKind;
 use sessidx::{discovery::Root, store::Store};
 use std::{
     fs,
+    io::Write,
     path::Path,
     sync::{
         Arc,
@@ -89,6 +90,15 @@ fn typed_commands_are_read_from_a_shell_log_and_replaced_with_it() {
     fs::write(&log, "2026-12-04\tvim\t\t0\t~\n").unwrap();
     store.refresh(&roots, false, None).unwrap();
     assert_eq!(rows(&store), ["1|2026-12-04|vim|NULL|0|~"]);
+
+    // The shell appends each command, and only the new line is read.
+    let mut file = fs::File::options().append(true).open(&log).unwrap();
+    file.write_all(b"2026-12-05\tls\t\t0\t~\n").unwrap();
+    assert_eq!(store.refresh(&roots, false, None).unwrap().records, 1);
+    assert_eq!(
+        rows(&store),
+        ["1|2026-12-04|vim|NULL|0|~", "2|2026-12-05|ls|NULL|0|~"]
+    );
 }
 
 #[test]
@@ -125,7 +135,7 @@ fn a_deleted_or_moved_shell_log_counts_as_a_clean_index_of_the_roots_given() {
             shell,
             &[
                 "sql",
-                "SELECT day, command, subcommand, exit_code, dir FROM typed_commands ORDER BY file_id, line_no",
+                "SELECT day, command, subcommand, exit_code, dir FROM typed_commands ORDER BY line_no",
             ],
             exit,
         );
@@ -219,8 +229,8 @@ fn the_documented_window_query_reads_its_days_not_the_whole_log() {
     }];
     store.refresh(&roots, false, None).unwrap();
     // Years of earlier commands and one typed today.
-    store.db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<200000) INSERT INTO typed_commands(file_id,line_no,day,command,subcommand,exit_code,dir) SELECT f.id,n.i+1,date('2020-01-01',(n.i%2000)||' days'),'git','push',1,'~' FROM n JOIN files f;
-     INSERT INTO typed_commands(file_id,line_no,day,command,subcommand,exit_code,dir) SELECT id,300000,date('now'),'git','status',0,'~' FROM files;
+    store.db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<200000) INSERT INTO typed_rows(file_id,line_no,day,command,subcommand,exit_code,dir) SELECT f.id,n.i+1,date('2020-01-01',(n.i%2000)||' days'),'git','push',1,'~' FROM n JOIN files f;
+     INSERT INTO typed_rows(file_id,line_no,day,command,subcommand,exit_code,dir) SELECT id,300000,date('now'),'git','status',0,'~' FROM files;
      ANALYZE;").unwrap();
     let query = include_str!("../../docs/cli.md")
         .lines()

@@ -89,7 +89,7 @@ pub struct Session {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cut: Vec<Cut>,
     #[serde(skip)]
-    pub file_id: i64,
+    pub transcript_id: i64,
 }
 
 /// Writes each hit without the agent, session ID, and path its session
@@ -201,48 +201,48 @@ fn rank(
     // `search_hit_lookup`.
     let sql = format!(
         "WITH matches AS MATERIALIZED (
-          SELECT e.file_id,e.id,e.ts,bm25(fts) AS score
-          FROM event_rows e JOIN sessions s ON s.file_id=e.file_id
+          SELECT e.transcript_id,e.id,e.ts,bm25(fts) AS score
+          FROM event_rows e JOIN transcripts s ON s.id=e.transcript_id
           JOIN fts ON fts.rowid=e.id WHERE {clause} AND fts MATCH ?
             AND NOT {IN_FLIGHT_LOOKUP}
         ), all_heads AS MATERIALIZED (
-          SELECT file_id,min(score) AS score,max(ts) AS ts,count(*) AS n
-          FROM matches GROUP BY file_id
+          SELECT transcript_id,min(score) AS score,max(ts) AS ts,count(*) AS n
+          FROM matches GROUP BY transcript_id
         ), heads AS MATERIALIZED (
-          SELECT * FROM all_heads ORDER BY score,ts DESC,file_id LIMIT ?
+          SELECT * FROM all_heads ORDER BY score,ts DESC,transcript_id LIMIT ?
         ), ranked AS (
           SELECT m.id,row_number() OVER (
-            PARTITION BY m.file_id ORDER BY m.score,m.ts DESC,m.id DESC
-          ) AS n FROM matches m JOIN heads h USING(file_id)
+            PARTITION BY m.transcript_id ORDER BY m.score,m.ts DESC,m.id DESC
+          ) AS n FROM matches m JOIN heads h USING(transcript_id)
         )
         SELECT {COLUMNS},h.n,(SELECT count(*) FROM all_heads),
-          s.session_kind,s.parent_id,s.cwd,s.started_at
-        FROM ranked r CROSS JOIN event_rows e ON e.id=r.id CROSS JOIN sessions s ON s.file_id=e.file_id
-        JOIN heads h ON h.file_id=e.file_id
-        WHERE r.n<=3 ORDER BY h.score,h.ts DESC,h.file_id,r.n"
+          s.session_kind,s.parent_session_id,coalesce(s.cwd,''),s.started_at
+        FROM ranked r CROSS JOIN event_rows e ON e.id=r.id CROSS JOIN transcripts s ON s.id=e.transcript_id
+        JOIN heads h ON h.transcript_id=e.transcript_id
+        WHERE r.n<=3 ORDER BY h.score,h.ts DESC,h.transcript_id,r.n"
     );
     let mut stmt = db.prepare(&sql)?;
     let mut matched_sessions = 0;
     let mut sessions: Vec<Session> = Vec::new();
     let mut rows = stmt.query(params_from_iter(args))?;
     while let Some(r) = rows.next()? {
-        matched_sessions = r.get(13)?;
+        matched_sessions = r.get(11)?;
         let hit = hit(r)?;
-        let file_id = hit.position.0;
+        let transcript_id = hit.position.0;
         match sessions.last_mut() {
-            Some(s) if s.file_id == file_id => s.hits.push(hit),
+            Some(s) if s.transcript_id == transcript_id => s.hits.push(hit),
             _ => sessions.push(Session {
                 agent: hit.agent.clone(),
                 session_id: hit.session_id.clone(),
-                session_kind: r.get(14)?,
-                parent_id: r.get(15)?,
+                session_kind: r.get(12)?,
+                parent_id: r.get(13)?,
                 path: hit.path.clone(),
-                cwd: r.get(16)?,
-                started_at: r.get(17)?,
-                matched_hits: r.get(12)?,
+                cwd: r.get(14)?,
+                started_at: r.get(15)?,
+                matched_hits: r.get(10)?,
                 hits: vec![hit],
                 cut: Vec::new(),
-                file_id,
+                transcript_id,
             }),
         }
     }
@@ -281,8 +281,8 @@ fn filtered_out(db: &Connection, query: &str, filters: &Filters) -> Result<Optio
     let mut args: Vec<Value> = conditions.iter().flat_map(|c| c.args.clone()).collect();
     args.push(Value::Text(fts_query(query)?));
     let mut stmt = db.prepare(&format!(
-        "SELECT DISTINCT e.file_id,{failed}
-        FROM event_rows e JOIN sessions s ON s.file_id=e.file_id
+        "SELECT DISTINCT e.transcript_id,{failed}
+        FROM event_rows e JOIN transcripts s ON s.id=e.transcript_id
         JOIN fts ON fts.rowid=e.id WHERE fts MATCH ?
           AND NOT {IN_FLIGHT_LOOKUP}"
     ))?;

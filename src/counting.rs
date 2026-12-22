@@ -1,7 +1,7 @@
 use crate::{
     join_views,
     model::name,
-    query::{Filters, fts_query, session_file, with_deadline},
+    query::{Filters, fts_query, session_transcript, with_deadline},
     sql_timeout,
     store::{DAILY_COUNTS, PROGRAM_COUNTS, Rollup},
 };
@@ -144,7 +144,7 @@ pub fn count(
                 }
             }
             parts.push(format!(
-                "SELECT file_id,day,role,model,{columns} FROM {} WHERE {}",
+                "SELECT transcript_id,day,role,model,{columns} FROM {} WHERE {}",
                 rollup.table,
                 days.join(" AND ")
             ));
@@ -163,7 +163,7 @@ pub fn count(
                 }
             }
             parts.push(format!(
-                "SELECT file_id,day,role,model,{columns} FROM ({})",
+                "SELECT transcript_id,day,role,model,{columns} FROM ({})",
                 rollup.grouped(&selection.join(" AND "))
             ));
         }
@@ -185,7 +185,7 @@ pub fn count(
         });
     }
     let from = format!(
-        "({}) x JOIN sessions s ON s.file_id=x.file_id WHERE {}",
+        "({}) x JOIN transcripts s ON s.id=x.transcript_id WHERE {}",
         parts.join(" UNION ALL "),
         conditions.join(" AND ")
     );
@@ -330,7 +330,7 @@ fn count_records(
             let source = format!(
                 "SELECT file_id,substr(ts,1,10) AS day,model,kind IS NULL AS requests,1 AS passes,{} FROM request_passes e WHERE {window}
                  UNION ALL SELECT file_id,substr(ts,1,10),model,1,0,{nulls} FROM requests e WHERE {window}
-                  AND EXISTS(SELECT 1 FROM usage_passes p WHERE p.event_id=e.id)",
+                  AND EXISTS(SELECT 1 FROM pass_rows p WHERE p.request_id=e.id)",
                 tokens.join(",")
             );
             let mut fields = vec![
@@ -374,12 +374,11 @@ fn count_records(
     args.extend(session_args);
     // The records drive the join: joined freely, SQLite indexed the whole
     // union to probe it per session. Rule: docs/formats.md `usage_count_work`.
-    let from =
-        format!("({source}) x CROSS JOIN sessions s ON s.file_id=x.file_id WHERE {sessions}");
+    let from = format!("({source}) x CROSS JOIN transcripts s ON s.id=x.file_id WHERE {sessions}");
     grouped(db, metric, by, None, &fields, &from, args)
 }
 
-/// One record per group of the rows `x` and their sessions `s` that `from`
+/// One record per group of the rows `x` and their transcripts `s` that `from`
 /// selects, with each field summed over the group.
 fn grouped<F: AsRef<str>, S: AsRef<str>>(
     db: &Connection,
@@ -450,9 +449,9 @@ pub fn doctor(db: &Connection) -> Result<Json> {
     let scalar = |sql: &str| -> Result<i64> { Ok(db.query_row(sql, [], |r| r.get(0))?) };
     Ok(json!({
         "files": scalar("SELECT count(*) FROM files")?,
-        "incomplete_files": scalar("SELECT count(*) FROM files WHERE index_status!='ready'")?,
-        "parse_errors": scalar("SELECT coalesce(sum(parse_errors),0) FROM files")?,
-        "records": scalar("SELECT coalesce(sum(lines_indexed),0) FROM files")?,
+        "incomplete_files": scalar("SELECT count(*) FROM files WHERE status!='ready'")?,
+        "parse_errors": scalar("SELECT coalesce(sum(parse_errors),0)+(SELECT coalesce(sum(parse_errors),0) FROM transcripts) FROM files")?,
+        "records": scalar("SELECT coalesce(sum(records_indexed),0) FROM files")?,
         "sessions": scalar("SELECT count(*) FROM sessions")?,
         "sessions_with_unknown_kind": scalar("SELECT count(*) FROM sessions WHERE session_kind='unknown'")?,
         "events": scalar("SELECT coalesce(sum(events),0) FROM daily_counts")?,
@@ -505,7 +504,7 @@ pub fn sql(db: &mut Connection, sql: &str, bind_session: Option<&str>) -> Result
         );
         let file = match (bind_session, stmt.parameter_count(), stmt.parameter_name(1)) {
             (None, 0, _) => None,
-            (Some(selector), 1, Some(":file_id")) => Some(session_file(db, selector)?),
+            (Some(selector), 1, Some(":file_id")) => Some(session_transcript(db, selector)?),
             _ => anyhow::bail!(
                 "use --bind-session ID with WHERE file_id = :file_id or omit both. No other SQL parameters are supported"
             ),

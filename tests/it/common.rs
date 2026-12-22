@@ -2,9 +2,10 @@ use serde_json::{Value, json};
 use sessidx::adapters::{Adapter, CLAUDE, CLAUDE_WORDING, CODEX, PI, PI_WORDING, Transcript};
 use sessidx::discovery::RootKind;
 use sessidx::outcomes;
+use sessidx::shell::Site;
 use sessidx::{
     discovery::Root,
-    model::{Event, State},
+    model::{Denial, Item, Outcome, State},
     query::{self, Filters},
     store::Store,
 };
@@ -210,22 +211,50 @@ pub fn search_hits(
     )
 }
 
+/// Everything the index holds, by path and line instead of row ID, so that a
+/// refreshed index can be compared with one built anew. Left out are what a
+/// `files` row knows of the file itself and `index_changes`.
 pub fn snapshot(store: &Store) -> Vec<String> {
-    // `sql` reads an event's session columns by `file_id` where it swaps the
-    // join views (docs/formats.md `sql_join_views`), which equals the join
-    // only while every event and request row has its transcript's session.
-    let without_session: i64 = store
+    const EVENT: &str = "event_rows e JOIN transcripts t ON t.id=e.transcript_id";
+    let of_event = |table: &str| format!("{table} x JOIN {EVENT} WHERE e.id=x.event_id");
+    let of_record = |table: &str| format!("{table} x JOIN transcripts t ON t.id=x.transcript_id");
+    let usage = "x.uncached_input_tokens,x.cache_read_tokens,x.cache_write_tokens,x.cache_write_5m_tokens,x.cache_write_1h_tokens,x.output_tokens";
+    store
         .db
-        .query_row(
-            "SELECT (SELECT count(*) FROM event_rows WHERE file_id NOT IN (SELECT file_id FROM sessions))
-             + (SELECT count(*) FROM usage_rows WHERE file_id NOT IN (SELECT file_id FROM sessions))",
-            [],
-            |r| r.get(0),
+        .execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS temp.words USING fts5vocab(main,fts,instance)",
         )
         .unwrap();
-    assert_eq!(without_session, 0);
-    store.db.prepare("SELECT session_id,line_no,byte_off,byte_len,ordinal,role,kind,coalesce(model,''),coalesce(text,''),ok_source FROM events ORDER BY line_no,ordinal").unwrap()
-        .query_map([], |r| { Ok((0..10).map(|i| match r.get_ref(i).unwrap() { rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(), rusqlite::types::ValueRef::Integer(n) => n.to_string(), _ => String::new() }).collect::<Vec<_>>().join("|")) }).unwrap().map(Result::unwrap).collect()
+    [
+        ("path,source,bytes_indexed,records_indexed,parse_errors,status,reason,state_json".to_owned(), "files".to_owned()),
+        ("path,agent,session_id,parent_session_id,session_kind,cwd,started_at,min_ts,max_ts,parse_errors".into(), "transcripts".into()),
+        ("t.path,x.line_no,x.ts_ms,x.byte_off,x.byte_len,hex(x.digest)".into(), of_record("records")),
+        ("t.path,e.line_no,e.ordinal,e.ts,e.role,e.synthetic,e.kind,e.model,e.tool,hex(e.native_id),hex(e.call_id),e.ok,e.ok_source,e.exit_code,e.canonical,(SELECT json_array(ct.path,c.line_no,c.ordinal) FROM event_rows c JOIN transcripts ct ON ct.id=c.transcript_id WHERE c.id=e.call_event_id)".into(), EVENT.into()),
+        ("t.path,e.line_no,e.ordinal,x.text,x.truncated".into(), of_event("event_texts")),
+        ("t.path,e.line_no,e.ordinal,x.term,x.\"offset\"".into(), format!("temp.words x JOIN {EVENT} WHERE e.id=x.doc")),
+        ("t.path,e.line_no,e.ordinal,x.site,x.program,x.argv_json,x.parsed".into(), of_event("command_rows")),
+        ("t.path,e.line_no,e.ordinal,x.source,x.class,x.producer,x.reason_id".into(), of_event("denial_rows")),
+        (format!("t.path,x.line_no,x.ts,x.model,hex(x.native_id),x.canonical,x.finished,x.route,x.route_source,{usage},x.reasoning_tokens"), of_record("request_rows")),
+        (format!("t.path,r.line_no,x.pass,x.kind,x.model,{usage}"), "pass_rows x JOIN request_rows r ON r.id=x.request_id JOIN transcripts t ON t.id=r.transcript_id".into()),
+        ("t.path,x.line_no,x.ts,x.model,hex(x.native_id),x.canonical,x.source,x.http_status,x.code,x.retry_attempt,x.route,x.route_source".into(), of_record("error_rows")),
+        ("t.path,x.line_no,x.ts,x.model,hex(x.native_id),x.canonical,x.trigger,x.tokens_before,x.tokens_after,hex(x.request_native_id)".into(), of_record("compaction_rows")),
+        ("t.path,x.day,x.kind,x.role,x.model,x.canonical,x.events,x.failed,x.succeeded,x.denied,x.denied_reason_unknown,x.denial_rows,x.denial_rows_reason_unknown,x.sites,x.sites_without_program,x.shell_calls,x.unparsed_calls,x.unresolved_program".into(), of_record("daily_counts")),
+        ("t.path,x.day,x.kind,x.role,x.model,x.program,x.events,x.failed,x.succeeded,x.denied,x.denied_reason_unknown,x.unresolved_program,x.matching_sites".into(), of_record("daily_program_counts")),
+        ("f.path,x.line_no,x.day,x.command,x.subcommand,x.exit_code,x.dir".into(), "typed_rows x JOIN files f ON f.id=x.file_id".into()),
+    ]
+    .iter()
+    .flat_map(|(columns, from)| {
+        let table = from.split(' ').next().unwrap();
+        store
+            .db
+            .prepare(&format!("SELECT json_array('{table}',{columns}) AS row FROM {from} ORDER BY row"))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    })
+    .collect()
 }
 
 /// A transcript of `agent` that nothing has been read from.
@@ -233,27 +262,72 @@ pub fn transcript(agent: &'static Adapter) -> Transcript {
     Transcript::new(agent, State::default())
 }
 
-/// The events of one record that starts a transcript.
-pub fn parse_one(agent: &'static Adapter, record: &Value) -> Vec<Event> {
-    transcript(agent).parse(record)
+/// The items of one record that starts a transcript.
+pub fn parse_one(agent: &'static Adapter, record: &Value) -> Vec<Item> {
+    transcript(agent).parse(record).1
 }
 
-/// Reads a result's output as `agent`'s adapter does.
-pub fn classify(agent: &'static Adapter, e: &mut Event, output: &Value) {
-    match agent.name {
-        "claude" => outcomes::flagged_result(e, output, &CLAUDE_WORDING),
-        "codex" => outcomes::script_result(e, output),
-        _ => outcomes::flagged_result(e, output, &PI_WORDING),
-    }
+/// Reads a result's output as `agent`'s adapter does, where `flag` is what the
+/// record's own error flag says.
+pub fn classify(
+    agent: &'static Adapter,
+    flag: Option<bool>,
+    output: &Value,
+) -> (Outcome, Vec<Denial>) {
+    let wording = match agent.name {
+        "claude" => &CLAUDE_WORDING,
+        "codex" => return outcomes::script_result(output, None),
+        _ => &PI_WORDING,
+    };
+    (
+        Outcome::flag(flag),
+        outcomes::flagged_result(flag, output, wording),
+    )
 }
 
-pub fn events(h: &'static Adapter, fixture: &str) -> (State, Vec<Event>) {
-    let mut s = transcript(h);
-    let es = fixture
+pub fn items(agent: &'static Adapter, fixture: &str) -> (State, Vec<Item>) {
+    let mut s = transcript(agent);
+    let items = fixture
         .lines()
-        .flat_map(|l| s.parse(&serde_json::from_str(l).unwrap()))
+        .flat_map(|l| s.parse(&serde_json::from_str(l).unwrap()).1)
         .collect();
-    (s.state, es)
+    (s.state, items)
+}
+
+/// The outcome and denials of each result among `items`.
+pub fn results(items: &[Item]) -> Vec<(Outcome, &[Denial])> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Result {
+                outcome: Some(outcome),
+                denials,
+                ..
+            } => Some((*outcome, &denials[..])),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The command sites of the calls among `items`.
+pub fn call_sites(agent: &'static Adapter, items: &[Item]) -> Vec<Site> {
+    items
+        .iter()
+        .flat_map(|item| match item {
+            Item::Call {
+                tool,
+                input,
+                sites,
+                server,
+                ..
+            } => agent.sites(tool, input, sites.clone(), *server),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+pub fn denials(items: &[Item]) -> impl Iterator<Item = &Denial> {
+    results(items).into_iter().flat_map(|(_, denials)| denials)
 }
 
 /// A hit's body as one string: its indexed text, or its source record's JSON text.

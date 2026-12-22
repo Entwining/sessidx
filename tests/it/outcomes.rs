@@ -1,12 +1,10 @@
-use crate::common::{classify, parse_one, transcript};
-use crate::common::{events, indexed};
+use crate::common::{classify, denials, indexed, items, parse_one, results, transcript};
 use sessidx::adapters::{CLAUDE, CODEX, PI};
 use sessidx::discovery::RootKind;
 use sessidx::{
     adapters,
     counting::{self, Metric},
     discovery::Root,
-    model::EventKind,
     outcomes,
     query::Filters,
 };
@@ -14,36 +12,24 @@ use std::fs;
 
 #[test]
 fn codex_text_array_batch_failures_and_quoted_negative_control() {
-    let (_, es) = events(&CODEX, include_str!("../fixtures/outcomes.jsonl"));
+    let (_, items) = items(&CODEX, include_str!("../fixtures/outcomes.jsonl"));
+    let es = results(&items);
+    assert_eq!(es.iter().filter(|(o, _)| o.ok == Some(false)).count(), 5);
+    assert_eq!(denials(&items).filter(|d| d.source == "hook").count(), 1);
     assert_eq!(
-        es.iter()
-            .filter(|e| e.ok == Some(false) && e.ok_source == "text")
-            .count(),
-        5
-    );
-    assert_eq!(
-        es.iter()
-            .flat_map(|e| &e.denials)
-            .filter(|d| d.source == "hook")
-            .count(),
-        1
-    );
-    assert_eq!(
-        es.iter()
-            .flat_map(|e| &e.denials)
-            .filter(|d| d.source == "batch_hook")
-            .count(),
+        denials(&items).filter(|d| d.source == "batch_hook").count(),
         2
     );
-    assert!(es[3].denials.is_empty());
-    assert_eq!(es[3].ok, Some(true));
-    assert_eq!(es[4].ok, None);
-    assert_eq!(es[5].ok, Some(true));
-    assert_eq!(es[6].ok, Some(false));
-    assert_eq!(es[6].ok_source, "text");
-    assert_eq!(es[6].exit_code, Some(2));
-    assert_eq!(es[7].ok, Some(false));
-    assert_eq!(es[7].exit_code, Some(2));
+    let outcome = |i: usize| es[i].0;
+    assert!(es[3].1.is_empty());
+    assert_eq!(outcome(3).ok, Some(true));
+    assert_eq!(outcome(4).ok, None);
+    assert_eq!(outcome(5).ok, Some(true));
+    assert_eq!(outcome(6).ok, Some(false));
+    assert_eq!(outcome(6).source, "exit_code");
+    assert_eq!(outcome(6).exit_code, Some(2));
+    assert_eq!(outcome(7).ok, Some(false));
+    assert_eq!(outcome(7).exit_code, Some(2));
 }
 
 #[test]
@@ -77,7 +63,7 @@ fn split_script_error_and_truncated_batch_are_denials_with_transport_quote_contr
         [
             (Some(false), "text".into()),
             (Some(false), "text".into()),
-            (Some(true), "text".into()),
+            (Some(true), "exit_code".into()),
             (Some(false), "text".into()),
         ]
     );
@@ -111,12 +97,8 @@ fn successful_stdout_guard_examples_are_not_denials() {
             serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","content":"Permission to use Bash has been denied.\nPreToolUse:Bash hook error: quoted log line"}]}}),
         ),
     ] {
-        let events = parse_one(agent, &value);
-        assert_eq!(
-            events.iter().flat_map(|e| &e.denials).count(),
-            0,
-            "{agent:?}"
-        );
+        let items = parse_one(agent, &value);
+        assert_eq!(denials(&items).count(), 0, "{agent:?}");
     }
 }
 
@@ -165,7 +147,7 @@ fn an_unflagged_claude_result_succeeds_unless_a_flag_or_denial_says_otherwise() 
             ("Read".into(), None, "none".into()),
         ]
     );
-    let advice: (Option<i64>, String) = store
+    let advice: (Option<i64>, Option<String>) = store
         .db
         .query_row(
             "SELECT ok,ok_source FROM events WHERE kind='server_tool_result'",
@@ -173,7 +155,7 @@ fn an_unflagged_claude_result_succeeds_unless_a_flag_or_denial_says_otherwise() 
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!(advice, (None, "none".into()));
+    assert_eq!(advice, (None, None));
     let denials: Vec<String> = store
         .db
         .prepare("SELECT source FROM denials")
@@ -190,7 +172,7 @@ fn claude_hook_check_errors_respect_native_success_flags() {
     let (_, store, _) = indexed(&CLAUDE, include_str!("../fixtures/hook-check.jsonl"));
     let mut stmt = store
         .db
-        .prepare("SELECT source,reason_id FROM denials ORDER BY id")
+        .prepare("SELECT source,reason_id FROM denials ORDER BY event_id")
         .unwrap();
     let denials = stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
@@ -308,7 +290,7 @@ fn a_call_pairs_with_its_result_across_transcripts_of_one_session() {
         .unwrap();
     assert_eq!(
         outcomes,
-        [(Some(0), "text".into()), (Some(1), "text".into())]
+        [(Some(0), "exit_code".into()), (Some(1), "exit_code".into())]
     );
 }
 
@@ -363,21 +345,13 @@ fn codex_mcp_transport_error_flag_is_text_evidence_with_content_control() {
         serde_json::json!({"status":"fulfilled","value":{"isError":false,"content":[{"type":"text","text":"=== refusal.txt ===\nScript error: Command blocked by PreToolUse hook: rg has no --include flag."}]}}),
         serde_json::json!({"opaque":"synthetic result"}),
         serde_json::json!([{ "isError":true },{ "isError":false }]),
-    ].iter().flat_map(|v|state.parse(&serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","output":v.to_string()}}))).collect();
-    assert_eq!(
-        es.iter()
-            .filter(|e| e.ok == Some(false) && e.ok_source == "text")
-            .count(),
-        2
-    );
-    assert_eq!(
-        es.iter()
-            .filter(|e| e.ok == Some(true) && e.ok_source == "text")
-            .count(),
-        1
-    );
-    assert_eq!(es.iter().filter(|e| e.ok.is_none()).count(), 1);
-    assert_eq!(es.iter().flat_map(|e| &e.denials).count(), 0);
+    ].iter().flat_map(|v|state.parse(&serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","output":v.to_string()}})).1).collect();
+    let stated: Vec<_> = results(&es).iter().map(|(o, _)| (o.ok, o.source)).collect();
+    let count = |wanted| stated.iter().filter(|s| **s == wanted).count();
+    assert_eq!(count((Some(false), "text")), 2);
+    assert_eq!(count((Some(true), "text")), 1);
+    assert_eq!(count((None, "none")), 1);
+    assert_eq!(denials(&es).count(), 0);
 }
 
 #[test]
@@ -386,14 +360,10 @@ fn result_envelopes_exclude_quoted_markers_and_preserve_native_denials() {
         serde_json::from_str(include_str!("../fixtures/envelopes.json")).unwrap();
     for (i, f) in fixtures.as_array().unwrap().iter().enumerate() {
         let agent = adapters::named(f["agent"].as_str().unwrap()).unwrap();
-        let mut e = sessidx::model::Event::new("tool", EventKind::ToolResult, "fixture");
-        if agent != &CODEX {
-            e.ok = f["ok"].as_bool();
-        }
-        classify(agent, &mut e, &f["output"]);
-        assert_eq!(e.ok, f["ok"].as_bool(), "fixture {i}");
-        assert_eq!(e.exit_code, f["exit_code"].as_i64(), "fixture {i}");
-        let sources: Vec<_> = e.denials.iter().map(|d| d.source).collect();
+        let (outcome, denials) = classify(agent, f["ok"].as_bool(), &f["output"]);
+        assert_eq!(outcome.ok, f["ok"].as_bool(), "fixture {i}");
+        assert_eq!(outcome.exit_code, f["exit_code"].as_i64(), "fixture {i}");
+        let sources: Vec<_> = denials.iter().map(|d| d.source).collect();
         let expected: Vec<_> = f["source"].as_str().into_iter().collect();
         assert_eq!(sources, expected, "fixture {i}");
     }
@@ -452,9 +422,9 @@ fn claude_denial_kinds_map_channels_and_interruptions_record_no_denial() {
         if let Some(d) = decision {
             record["permissionDecision"] = d.clone();
         }
-        let events = parse_one(&CLAUDE, &record);
+        let items = parse_one(&CLAUDE, &record);
         assert_eq!(
-            events[0].denials,
+            results(&items)[0].1,
             [sessidx::model::Denial::channel(source)],
             "{kind} {decision:?}"
         );
@@ -463,16 +433,17 @@ fn claude_denial_kinds_map_channels_and_interruptions_record_no_denial() {
     // not a denial; the result still counts as failed from is_error.
     for kind in ["interrupted", "cancelled"] {
         let record = serde_json::json!({"type":"user","toolDenialKind":kind,"message":{"content":[{"type":"tool_result","is_error":true,"content":"synthetic interruption"}]}});
-        let events = parse_one(&CLAUDE, &record);
-        assert!(events[0].denials.is_empty(), "{kind}");
-        assert_eq!(events[0].ok, Some(false), "{kind}");
+        let items = parse_one(&CLAUDE, &record);
+        let (outcome, denials) = results(&items)[0];
+        assert!(denials.is_empty(), "{kind}");
+        assert_eq!(outcome.ok, Some(false), "{kind}");
     }
     // A text-derived denial row is kept, with its reason, and the
     // structured channel is pushed only when no text-derived row remains.
     let record = serde_json::json!({"type":"user","toolDenialKind":"permission-rule","permissionDecision":{"decision":"reject","source":"hook","reasonType":"hook"},"message":{"content":[{"type":"tool_result","is_error":true,"content":"PreToolUse:Bash hook error: rg has no --include flag."}]}});
-    let events = parse_one(&CLAUDE, &record);
+    let items = parse_one(&CLAUDE, &record);
     assert_eq!(
-        events[0].denials,
+        results(&items)[0].1,
         [sessidx::model::Denial::legacy(
             "hook",
             "policy",
@@ -512,11 +483,9 @@ fn published_guard_sentences_classify_and_recognize_only_leading_pi_reasons() {
             "{text}"
         );
         for output in [text.to_owned(), format!("Blocked: {text}")] {
-            let mut e = sessidx::model::Event::new("tool", EventKind::ToolResult, "fixture");
-            e.ok = Some(false);
-            classify(&PI, &mut e, &serde_json::json!(output));
-            assert_eq!(e.denials.len(), 1, "{text}");
-            let d = &e.denials[0];
+            let (_, denials) = classify(&PI, Some(false), &serde_json::json!(output));
+            assert_eq!(denials.len(), 1, "{text}");
+            let d = &denials[0];
             assert_eq!(
                 (
                     d.source,
@@ -542,10 +511,8 @@ fn published_guard_sentences_classify_and_recognize_only_leading_pi_reasons() {
                     "{output}"
                 );
             }
-            let mut e = sessidx::model::Event::new("tool", EventKind::ToolResult, "fixture");
-            e.ok = Some(false);
-            classify(&PI, &mut e, &serde_json::json!(output));
-            assert!(e.denials.is_empty(), "{text}");
+            let (_, denials) = classify(&PI, Some(false), &serde_json::json!(output));
+            assert!(denials.is_empty(), "{text}");
         }
     }
     // The list order, not the position in the text, decides between two reasons.
@@ -635,14 +602,9 @@ fn markers_read_at_slot_starts_and_win_over_frozen_sentences() {
         serde_json::from_str(include_str!("../fixtures/markers.json")).unwrap();
     for (i, f) in fixtures.as_array().unwrap().iter().enumerate() {
         let agent = adapters::named(f["agent"].as_str().unwrap()).unwrap();
-        let mut e = sessidx::model::Event::new("tool", EventKind::ToolResult, "fixture");
-        if agent != &CODEX {
-            e.ok = f["ok"].as_bool();
-        }
-        classify(agent, &mut e, &f["output"]);
-        assert_eq!(e.ok, f["ok"].as_bool(), "fixture {i}");
-        let denials: Vec<_> = e
-            .denials
+        let (outcome, denials) = classify(agent, f["ok"].as_bool(), &f["output"]);
+        assert_eq!(outcome.ok, f["ok"].as_bool(), "fixture {i}");
+        let denials: Vec<_> = denials
             .iter()
             .map(|d| {
                 (
@@ -682,7 +644,7 @@ fn marker_and_legacy_denial_rows_reach_the_sql_table() {
     );
     let rows: Vec<(String, String, Option<String>, String)> = store
         .db
-        .prepare("SELECT source,class,producer,reason_id FROM denials ORDER BY id")
+        .prepare("SELECT source,class,producer,reason_id FROM denials ORDER BY event_id")
         .unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .unwrap()
@@ -710,12 +672,12 @@ fn codex_says_itself_that_it_did_not_run_a_call() {
         serde_json::from_str(include_str!("../fixtures/codex-rejections.json")).unwrap();
     for case in cases.as_array().unwrap() {
         let record = serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":case["output"]}});
-        let event = parse_one(&CODEX, &record).remove(0);
-        let sources: Vec<_> = event.denials.iter().map(|d| d.source).collect();
+        let items = parse_one(&CODEX, &record);
+        let sources: Vec<_> = results(&items)[0].1.iter().map(|d| d.source).collect();
         let expected: Vec<_> = case["source"].as_str().into_iter().collect();
         assert_eq!(sources, expected, "{case}");
         if !expected.is_empty() {
-            assert_eq!(event.ok, Some(false), "{case}");
+            assert_eq!(results(&items)[0].0.ok, Some(false), "{case}");
         }
     }
 }

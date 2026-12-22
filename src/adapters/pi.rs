@@ -1,12 +1,14 @@
 use super::{Adapter, CommandField, Records};
 use crate::{
-    model::{
-        Compaction, Event, EventKind, Request, RequestError, Route, SessionKind, State, Usage,
+    model::{Item, Outcome, Route, SessionKind, State, Trigger, Usage},
+    normalize::{
+        Digest, arguments, hash, label, message_text, native_id, record_id, sha256, string, text,
     },
-    normalize::{Digest, arguments, hash, label, message_text, native_id, string, text, timestamp},
     outcomes::{Wording, starts_with_guard_reason},
+    query::Role,
     redaction::Redacted,
 };
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -33,14 +35,14 @@ pub const WORDING: Wording = Wording {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Memory {
-    /// The latest entry that called tools, whose record ID scopes the call
-    /// IDs of the results after it. Rule: docs/formats.md
-    /// `native_call_identity`.
-    tool_record: Option<Digest>,
+    /// The latest entry that called tools, as the hash of its record ID,
+    /// which scopes the call IDs of the results after it. Rule:
+    /// docs/formats.md `native_call_identity`.
+    tool_record: Option<String>,
 }
 
 impl Records for Memory {
-    fn parse(&mut self, v: &Value, s: &mut State) -> Vec<Event> {
+    fn parse(&mut self, v: &Value, s: &mut State) -> Vec<Item> {
         match v["type"].as_str().unwrap_or("") {
             "session" => {
                 if !s.identified {
@@ -53,7 +55,6 @@ impl Records for Memory {
                     s.parent_id = label(v, "parentSession");
                     // Rule: docs/formats.md `session_kind`.
                     s.session_kind = SessionKind::Main;
-                    s.session_kind_source = "session".into();
                     s.identified = true;
                 }
                 Vec::new()
@@ -61,21 +62,16 @@ impl Records for Memory {
             "model_change" => {
                 // Pi model changes precede messages: tests/fixtures/pi.jsonl.
                 s.model = label(v, "modelId");
-                s.model_source = "model_change.modelId".into();
                 Vec::new()
             }
             "message" => message(v, s, self),
-            "compaction" => {
-                let mut e = Event::context(v);
-                e.compaction = Some(Compaction {
-                    trigger: "unknown",
-                    pre_tokens: v["tokensBefore"].as_i64(),
-                    post_tokens: None,
-                    summary: usage(&v["usage"]),
-                    request_id: None,
-                });
-                vec![e]
-            }
+            "compaction" => vec![Item::Compaction {
+                id: record_id(v),
+                trigger: Trigger::Unknown,
+                before: v["tokensBefore"].as_i64(),
+                after: None,
+                request: None,
+            }],
             // A `usage` entry is a cache warm-up's, not a request's: docs/formats.md
             // `pi_request_usage`.
             _ => Vec::new(),
@@ -83,22 +79,19 @@ impl Records for Memory {
     }
 }
 
-fn message(v: &Value, s: &mut State, memory: &mut Memory) -> Vec<Event> {
+fn message(v: &Value, s: &mut State, memory: &mut Memory) -> Vec<Item> {
     let m = &v["message"];
     let role = m["role"].as_str().unwrap_or("unknown");
     let model = label(m, "model");
     if let Some(model) = &model {
         s.model = Some(model.clone());
-        s.model_source = "message.model".into();
     }
-    let ts = timestamp(v).or_else(|| timestamp(m));
     if role == "toolResult" {
-        return vec![tool_result(v, m, memory, ts)];
+        return vec![tool_result(v, m, memory)];
     }
-    let mut events = Vec::new();
+    let mut items = Vec::new();
     // Pi empty replies: tests/it/messages.rs::pi_empty_response_and_explicit_message_model_override.
     if role == "assistant" || role == "user" || role == "system" {
-        let mut e = Event::new(role, EventKind::Message, "message.role");
         let mut body = message_text(&m["content"]);
         // Pi system sections: tests/fixtures/pi-sections.jsonl.
         if let Some(sections) = m["sections"].as_object() {
@@ -116,91 +109,84 @@ fn message(v: &Value, s: &mut State, memory: &mut Memory) -> Vec<Event> {
             }
             body.push_str(&error);
         }
-        e.text = Some(Redacted::new(&body));
-        e.native_id = native_id(v, "id");
-        e.ts = ts.clone();
-        e.model = model.clone();
+        let id = native_id(v, "id");
+        if !body.is_empty() {
+            items.push(Item::Message {
+                role: Role::from_str(role, false).unwrap_or(Role::Unknown),
+                synthetic: false,
+                text: Redacted::new(&body),
+                truncated: false,
+                id,
+                model,
+            });
+        }
         // Pi request usage: tests/fixtures/usage-pi.jsonl.
         if role == "assistant" {
             let route = label(m, "provider").map(|value| Route {
                 value,
                 source: "message.provider",
             });
-            let stop_reason = label(m, "stopReason");
-            if stop_reason.as_deref() == Some("error") {
-                e.error = Some(RequestError {
+            if m["stopReason"] == "error" {
+                items.push(Item::RequestError {
+                    id,
                     source: "stop_reason",
-                    status: None,
+                    http_status: None,
                     code: None,
                     retry_attempt: None,
                     route: route.clone(),
                 });
             }
-            e.request = usage(&m["usage"]).map(|usage| Request {
-                finished: true,
-                stop_reason,
-                route,
-                usage,
-                passes: Vec::new(),
-            });
-        }
-        events.push(e);
-    }
-    if let Some(blocks) = m["content"].as_array() {
-        let record = native_id(v, "id");
-        for (i, b) in blocks.iter().enumerate() {
-            let mut e = match b["type"].as_str().unwrap_or("") {
-                "toolCall" => tool_call(b, record.as_ref(), memory),
-                _ => continue,
-            };
-            e.ts = ts.clone();
-            // Pi call IDs are too short to identify a call across
-            // sessions. Rule: docs/formats.md `native_call_identity`.
-            e.native_id = string(v, "id").map(|id| hash(format!("{id}:{i}").as_bytes()));
-            e.model = model.clone();
-            events.push(e);
+            if let Some(usage) = usage(&m["usage"]) {
+                items.push(Item::Request {
+                    id,
+                    finished: true,
+                    route,
+                    usage,
+                    passes: Vec::new(),
+                });
+            }
         }
     }
-    events
-}
-
-fn tool_result(v: &Value, m: &Value, memory: &Memory, ts: Option<String>) -> Event {
-    let mut e = Event::new("tool", EventKind::ToolResult, "message.role");
-    e.call_id = memory
-        .tool_record
-        .as_ref()
-        .zip(string(m, "toolCallId"))
-        .map(|(record, id)| call_id(record, &id));
-    e.tool = label(m, "toolName");
-    e.ok = m.get("isError").and_then(Value::as_bool).map(|v| !v);
-    if e.ok.is_some() {
-        e.ok_source = "flag";
+    for (i, b) in m["content"].as_array().into_iter().flatten().enumerate() {
+        if b["type"] == "toolCall" {
+            items.push(tool_call(v, i, b, memory));
+        }
     }
-    crate::outcomes::flagged_result(&mut e, &m["content"], &WORDING);
-    crate::normalize::output_prefix(&mut e, &m["content"]);
-    e.native_id = native_id(v, "id");
-    e.ts = ts;
-    e
+    items
 }
 
-fn tool_call(b: &Value, record: Option<&Digest>, memory: &mut Memory) -> Event {
-    let mut e = Event::new("assistant", EventKind::ToolCall, "content.toolCall");
-    e.call_id = record
-        .zip(string(b, "id"))
-        .map(|(record, id)| call_id(record, &id));
-    memory.tool_record = record.cloned();
-    e.tool = label(b, "name");
-    let args = arguments(&b["arguments"]);
-    e.command = e.tool.as_deref().and_then(|t| PI.command(t, &args));
-    e.text = Some(Redacted::new(&args.to_string()));
-    e
+fn tool_result(v: &Value, m: &Value, memory: &Memory) -> Item {
+    let flag = m.get("isError").and_then(Value::as_bool).map(|v| !v);
+    Item::Result {
+        call: call_id(memory, m, "toolCallId"),
+        id: native_id(v, "id"),
+        tool: label(m, "toolName"),
+        output: m["content"].clone(),
+        outcome: Some(Outcome::flag(flag)),
+        denials: crate::outcomes::flagged_result(flag, &m["content"], &WORDING),
+    }
+}
+
+fn tool_call(v: &Value, block: usize, b: &Value, memory: &mut Memory) -> Item {
+    memory.tool_record = string(v, "id").map(|id| hex::encode(sha256::<32>(id.as_bytes())));
+    Item::Call {
+        tool: label(b, "name").unwrap_or_default(),
+        input: arguments(&b["arguments"]),
+        sites: None,
+        call: call_id(memory, b, "id"),
+        // Pi call IDs are too short to identify a call across
+        // sessions. Rule: docs/formats.md `native_call_identity`.
+        id: string(v, "id").map(|id| hash(format!("{id}:{block}").as_bytes())),
+        server: false,
+    }
 }
 
 /// Pi call IDs repeat across the entries of one session, so a call ID is
 /// scoped by the record of the entry that made the call. Rule:
 /// docs/formats.md `native_call_identity`.
-fn call_id(record: &Digest, id: &str) -> Digest {
-    hash(format!("{}:{id}", &**record).as_bytes())
+fn call_id(memory: &Memory, v: &Value, key: &str) -> Option<Digest> {
+    let record = memory.tool_record.as_ref()?;
+    Some(hash(format!("{record}:{}", string(v, key)?).as_bytes()))
 }
 
 fn usage(u: &Value) -> Option<Usage> {

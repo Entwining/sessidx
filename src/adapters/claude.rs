@@ -1,13 +1,12 @@
 use super::{Adapter, CommandField, Records};
 use crate::{
-    model::{
-        Compaction, Denial, Event, EventKind, Pass, Request, RequestError, Route, SessionKind,
-        State, Usage,
-    },
-    normalize::{arguments, label, message_text, native_id, timestamp},
+    model::{Denial, Item, Outcome, Pass, Route, SessionKind, State, Trigger, Usage},
+    normalize::{arguments, hash, label, message_text, native_id, record_id},
     outcomes::Wording,
+    query::Role,
     redaction::{Label, Redacted},
 };
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -57,52 +56,49 @@ fn workflow_journal(path: &Path) -> bool {
 struct Memory;
 
 impl Records for Memory {
-    fn parse(&mut self, v: &Value, s: &mut State) -> Vec<Event> {
+    fn parse(&mut self, v: &Value, s: &mut State) -> Vec<Item> {
         identify(v, s);
         let typ = v.get("type").and_then(Value::as_str).unwrap_or("");
         // Claude diagnostic attachments: tests/fixtures/output-prefix.json.
         if typ == "attachment"
             && v.pointer("/attachment/type").and_then(Value::as_str) == Some("diagnostics")
-            && let Some(e) = diagnostics(v)
+            && let Some(output) = diagnostics(v)
         {
-            return vec![e];
+            return vec![output];
         }
         if typ == "attachment"
-            && let Some(e) = queued_prompt(v)
+            && let Some(prompt) = queued_prompt(v)
         {
-            return vec![e];
+            return vec![prompt];
         }
         // Claude compaction boundaries: tests/fixtures/usage-claude.jsonl.
         if typ == "system" && v["subtype"] == "compact_boundary" {
             let metadata = &v["compactMetadata"];
-            let mut e = Event::context(v);
-            e.compaction = Some(Compaction {
+            return vec![Item::Compaction {
+                id: record_id(v),
                 trigger: match metadata["trigger"].as_str() {
-                    Some("auto") => "auto",
-                    Some("manual") => "manual",
-                    _ => "unknown",
+                    Some("auto") => Trigger::Auto,
+                    Some("manual") => Trigger::Manual,
+                    _ => Trigger::Unknown,
                 },
-                pre_tokens: metadata["preTokens"].as_i64(),
-                post_tokens: metadata["postTokens"].as_i64(),
-                summary: None,
-                request_id: None,
-            });
-            return vec![e];
+                before: metadata["preTokens"].as_i64(),
+                after: metadata["postTokens"].as_i64(),
+                request: None,
+            }];
         }
         // An attempt Claude Code retries: tests/fixtures/usage-claude.jsonl.
         if typ == "system" && v["subtype"] == "api_error" {
-            let mut e = Event::context(v);
-            e.error = Some(RequestError {
+            return vec![Item::RequestError {
+                id: record_id(v),
                 source: "api_error",
-                status: v.pointer("/error/status").and_then(Value::as_i64),
+                http_status: v.pointer("/error/status").and_then(Value::as_i64),
                 code: v
                     .pointer("/error/cause/code")
                     .and_then(Value::as_str)
                     .map(Label::new),
                 retry_attempt: v["retryAttempt"].as_i64(),
                 route: id_route(v.pointer("/error/requestId"), "error.requestId"),
-            });
-            return vec![e];
+            }];
         }
         if !matches!(typ, "user" | "assistant") {
             return Vec::new();
@@ -112,36 +108,22 @@ impl Records for Memory {
         let model = label(m, "model");
         if let Some(model) = model.as_ref().filter(|m| &***m != "<synthetic>") {
             s.model = Some(model.clone());
-            s.model_source = "message.model".into();
         }
         let content = &m["content"];
-        let mut events = Vec::new();
         // Claude fragments, empty replies, and compaction: tests/fixtures/structure.jsonl.
-        let summary = v.get("isCompactSummary").and_then(Value::as_bool) == Some(true);
-        if summary {
+        if v.get("isCompactSummary").and_then(Value::as_bool) == Some(true) {
             return Vec::new();
         }
-        let only_results = content
-            .as_array()
-            .is_some_and(|a| !a.is_empty() && a.iter().all(|b| b["type"] == "tool_result"));
-        if typ == "assistant" || !only_results {
-            events.push(message(v, typ, model.as_ref()));
+        let mut items = message(v, typ, model.as_ref());
+        for b in content.as_array().into_iter().flatten() {
+            let bt = b["type"].as_str().unwrap_or("");
+            items.push(match bt {
+                "tool_use" | "server_tool_use" => tool_use(b, bt),
+                "tool_result" | "advisor_tool_result" => tool_result(v, b, bt),
+                _ => continue,
+            });
         }
-        if let Some(blocks) = content.as_array() {
-            for b in blocks {
-                let bt = b["type"].as_str().unwrap_or("");
-                let mut e = match bt {
-                    "tool_use" | "server_tool_use" => tool_use(b, bt),
-                    "tool_result" | "advisor_tool_result" => tool_result(v, b, bt),
-                    _ => continue,
-                };
-                e.native_id = e.call_id.clone();
-                e.model = model.clone();
-                e.ts = timestamp(v);
-                events.push(e);
-            }
-        }
-        events
+        items
     }
 }
 
@@ -155,7 +137,6 @@ fn identify(v: &Value, s: &mut State) {
         if let Some(agent_id) = &agent_id {
             s.session_id = agent_id.clone();
             s.session_kind = SessionKind::Subagent;
-            s.session_kind_source = "agentId".into();
             s.identified = true;
         } else if session_id.as_ref() == Some(&s.session_id) {
             s.identified = true;
@@ -182,7 +163,6 @@ fn identify(v: &Value, s: &mut State) {
             } else {
                 SessionKind::Main
             };
-            s.session_kind_source = "isSidechain".into();
         }
         if s.cwd.is_empty()
             && let Some(cwd) = label(v, "cwd")
@@ -192,7 +172,7 @@ fn identify(v: &Value, s: &mut State) {
     }
 }
 
-fn diagnostics(v: &Value) -> Option<Event> {
+fn diagnostics(v: &Value) -> Option<Item> {
     let messages: Vec<Value> = v
         .pointer("/attachment/files")
         .and_then(Value::as_array)
@@ -215,150 +195,138 @@ fn diagnostics(v: &Value) -> Option<Event> {
             ))
         })
         .collect();
-    if messages.is_empty() {
-        return None;
-    }
-    let mut e = Event::new("tool", EventKind::ToolOutput, "attachment.type");
-    crate::normalize::output_prefix(&mut e, &Value::Array(messages));
-    e.native_id = native_id(v, "uuid");
-    e.ts = timestamp(v);
-    Some(e)
+    (!messages.is_empty()).then(|| Item::Output {
+        output: Value::Array(messages),
+        id: native_id(v, "uuid"),
+    })
 }
 
 /// A prompt the user typed while the agent was busy. Rule: docs/formats.md
 /// `claude_queued_prompt`.
-fn queued_prompt(v: &Value) -> Option<Event> {
+fn queued_prompt(v: &Value) -> Option<Item> {
     let a = &v["attachment"];
-    let origin = a.pointer("/origin/kind");
     if a["type"] != "queued_command"
         || a["commandMode"] != "prompt"
-        || origin.is_some_and(|kind| kind != "human")
+        || a.pointer("/origin/kind")
+            .is_some_and(|kind| kind != "human")
     {
         return None;
     }
-    let mut e = Event::new(
-        "user",
-        EventKind::Message,
-        if origin.is_some() {
-            "attachment.origin.kind"
-        } else {
-            "attachment.commandMode"
-        },
-    );
-    e.kind_source = "attachment.type";
-    e.text = Some(Redacted::new(&message_text(&a["prompt"])));
-    e.native_id = native_id(a, "source_uuid").or_else(|| native_id(v, "uuid"));
-    e.ts = timestamp(v);
-    Some(e)
+    let text = message_text(&a["prompt"]);
+    (!text.is_empty()).then(|| Item::Message {
+        role: Role::User,
+        synthetic: false,
+        text: Redacted::new(&text),
+        truncated: false,
+        id: native_id(a, "source_uuid").or_else(|| native_id(v, "uuid")),
+        model: None,
+    })
 }
 
-fn message(v: &Value, typ: &str, model: Option<&Label>) -> Event {
+/// The text of a `user` or `assistant` record, and the request and error its
+/// message states.
+fn message(v: &Value, typ: &str, model: Option<&Label>) -> Vec<Item> {
     let m = &v["message"];
-    let role = m.get("role").and_then(Value::as_str).unwrap_or(typ);
-    let content = &m["content"];
-    let mut e = Event::new(
-        role,
-        EventKind::Message,
-        if m["role"].is_string() {
-            "message.role"
-        } else {
-            "root.type"
-        },
-    );
-    e.kind_source = "root.type,message.content";
-    e.text = Some(Redacted::new(&message_text(content)));
-    e.native_id = if typ == "assistant" {
-        native_id(m, "id")
-    } else {
-        None
-    }
-    .or_else(|| native_id(v, "uuid"));
-    e.model = model.cloned();
-    e.ts = timestamp(v);
-    // Claude request usage and failures: tests/fixtures/usage-claude.jsonl.
-    if e.model.as_deref() != Some("<synthetic>") {
-        e.request = usage(&m["usage"]).map(|top| Request {
-            finished: !m["stop_reason"].is_null(),
-            stop_reason: label(m, "stop_reason"),
-            route: id_route(m.get("id"), "message.id"),
-            usage: top,
-            // One pass is the request itself; a pass list that does not
-            // parse whole is not partly counted.
-            passes: m
-                .pointer("/usage/iterations")
-                .and_then(Value::as_array)
-                .filter(|passes| passes.len() > 1)
-                .and_then(|passes| {
-                    passes
-                        .iter()
-                        .map(|p| {
-                            Some(Pass {
-                                kind: label(p, "type")?,
-                                model: label(p, "model").or_else(|| model.cloned()),
-                                usage: usage(p)?,
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+    let reply = (typ == "assistant").then(|| m["id"].as_str()).flatten();
+    let id = reply
+        .map(|id| hash(id.as_bytes()))
+        .or_else(|| native_id(v, "uuid"));
+    let mut items = Vec::new();
+    let text = message_text(&m["content"]);
+    if !text.is_empty() {
+        items.push(Item::Message {
+            role: Role::from_str(m.get("role").and_then(Value::as_str).unwrap_or(typ), false)
+                .unwrap_or(Role::Unknown),
+            synthetic: false,
+            text: Redacted::new(&text),
+            truncated: false,
+            // Rule: docs/formats.md `claude_fragment_id`.
+            id: reply.map_or(id, |id| Some(hash(format!("{id}\0{text}").as_bytes()))),
+            model: model.cloned(),
         });
+    }
+    // Claude request usage and failures: tests/fixtures/usage-claude.jsonl.
+    if model.map(|m| &**m) != Some("<synthetic>") {
+        if let Some(top) = usage(&m["usage"]) {
+            items.push(Item::Request {
+                id,
+                finished: !m["stop_reason"].is_null(),
+                route: id_route(m.get("id"), "message.id"),
+                usage: top,
+                // One pass is the request itself; a pass list that does not
+                // parse whole is not partly counted.
+                passes: m
+                    .pointer("/usage/iterations")
+                    .and_then(Value::as_array)
+                    .filter(|passes| passes.len() > 1)
+                    .and_then(|passes| {
+                        passes
+                            .iter()
+                            .map(|p| {
+                                Some(Pass {
+                                    kind: label(p, "type")?,
+                                    model: label(p, "model").or_else(|| model.cloned()),
+                                    usage: usage(p)?,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            });
+        }
     } else if v["isApiErrorMessage"] == true {
-        e.error = Some(RequestError {
+        items.push(Item::RequestError {
+            id,
             source: "api_error_message",
-            status: v["apiErrorStatus"].as_i64(),
+            http_status: v["apiErrorStatus"].as_i64(),
             code: label(v, "error"),
             retry_attempt: None,
             route: id_route(v.get("requestId"), "requestId"),
         });
     }
-    e
+    items
 }
 
-fn tool_use(b: &Value, bt: &str) -> Event {
-    let mut e = Event::new("assistant", EventKind::ToolCall, "content.tool_use");
-    if bt == "server_tool_use" {
-        e.kind = EventKind::ServerToolCall;
-        e.role_source = "content.server_tool_use";
-        e.kind_source = e.role_source;
+fn tool_use(b: &Value, bt: &str) -> Item {
+    let call = native_id(b, "id");
+    Item::Call {
+        tool: label(b, "name").unwrap_or_default(),
+        input: arguments(&b["input"]),
+        sites: None,
+        id: call,
+        call,
+        server: bt == "server_tool_use",
     }
-    e.tool = label(b, "name");
-    e.call_id = native_id(b, "id");
-    let args = arguments(&b["input"]);
-    e.command = e.tool.as_deref().and_then(|t| CLAUDE.command(t, &args));
-    e.text = Some(Redacted::new(&args.to_string()));
-    e
 }
 
-fn tool_result(v: &Value, b: &Value, bt: &str) -> Event {
-    let mut e = Event::new("tool", EventKind::ToolResult, "content.tool_result");
-    if bt == "advisor_tool_result" {
-        e.kind = EventKind::ServerToolResult;
-        e.role_source = "content.advisor_tool_result";
-        e.kind_source = e.role_source;
-    }
-    e.call_id = native_id(b, "tool_use_id");
-    e.ok = b.get("is_error").and_then(Value::as_bool).map(|v| !v);
-    if e.ok.is_some() {
-        e.ok_source = "flag";
-    }
-    crate::outcomes::flagged_result(&mut e, &b["content"], &WORDING);
-    crate::normalize::output_prefix(&mut e, &b["content"]);
-    tool_denial(&mut e, v);
+fn tool_result(v: &Value, b: &Value, bt: &str) -> Item {
+    let flag = b.get("is_error").and_then(Value::as_bool).map(|v| !v);
+    let mut denials = crate::outcomes::flagged_result(flag, &b["content"], &WORDING);
+    tool_denial(&mut denials, v);
+    let mut outcome = Outcome::flag(flag);
     // Rule: docs/formats.md `claude_flag`.
-    if bt == "tool_result" && b.get("is_error").is_none() && e.denials.is_empty() {
-        e.ok = Some(true);
-        e.ok_source = "default";
+    if bt == "tool_result" && b.get("is_error").is_none() && denials.is_empty() {
+        outcome.ok = Some(true);
+        outcome.source = "default";
     }
-    e
+    let call = native_id(b, "tool_use_id");
+    Item::Result {
+        id: call,
+        call,
+        tool: None,
+        output: b["content"].clone(),
+        outcome: (bt != "advisor_tool_result").then_some(outcome),
+        denials,
+    }
 }
 
 /// Rules: docs/formats.md `native_denial_kind` and `permission_decision`.
-fn tool_denial(e: &mut Event, v: &Value) {
+fn tool_denial(denials: &mut Vec<Denial>, v: &Value) {
     if let Some(kind) = v.get("toolDenialKind").and_then(Value::as_str) {
         // Claude Code itself maps interrupted and cancelled to an error
         // outcome, not a denial; is_error still marks the result failed.
         if !matches!(kind, "interrupted" | "cancelled") {
-            e.denials.retain(|d| d.source != "native_denial");
+            denials.retain(|d| d.source != "native_denial");
             let decision = &v["permissionDecision"];
             let answered_by = (decision["decision"] == "reject")
                 .then(|| decision["source"].as_str())
@@ -374,8 +342,8 @@ fn tool_denial(e: &mut Event, v: &Value) {
                 (_, "user-rejected") => "user_rejected",
                 _ => "native_denial",
             };
-            if e.denials.is_empty() {
-                e.denials.push(Denial::channel(source));
+            if denials.is_empty() {
+                denials.push(Denial::channel(source));
             }
         }
     }

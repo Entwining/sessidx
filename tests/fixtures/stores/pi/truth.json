@@ -1,144 +1,28 @@
 {
- "agent": "pi",
  "sessions": [
-  {
-   "label": "acp",
-   "id": "01a29cfd-8da6-703b-9365-5afe25bbbf7d",
-   "how": "ACP session/new through pi adapter",
-   "cwd": "/Users/dev/demo",
-   "parent": null,
-   "kind": "main",
-   "events": [
-    {
-     "text": "Check the kumquat pantry list.",
-     "by": "person"
-    },
-    {
-     "request": {
-      "model": "fake",
-      "status": 200,
-      "failed": false,
-      "usage": {
-       "inp": 1090,
-       "cached": 200,
-       "write": 30,
-       "out": 140,
-       "reason": 7
-      }
-     }
-    },
-    {
-     "text": "Listing the pantry.",
-     "by": "agent"
-    },
-    {
-     "tool": "bash",
-     "command": "printf 'kumquat\\nfig\\n'",
-     "outcome": "succeeded",
-     "exit": 0
-    },
-    {
-     "request": {
-      "model": "fake",
-      "status": 200,
-      "failed": false,
-      "usage": {
-       "inp": 1091,
-       "cached": 200,
-       "write": 30,
-       "out": 141,
-       "reason": 7
-      }
-     }
-    },
-    {
-     "text": "Two things at once.",
-     "by": "agent"
-    },
-    {
-     "tool": "bash",
-     "command": "echo missing-jar >&2; exit 3",
-     "outcome": "failed",
-     "exit": 3
-    },
-    {
-     "tool": "read",
-     "path": "/Users/dev/demo/note.txt",
-     "outcome": "succeeded"
-    },
-    {
-     "request": {
-      "model": "fake",
-      "status": 200,
-      "failed": false,
-      "usage": {
-       "inp": 1092,
-       "cached": 200,
-       "write": 30,
-       "out": 142,
-       "reason": 7
-      }
-     }
-    },
-    {
-     "text": "Updating the count.",
-     "by": "agent"
-    },
-    {
-     "tool": "edit",
-     "path": "/Users/dev/demo/note.txt",
-     "outcome": "succeeded"
-    },
-    {
-     "request": {
-      "model": "fake",
-      "status": 200,
-      "failed": false,
-      "usage": {
-       "inp": 1093,
-       "cached": 200,
-       "write": 30,
-       "out": 143,
-       "reason": 7
-      }
-     }
-    },
-    {
-     "text": "Pantry checked; one command exited 3.",
-     "by": "agent"
-    },
-    {
-     "text": "Start the tamarind timer.",
-     "by": "person"
-    },
-    {
-     "request": {
-      "model": "fake",
-      "status": 200,
-      "failed": false,
-      "usage": {
-       "inp": 1094,
-       "cached": 200,
-       "write": 30,
-       "out": 144,
-       "reason": 7
-      }
-     }
-    },
-    {
-     "text": "Starting the timer.",
-     "by": "agent"
-    },
-    {
-     "tool": "bash",
-     "command": "echo timer-on; echo x > cut-started.txt; sleep 45; echo never",
-     "outcome": "no result",
-     "note": "process group killed while it ran"
-    }
-   ]
-  }
+  {"label": "acp", "how": "ACP session/new through pi adapter", "id": "01a29cfd-8da6-703b-9365-5afe25bbbf7d", "kind": "main", "cwd": "/Users/dev/demo", "first": "2026-12-22T09:03:12.295Z", "last": "2026-12-22T09:03:12.899Z",
+   "facts": [
+    {"role": "system", "text": {"has": "<cwd>"}, "model": "fake"},
+    {"role": "user", "text": "Check the kumquat pantry list."},
+    {"request": "fake", "cache_read_tokens": 200, "cache_write_tokens": 0, "output_tokens": 140, "reasoning_tokens": 7, "route": "fake", "uncached_input_tokens": 890},
+    {"role": "assistant", "text": "Listing the pantry.", "model": "fake"},
+    {"tool": "bash", "input": {"command": "printf 'kumquat\\nfig\\n'"}, "model": "fake", "ok": true, "results": [{"ok": true, "ok_source": "flag"}]},
+    {"request": "fake", "cache_read_tokens": 200, "cache_write_tokens": 0, "output_tokens": 141, "reasoning_tokens": 7, "route": "fake", "uncached_input_tokens": 891},
+    {"role": "assistant", "text": "Two things at once.", "model": "fake"},
+    {"tool": "bash", "input": {"command": "echo missing-jar >&2; exit 3"}, "model": "fake", "ok": false, "results": [{"ok": false, "ok_source": "flag"}]},
+    {"tool": "read", "input": {"path": "/Users/dev/demo/note.txt"}, "model": "fake", "ok": true, "results": [{"ok": true, "ok_source": "flag"}]},
+    {"request": "fake", "cache_read_tokens": 200, "cache_write_tokens": 0, "output_tokens": 142, "reasoning_tokens": 7, "route": "fake", "uncached_input_tokens": 892},
+    {"role": "assistant", "text": "Updating the count.", "model": "fake"},
+    {"tool": "edit", "input": {"edits": [{"newText": "apples: 4", "oldText": "apples: 3"}], "path": "/Users/dev/demo/note.txt"}, "model": "fake", "ok": true, "results": [{"ok": true, "ok_source": "flag"}]},
+    {"request": "fake", "cache_read_tokens": 200, "cache_write_tokens": 0, "output_tokens": 143, "reasoning_tokens": 7, "route": "fake", "uncached_input_tokens": 893},
+    {"role": "assistant", "text": "Pantry checked; one command exited 3.", "model": "fake"},
+    {"role": "user", "text": "Start the tamarind timer."},
+    {"request": "fake", "cache_read_tokens": 200, "cache_write_tokens": 0, "output_tokens": 144, "reasoning_tokens": 7, "route": "fake", "uncached_input_tokens": 894},
+    {"role": "assistant", "text": "Starting the timer.", "model": "fake"},
+    {"tool": "bash", "input": {"command": "echo timer-on; echo x > cut-started.txt; sleep 45; echo never"}, "model": "fake"}
+   ]}
  ],
- "side_requests": [],
- "compactions": [],
- "turns_taken_back": []
+ "absent": [
+  {"what": "30 cache-write tokens of each request", "reason": "Pi states 0"}
+ ]
 }

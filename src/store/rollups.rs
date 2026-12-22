@@ -15,7 +15,7 @@ pub struct Rollup {
 
 pub const DAILY_COUNTS: Rollup = Rollup {
     table: "daily_counts",
-    keys: &["file_id", "day", "kind", "role", "model", "canonical"],
+    keys: &["transcript_id", "day", "kind", "role", "model", "canonical"],
     counters: &[
         "events",
         "failed",
@@ -35,7 +35,7 @@ pub const DAILY_COUNTS: Rollup = Rollup {
 
 pub const PROGRAM_COUNTS: Rollup = Rollup {
     table: "daily_program_counts",
-    keys: &["file_id", "day", "kind", "role", "model", "program"],
+    keys: &["transcript_id", "day", "kind", "role", "model", "program"],
     counters: &[
         "events",
         "failed",
@@ -48,6 +48,11 @@ pub const PROGRAM_COUNTS: Rollup = Rollup {
     events: program_counts,
 };
 
+/// Whether an event is a call that failed or succeeded, which is what its
+/// results say; a result states an outcome of its own that counts with it.
+const OUTCOME: &str =
+    "e.kind='tool_call' AND e.ok IS 0 AS failed,e.kind='tool_call' AND e.ok IS 1 AS succeeded";
+
 /// The event whose shell sites hold a tool call's or tool result's program.
 const SITES_OF: &str =
     "CASE e.kind WHEN 'tool_call' THEN e.id WHEN 'tool_result' THEN e.call_event_id END";
@@ -58,31 +63,31 @@ const SITES_OF: &str =
 /// instead of reaching the selection by its index.
 fn event_counts(selection: &str) -> String {
     format!(
-        "SELECT e.file_id,substr(e.ts,1,10) AS day,e.kind,e.role,e.model,e.canonical,1 AS events,
-          e.call_ok IS 0 AS failed,e.call_ok IS 1 AS succeeded,
-          EXISTS(SELECT 1 FROM denials d WHERE d.event_id=e.id) AS denied,
-          EXISTS(SELECT 1 FROM denials d WHERE d.event_id=e.id AND d.reason_id='unknown') AS denied_reason_unknown,
-          (SELECT count(*) FROM denials d WHERE d.event_id=e.id) AS denial_rows,
-          (SELECT count(*) FROM denials d WHERE d.event_id=e.id AND d.reason_id='unknown') AS denial_rows_reason_unknown,
+        "SELECT e.transcript_id,substr(e.ts,1,10) AS day,e.kind,e.role,e.model,e.canonical,1 AS events,
+          {OUTCOME},
+          EXISTS(SELECT 1 FROM denial_rows d WHERE d.event_id=e.id) AS denied,
+          EXISTS(SELECT 1 FROM denial_rows d WHERE d.event_id=e.id AND d.reason_id='unknown') AS denied_reason_unknown,
+          (SELECT count(*) FROM denial_rows d WHERE d.event_id=e.id) AS denial_rows,
+          (SELECT count(*) FROM denial_rows d WHERE d.event_id=e.id AND d.reason_id='unknown') AS denial_rows_reason_unknown,
           coalesce(sum(c.parsed=1),0) AS sites,coalesce(sum(c.parsed=1 AND c.program IS NULL),0) AS sites_without_program,
-          count(c.id)>0 AS shell_calls,coalesce(max(c.parsed=0),0) AS unparsed_calls,
-          EXISTS(SELECT 1 FROM commands u WHERE u.event_id={SITES_OF} AND (u.parsed=0 OR u.program IS NULL)) AS unresolved_program
-         FROM event_rows e LEFT JOIN commands c ON c.event_id=e.id WHERE {selection} GROUP BY +e.id"
+          count(c.site)>0 AS shell_calls,coalesce(max(c.parsed=0),0) AS unparsed_calls,
+          EXISTS(SELECT 1 FROM command_rows u WHERE u.event_id={SITES_OF} AND (u.parsed=0 OR u.program IS NULL)) AS unresolved_program
+         FROM event_rows e LEFT JOIN command_rows c ON c.event_id=e.id WHERE {selection} GROUP BY +e.id"
     )
 }
 
 /// Each first-copy event's contribution to `daily_program_counts`, once per
 /// program its call's sites name, for the events `selection` picks from
-/// `event_rows e` joined to those sites as `commands c`.
+/// `event_rows e` joined to those sites as `command_rows c`.
 fn program_counts(selection: &str) -> String {
     format!(
-        "SELECT e.file_id,substr(e.ts,1,10) AS day,e.kind,e.role,e.model,c.program,1 AS events,
-          e.call_ok IS 0 AS failed,e.call_ok IS 1 AS succeeded,
-          EXISTS(SELECT 1 FROM denials d WHERE d.event_id=e.id) AS denied,
-          EXISTS(SELECT 1 FROM denials d WHERE d.event_id=e.id AND d.reason_id='unknown') AS denied_reason_unknown,
-          EXISTS(SELECT 1 FROM commands u WHERE u.event_id=c.event_id AND (u.parsed=0 OR u.program IS NULL)) AS unresolved_program,
+        "SELECT e.transcript_id,substr(e.ts,1,10) AS day,e.kind,e.role,e.model,c.program,1 AS events,
+          {OUTCOME},
+          EXISTS(SELECT 1 FROM denial_rows d WHERE d.event_id=e.id) AS denied,
+          EXISTS(SELECT 1 FROM denial_rows d WHERE d.event_id=e.id AND d.reason_id='unknown') AS denied_reason_unknown,
+          EXISTS(SELECT 1 FROM command_rows u WHERE u.event_id=c.event_id AND (u.parsed=0 OR u.program IS NULL)) AS unresolved_program,
           CASE WHEN e.kind='tool_call' THEN count(*) ELSE 0 END AS matching_sites
-         FROM event_rows e JOIN commands c ON c.event_id={SITES_OF}
+         FROM event_rows e JOIN command_rows c ON c.event_id={SITES_OF}
          WHERE {selection} AND e.canonical=1 AND c.program IS NOT NULL GROUP BY e.id,c.program"
     )
 }

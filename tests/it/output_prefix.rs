@@ -1,8 +1,19 @@
 use crate::common::{body, indexed, search_hits, stored, truncated};
 use crate::common::{parse_one, transcript};
 use sessidx::adapters::CLAUDE;
+use sessidx::model::Item;
+use sessidx::normalize::output_prefix;
 use sessidx::query::{self, Filters};
+use sessidx::redaction::Redacted;
 use std::time::Duration;
+
+/// The stored text of the result that a record holds.
+fn prefix_of(items: &[Item]) -> (Option<Redacted>, bool) {
+    let [Item::Result { output, .. }] = items else {
+        panic!("{items:?}");
+    };
+    output_prefix(output)
+}
 
 #[test]
 fn tool_output_prefix_is_bounded_and_raw_tail_remains_reachable() {
@@ -54,17 +65,17 @@ fn tool_output_prefix_is_bounded_and_raw_tail_remains_reachable() {
     let mut s = transcript(&CLAUDE);
     let mut record = fixture[0]["record"].clone();
     record["message"]["content"][0]["content"] = serde_json::json!("key=a ".repeat(341));
-    let event = s.parse(&record).remove(0);
-    assert!(event.text.as_ref().unwrap().len() <= 2048);
-    assert!(event.text_truncated);
+    let (text, truncated) = prefix_of(&s.parse(&record).1);
+    assert!(text.unwrap().len() <= 2048);
+    assert!(truncated);
     record["message"]["content"][0]["content"] = serde_json::json!([
         {"type":"text","text":"first"},
         {"type":"text","text":""},
         {"type":"text","text":"second"}
     ]);
-    let event = s.parse(&record).remove(0);
-    assert_eq!(event.text.as_deref(), Some("first\nsecond"));
-    assert!(!event.text_truncated);
+    let (text, truncated) = prefix_of(&s.parse(&record).1);
+    assert_eq!(text.as_deref(), Some("first\nsecond"));
+    assert!(!truncated);
 }
 
 #[test]
@@ -97,11 +108,7 @@ fn diagnostic_attachments_are_tool_outputs_without_creating_results() {
     assert_eq!(
         store
             .db
-            .query_row(
-                "SELECT count(*) FROM events WHERE kind='context'",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
+            .query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0))
             .unwrap(),
         1
     );
@@ -133,9 +140,9 @@ fn a_value_cut_by_the_prefix_limit_leaves_no_fragment() {
         let mut record = fixture[0]["record"].clone();
         record["message"]["content"][0]["content"] =
             serde_json::json!(format!("{pad} {head}{canary}\"}}"));
-        let event = parse_one(&CLAUDE, &record).remove(0);
-        let text = event.text.unwrap();
-        assert!(event.text_truncated);
+        let (text, truncated) = prefix_of(&parse_one(&CLAUDE, &record));
+        let text = text.unwrap();
+        assert!(truncated);
         assert!(text.starts_with(&pad), "{into}");
         if !head.is_empty() {
             assert!(text.contains(" {\"password\":\"["), "{into}");

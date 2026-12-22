@@ -9,7 +9,7 @@ use sessidx::{
     counting::{self, By, Metric},
     discovery::{self, Root, RootKind},
     memory,
-    query::{self, Coverage, Filters},
+    query::{self, Continuation, Coverage, Filters},
     redaction::redact,
     store::{Refresh, Store},
 };
@@ -73,7 +73,7 @@ enum Command {
     Show {
         /// A hit's ref (path:line), a session ID, a transcript path, or a codex://threads/ID link
         target: String,
-        /// Source lines to include on each side of a path:line target
+        /// Records to include on each side of a path:line target
         #[arg(long, default_value_t = 3)]
         around: usize,
         /// Return stored redacted conversation messages instead of raw source records
@@ -160,25 +160,16 @@ fn root(s: &str) -> Result<Root, String> {
     })
 }
 
-/// A page's place in a query over one snapshot of the index: events up to
-/// `high_water`, and the changes up to `revision`, which later changes are
-/// checked against.
-#[derive(Clone, Serialize, Deserialize)]
+/// Where a query goes on, bound to that query on one index.
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Cursor {
     version: u8,
     scope: String,
-    high_water: i64,
-    revision: i64,
-    /// The last event examined.
-    after: Option<query::Position>,
-    /// show: where the record at `after` resumes in its JSON text, as
-    /// `Coverage::within`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    within: Option<usize>,
+    from: Continuation,
 }
 
-const CURSOR_VERSION: u8 = 6;
+const CURSOR_VERSION: u8 = 7;
 
 fn scope(db: &rusqlite::Connection, request: &Value) -> Result<String> {
     let mut hash = Sha256::new();
@@ -191,51 +182,38 @@ fn scope(db: &rusqlite::Connection, request: &Value) -> Result<String> {
     Ok(hex::encode(hash.finalize()))
 }
 
-/// The snapshot a page reads: a new one without a cursor, or the cursor's
-/// unless `invalidated` finds a change since it that the later pages would
-/// read. Rule: docs/formats.md `cursor_invalidation`.
-fn snapshot(
+/// Where the page that `cursor` asks for starts, or `None` for a first page.
+fn resume(
     db: &rusqlite::Connection,
     cursor: Option<&str>,
     request: &Value,
-    invalidated: impl Fn(&Cursor) -> Result<bool>,
-) -> Result<Cursor> {
-    let revision: i64 = db.query_row("SELECT coalesce(max(id),0) FROM index_changes", [], |r| {
-        r.get(0)
-    })?;
+) -> Result<Option<Continuation>> {
     let Some(cursor) = cursor else {
-        return Ok(Cursor {
-            version: CURSOR_VERSION,
-            scope: scope(db, request)?,
-            high_water: db.query_row("SELECT coalesce(max(id),0) FROM event_rows", [], |r| {
-                r.get(0)
-            })?,
-            revision,
-            after: None,
-            within: None,
-        });
+        return Ok(None);
     };
     let cursor: Cursor = serde_json::from_str(cursor)
         .context("invalid cursor; restart the query without --cursor")?;
     anyhow::ensure!(
-        cursor.version == CURSOR_VERSION
-            && cursor
-                .after
-                .is_none_or(|(file, line, ordinal)| file >= 0 && line >= 0 && ordinal >= 0)
-            && cursor.high_water >= 0
-            && cursor.revision <= revision
-            && cursor.revision >= 0
-            && cursor.scope == scope(db, request)?
-            && !invalidated(&cursor)?,
+        cursor.version == CURSOR_VERSION && cursor.scope == scope(db, request)?,
         query::CURSOR_MISMATCH
     );
-    Ok(cursor)
+    Ok(Some(cursor.from))
 }
 
-fn encode(cursor: Option<Cursor>) -> Result<Option<String>> {
-    cursor
-        .map(|cursor| Ok(serde_json::to_string(&cursor)?))
-        .transpose()
+/// The cursor of the page after one of `request`.
+fn next(
+    db: &rusqlite::Connection,
+    request: &Value,
+    from: Option<Continuation>,
+) -> Result<Option<String>> {
+    from.map(|from| {
+        Ok(serde_json::to_string(&Cursor {
+            version: CURSOR_VERSION,
+            scope: scope(db, request)?,
+            from,
+        })?)
+    })
+    .transpose()
 }
 
 fn emit(kind: &str, value: Value) -> Result<()> {
@@ -443,13 +421,7 @@ fn search(path: &Path, roots: &[Root], query: &str, filters: Filters, limit: usi
     )
 }
 
-fn grep(
-    path: &Path,
-    roots: &[Root],
-    pattern: &str,
-    mut filters: Filters,
-    page: Page,
-) -> Result<i32> {
+fn grep(path: &Path, roots: &[Root], pattern: &str, filters: Filters, page: Page) -> Result<i32> {
     anyhow::ensure!(
         filters.narrowed(),
         "grep requires a narrowing filter: add --since, --until, --cwd, --session, or --agent"
@@ -457,35 +429,17 @@ fn grep(
     let (mut store, refresh) = refreshed_snapshot(path, roots)?;
     let db = &mut store.db;
     let request = json!(["grep", path, pattern, filters]);
-    // Files are read in ID order, so a change matters only from the file the
-    // cursor stopped in, and only to a file that held events then.
-    let snapshot = snapshot(db, page.cursor.as_deref(), &request, |c| {
-        Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM index_changes WHERE id>? AND first_event_id<=? AND file_id>=?)",
-            [c.revision, c.high_water, c.after.map_or(0, |a| a.0)],
-            |r| r.get(0),
-        )?)
-    })?;
-    filters.high_water = Some(snapshot.high_water);
-    let (hits, coverage) = query::scan(
+    let from = resume(db, page.cursor.as_deref(), &request)?;
+    let (hits, mut coverage) = query::scan(
         db,
         pattern,
         &filters,
         page.limit,
-        snapshot.after,
+        from.as_ref(),
         sessidx::BUDGET,
     )?;
-    finish_page(
-        "hit",
-        &hits,
-        &refresh,
-        &coverage,
-        encode(coverage.continuation.map(|after| Cursor {
-            after: Some(after),
-            ..snapshot
-        }))?,
-        "source_ranges",
-    )
+    let cursor = next(db, &request, coverage.continuation.take())?;
+    finish_page("hit", &hits, &refresh, &coverage, cursor, "source_ranges")
 }
 
 #[expect(
@@ -513,47 +467,19 @@ fn show(
     } else {
         json!(["show", path, target, around])
     };
-    // A replaced transcript has a new file ID, which `show_snapshot` refuses.
-    let snapshot = snapshot(db, cursor, &request, |_| Ok(false))?;
-    let (hits, coverage) = if messages {
-        query::show_messages_snapshot(
-            db,
-            target,
-            around,
-            role,
-            limit,
-            snapshot.after,
-            snapshot.within,
-            snapshot.high_water,
-        )?
+    let from = resume(db, cursor, &request)?;
+    let (hits, mut coverage) = if messages {
+        query::show_messages(db, target, around, role, limit, from.as_ref())?
     } else {
-        query::show_snapshot(
-            db,
-            target,
-            around,
-            limit,
-            snapshot.after,
-            snapshot.within,
-            snapshot.high_water,
-        )?
+        query::show(db, target, around, limit, from.as_ref())?
     };
     let (kind, unit) = if messages {
         ("message", "messages")
     } else {
         ("record", "source_ranges")
     };
-    finish_page(
-        kind,
-        &hits,
-        &refresh,
-        &coverage,
-        encode(coverage.continuation.map(|after| Cursor {
-            after: Some(after),
-            within: coverage.within,
-            ..snapshot
-        }))?,
-        unit,
-    )
+    let cursor = next(db, &request, coverage.continuation.take())?;
+    finish_page(kind, &hits, &refresh, &coverage, cursor, unit)
 }
 
 fn count(

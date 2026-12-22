@@ -106,13 +106,8 @@ fn literal(raw: &str) -> Option<String> {
 
 // Codex code-mode cmd literals and opaque expressions: tests/fixtures/code-mode.json.
 pub fn sites(source: &str) -> Vec<Site> {
-    let opaque = || Site {
-        program: None,
-        argv: Vec::new(),
-        parsed: false,
-    };
     if source.len() > 256 * 1024 {
-        return vec![opaque()];
+        return vec![Site::opaque()];
     }
     let mut out = Vec::new();
     let mut referenced = false;
@@ -141,7 +136,7 @@ pub fn sites(source: &str) -> Vec<Site> {
         }
     }
     if unparsed || referenced && out.is_empty() {
-        out.push(opaque());
+        out.push(Site::opaque());
     }
     out
 }

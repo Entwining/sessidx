@@ -1,14 +1,14 @@
-//! Dual access to the public views that join `sessions`. Rule: docs/formats.md
-//! `sql_join_views`.
+//! Dual access to the public views that join `transcripts`. Rule:
+//! docs/formats.md `sql_join_views`.
 //!
 //! SQLite cannot flatten a join into the right side of a `LEFT JOIN`, so there
-//! it materializes such a view whole, every event joined with its session,
+//! it materializes such a view whole, every event joined with its transcript,
 //! before the join can probe it. Each of these views defines its other
 //! columns in a `_base` view of one table, which does flatten there. For a
 //! statement whose plan materializes one of them, `sql` defines a temporary
 //! view of the same name over the `_base` view that reads the session's
 //! columns through subqueries on `file_id`, and keeps it only when the plan
-//! it gives materializes none of these views, keeps the `sessions` index
+//! it gives materializes none of these views, keeps the `transcripts` index
 //! searches the original made outside its materializations, and makes no
 //! more whole reads and searches that no equality narrows, such as one for a
 //! range of times, than the original made outside them.
@@ -17,7 +17,7 @@ use anyhow::Result;
 use rusqlite::Connection;
 use std::collections::HashSet;
 
-/// The views that join `sessions` and have a `_base` view.
+/// The views that join `transcripts` and have a `_base` view.
 const VIEWS: [&str; 4] = ["events", "canonical_events", "call_outcomes", "requests"];
 
 const SAVEPOINT: &str = "join_views";
@@ -61,11 +61,11 @@ impl Step {
         self.detail.starts_with("SEARCH ") && !self.detail.contains("=?")
     }
 
-    /// A search of `sessions` by session ID or path, which the swapped
+    /// A search of `transcripts` by session ID or path, which the swapped
     /// definition reads through a subquery that no index serves.
     fn searches_sessions(&self) -> bool {
         self.detail.starts_with("SEARCH ")
-            && [" INDEX sessions_id ", " INDEX sessions_path "]
+            && [" INDEX transcripts_session ", " INDEX transcripts_path "]
                 .into_iter()
                 .any(|index| self.detail.contains(index))
     }
@@ -108,12 +108,6 @@ impl Step {
             .is_some_and(|source| source.ends_with("_text") || source == "event_texts")
     }
 
-    /// A read of the other records of a message that `canonical_events`
-    /// joins into one text.
-    pub(crate) fn rebuilds_text(&self) -> bool {
-        self.source() == Some("canonical_events_fragment")
-    }
-
     /// A plan spells a view as the statement does, and SQLite matches names
     /// ignoring ASCII case.
     fn materializes(&self, view: &str) -> bool {
@@ -125,8 +119,7 @@ impl Step {
     }
 }
 
-/// The steps that materialize one of the views that join `sessions`, with
-/// the view.
+/// The steps that materialize one of `VIEWS`, with the view.
 pub fn materialized_views(plan: &[Step]) -> Vec<(&'static str, &Step)> {
     plan.iter()
         .filter_map(|step| {
@@ -194,9 +187,8 @@ fn define(db: &Connection, views: &[&str]) -> Result<()> {
 }
 
 /// `view` with its columns in order: those of `{view}_base` as they are, and
-/// each other one, a column of the row's session, by subquery. Every event
-/// row's file has a session row, which the writer inserts in the same
-/// transaction, so the rows equal those of the join.
+/// each other one, a column of the row's transcript, by subquery. Every row
+/// has a transcript, so the rows equal those of the join.
 fn definition(db: &Connection, view: &str) -> Result<String> {
     let columns = |name: &str| -> rusqlite::Result<Vec<String>> {
         db.prepare("SELECT name FROM pragma_table_info(?1)")?
@@ -222,7 +214,7 @@ fn definition(db: &Connection, view: &str) -> Result<String> {
     ))
 }
 
-/// Whether `after` materializes none of the views, keeps the `sessions`
+/// Whether `after` materializes none of the views, keeps the `transcripts`
 /// index searches `before` made outside its materializations, which the
 /// swapped definition turns into subqueries, and makes no more reads that
 /// grow with the history than `before` made outside them, apart from its

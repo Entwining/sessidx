@@ -347,10 +347,9 @@ fn cli_count_groupings_and_date_bounds_parse_at_the_boundary() {
 fn empty_grep_show_count_and_sql_results_exit_one_with_a_complete_end() {
     let serial = serial();
     let (_dir, store, roots) = three_agents();
-    let past_end = format!("{}:99", roots[0].path.display());
     for args in [
         vec!["grep", "absentneedle", "--agent", "claude"],
-        vec!["show", &past_end],
+        vec!["show", "claude-session", "--messages", "--role", "system"],
         vec!["count", "commands", "--agent", "pi"],
         vec!["sql", "SELECT 1 AS n WHERE 0"],
     ] {
@@ -445,7 +444,7 @@ fn unmatched_session_selectors_fail_naming_the_selector() {
 fn provenance_labels_are_unredacted_and_none_when_absent() {
     let serial = serial();
     let (_dir, store, roots) = three_agents();
-    let query = "SELECT DISTINCT role_source,kind_source,model_source,ok_source FROM events ORDER BY 1,2,3,4";
+    let query = "SELECT DISTINCT kind,ok_source FROM events ORDER BY 1,2";
     let rows = stream(
         &sessidx(&serial, &store.path, &roots, &["sql", query])
             .output()
@@ -463,27 +462,21 @@ fn provenance_labels_are_unredacted_and_none_when_absent() {
         .unwrap()
         .query_map([], |r| {
             Ok(json!({
-                "role_source": r.get::<_, String>(0)?,
-                "kind_source": r.get::<_, String>(1)?,
-                "model_source": r.get::<_, String>(2)?,
-                "ok_source": r.get::<_, String>(3)?,
+                "kind": r.get::<_, String>(0)?,
+                "ok_source": r.get::<_, Option<String>>(1)?,
             }))
         })
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert_eq!(shown, stored);
-    assert!(
-        stored
-            .iter()
-            .any(|r| r["kind_source"] == "root.type,message.content")
-    );
-    let count = |sql: &str| -> i64 { store.db.query_row(sql, [], |r| r.get(0)).unwrap() };
-    assert!(count("SELECT count(*) FROM events WHERE model IS NULL") > 0);
-    assert_eq!(
-        count("SELECT count(*) FROM events WHERE (model IS NULL)!=(model_source='none')"),
-        0
-    );
+    // A call or result names its evidence, `none` without any; no other kind
+    // has an outcome to name.
+    assert!(stored.iter().any(|r| r["ok_source"] == "none"));
+    for row in stored {
+        let outcome = row["kind"] == "tool_call" || row["kind"] == "tool_result";
+        assert_eq!(row["ok_source"].is_null(), !outcome, "{row}");
+    }
 }
 
 #[test]

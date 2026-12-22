@@ -1,10 +1,12 @@
 use super::{
-    Filters, IN_FLIGHT_LOOKUP,
-    page::{Body, COLUMNS, Coverage, Cut, Hit, PAGE_BYTES, Position, hit, line_len},
+    Filters, IN_FLIGHT_LOOKUP, Role,
+    page::{Body, Coverage, Cut, Hit, PAGE_BYTES, RECORD_COLUMNS, RECORDS, line_len, record},
     ranges::{CachedSource, display_range, read_verified_into},
+    resume::{Continuation, Reach},
     search::{EXCERPT_BYTES, match_window},
-    with_deadline,
+    session_transcripts, with_deadline,
 };
+use crate::{model::name, store::MAX_RECORD};
 use anyhow::{Context, Result};
 use regex::Regex;
 use rusqlite::{Connection, params_from_iter, types::Value};
@@ -29,12 +31,15 @@ const GREP_WORKERS: usize = 4;
 const CHUNK_ROWS: usize = 256;
 const CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 
+/// The file of a selected transcript, and the last line to read of it.
 #[derive(Clone)]
 struct SelectedFile {
-    file_id: i64,
+    transcript_id: i64,
     path: String,
+    agent: String,
     dev: u64,
     inode: u64,
+    last: i64,
     compressed: Option<bool>,
 }
 
@@ -47,24 +52,26 @@ impl SelectedFile {
 }
 
 struct RangeRow {
-    position: Position,
-    event_id: i64,
+    line: i64,
     byte_off: u64,
     byte_len: u64,
-    raw_hash: [u8; 32],
+    digest: [u8; 8],
 }
 
 impl RangeRow {
     fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
-            position: (row.get(0)?, row.get(1)?, row.get(2)?),
-            event_id: row.get(3)?,
-            byte_off: row.get(4)?,
-            byte_len: row.get(5)?,
-            raw_hash: row.get(6)?,
+            line: row.get(0)?,
+            byte_off: row.get(1)?,
+            byte_len: row.get(2)?,
+            digest: row.get(3)?,
         })
     }
 }
+
+/// A transcript and the first line in it that is still to be read, or
+/// `i64::MAX` once it was read to its end.
+type Place = (i64, i64);
 
 struct WorkChunk {
     file: SelectedFile,
@@ -73,24 +80,15 @@ struct WorkChunk {
     source: Option<CachedSource>,
 }
 
-enum RowOutcome {
-    Hit {
-        event_id: i64,
-        body: Body,
-        cut: Vec<Cut>,
-        bytes: u64,
-    },
-    Miss {
-        position: Position,
-        bytes: u64,
-    },
-    Unavailable {
-        position: Position,
-    },
+struct RowOutcome {
+    line: i64,
+    /// How many bytes were read, or `None` for a range that is unavailable.
+    bytes: Option<u64>,
+    hit: Option<(Body, Vec<Cut>)>,
 }
 
 struct ChunkOutcome {
-    file_id: i64,
+    transcript_id: i64,
     file_done: bool,
     rows: Vec<RowOutcome>,
     stopped_early: bool,
@@ -99,24 +97,24 @@ struct ChunkOutcome {
 }
 
 struct ScanState {
-    cursor: Position,
+    next: Place,
     hits: Vec<Hit>,
     coverage: Coverage,
     used: usize,
     limit: usize,
 }
 
-/// Matches `pattern` against the source ranges of the selected sessions'
-/// events after `after`, in file ID and line order, until `limit` hits or
-/// `budget`. Scans an initial prefix serially so early hits stop with minimal
-/// work, then scans bounded chunks in parallel while committing coverage and
-/// cursors in exact order. Rule: docs/formats.md `grep_traversal`.
+/// Matches `pattern` against the source ranges of the selected records from
+/// `from` on, each transcript in line order, until `limit` hits or `budget`.
+/// Scans an initial prefix serially so early hits stop with minimal work,
+/// then scans bounded chunks in parallel while committing coverage and cursors
+/// in exact order. Rule: docs/formats.md `grep_traversal`.
 pub fn scan(
     db: &mut Connection,
     pattern: &str,
     filters: &Filters,
     limit: usize,
-    after: Option<Position>,
+    from: Option<&Continuation>,
     budget: Duration,
 ) -> Result<(Vec<Hit>, Coverage)> {
     anyhow::ensure!(
@@ -124,8 +122,20 @@ pub fn scan(
         "grep requires a narrowing filter: add --since, --until, --cwd, --session, or --agent"
     );
     let deadline = Instant::now() + budget;
+    let session = match &filters.session {
+        Some(selector) => {
+            let selected = session_transcripts(db, selector)?;
+            Some(from.map_or(selected, Continuation::session))
+        }
+        None => None,
+    };
+    let reach = Reach::new(db, from)?;
     let mut state = ScanState {
-        cursor: after.unwrap_or((0, 0, 0)),
+        next: match (from, &session) {
+            (Some(from), _) => (from.at.0, from.at.1),
+            (None, Some(session)) => (session[0], 0),
+            (None, None) => (0, 0),
+        },
         hits: Vec::new(),
         coverage: Coverage::default(),
         used: 0,
@@ -133,25 +143,24 @@ pub fn scan(
     };
     let stopped = with_deadline(db, deadline, |db| -> Result<bool> {
         let pattern = Regex::new(pattern).context("invalid grep regex")?;
-        let mut files = selected_files(db, filters, state.cursor.0)?;
-        let (events, event_args) = filters.event_sql();
-        // Rule: docs/formats.md `line_role_record`.
+        let mut files = selected_files(db, filters, session.as_deref(), state.next.0, &reach)?;
+        let (records, record_args) = record_sql(filters);
         let mut stmt = db.prepare(&format!(
-            "SELECT e.file_id,e.line_no,e.ordinal,e.id,e.byte_off,e.byte_len,e.raw_hash FROM event_rows e
-             WHERE e.file_id=? AND (e.line_no,e.ordinal)>(?,?) AND e.line_role_first=1 AND {events}
-              AND NOT {IN_FLIGHT_LOOKUP}
-             ORDER BY e.line_no,e.ordinal"
+            "SELECT e.line_no,e.byte_off,e.byte_len,e.digest FROM records e
+             WHERE e.transcript_id=? AND e.line_no>=? AND e.line_no<=? AND e.byte_len<={MAX_RECORD}
+              AND {records} AND NOT {IN_FLIGHT_LOOKUP}
+             ORDER BY e.line_no"
         ))?;
         // Only matches need display metadata. Both statements share the
         // caller's snapshot. Rule: docs/formats.md `grep_traversal`.
         let mut display = db.prepare(&format!(
-            "SELECT {COLUMNS} FROM event_rows e JOIN sessions s ON s.file_id=e.file_id WHERE e.id=?"
+            "SELECT {RECORD_COLUMNS} FROM {RECORDS} WHERE r.transcript_id=? AND r.line_no=?"
         ))?;
         scan_files(
             &mut stmt,
             &mut display,
             &mut files,
-            &event_args,
+            &record_args,
             &pattern,
             deadline,
             &mut state,
@@ -159,8 +168,10 @@ pub fn scan(
     })?
     .unwrap_or(true);
     if stopped {
+        let (transcript, line) = state.next;
         state.coverage.incomplete = true;
-        state.coverage.continuation = Some(state.cursor);
+        state.coverage.continuation =
+            Some(reach.go_on(db, session.as_deref(), (transcript, line, 0), None)?);
     }
     Ok((state.hits, state.coverage))
 }
@@ -169,45 +180,35 @@ fn scan_files(
     stmt: &mut rusqlite::Statement<'_>,
     display: &mut rusqlite::Statement<'_>,
     files: &mut [SelectedFile],
-    event_args: &[Value],
+    record_args: &[Value],
     pattern: &Regex,
     deadline: Instant,
     state: &mut ScanState,
 ) -> Result<bool> {
     let mut file_idx = 0;
-    let mut read_pos = state.cursor;
+    let mut read_pos = state.next;
     let mut serial_left = SERIAL_PREFIX_ROWS;
     let mut source: Option<CachedSource> = None;
     let mut buf = Vec::new();
 
     'serial: while file_idx < files.len() {
         let file = &files[file_idx];
-        let (line, ordinal) = if file.file_id == read_pos.0 {
-            (read_pos.1, read_pos.2)
-        } else {
-            (0, 0)
-        };
-        let mut rows = stmt.query(params_from_iter(
-            [file.file_id, line, ordinal]
-                .map(Value::Integer)
-                .into_iter()
-                .chain(event_args.iter().cloned()),
-        ))?;
+        let mut rows = file.ranges(stmt, read_pos, record_args)?;
         loop {
             if Instant::now() >= deadline {
                 return Ok(true);
             }
             let Some(row) = rows.next()? else {
-                state.cursor = (file.file_id, i64::MAX, i64::MAX);
-                read_pos = state.cursor;
+                state.next = (file.transcript_id, i64::MAX);
+                read_pos = state.next;
                 file_idx += 1;
                 break;
             };
             serial_left -= 1;
             let row = RangeRow::read(row)?;
-            read_pos = row.position;
-            let outcome = eval_row(file, row, pattern, &mut source, &mut buf)?;
-            if commit_row(outcome, state, display)? {
+            read_pos = (file.transcript_id, row.line + 1);
+            let outcome = eval_row(file, &row, pattern, &mut source, &mut buf)?;
+            if commit_row(file.transcript_id, outcome, state, display)? {
                 return Ok(true);
             }
             if serial_left == 0 {
@@ -226,7 +227,7 @@ fn scan_files(
     if let Some(cached) = source
         && files[file_idx].is_compressed()
     {
-        compressed_sources.insert(files[file_idx].file_id, cached);
+        compressed_sources.insert(files[file_idx].transcript_id, cached);
     }
 
     while file_idx < files.len() {
@@ -238,7 +239,7 @@ fn scan_files(
             files,
             &mut file_idx,
             &mut read_pos,
-            event_args,
+            record_args,
             &mut compressed_sources,
             deadline,
         )?;
@@ -250,10 +251,10 @@ fn scan_files(
             if let Some(src) = outcome.source
                 && !outcome.file_done
             {
-                compressed_sources.insert(outcome.file_id, src);
+                compressed_sources.insert(outcome.transcript_id, src);
             }
             for row in outcome.rows {
-                if commit_row(row, state, display)? {
+                if commit_row(outcome.transcript_id, row, state, display)? {
                     return Ok(true);
                 }
             }
@@ -264,17 +265,17 @@ fn scan_files(
                 return Ok(true);
             }
             if outcome.file_done {
-                state.cursor = (outcome.file_id, i64::MAX, i64::MAX);
+                state.next = (outcome.transcript_id, i64::MAX);
             }
         }
     }
     Ok(false)
 }
 
-/// Whether `batch` already holds a chunk of `file_id`. A compressed file gets
-/// one chunk per batch, because its decoder only reads forward.
-fn decoder_busy(batch: &[WorkChunk], file_id: i64) -> bool {
-    batch.iter().any(|c| c.file.file_id == file_id)
+/// Whether `batch` already holds a chunk of `transcript_id`. A compressed file
+/// gets one chunk per batch, because its decoder only reads forward.
+fn decoder_busy(batch: &[WorkChunk], transcript_id: i64) -> bool {
+    batch.iter().any(|c| c.file.transcript_id == transcript_id)
 }
 
 /// Pulls up to [`GREP_WORKERS`] bounded chunks from the ordered file stream.
@@ -285,8 +286,8 @@ fn load_chunk_batch(
     stmt: &mut rusqlite::Statement<'_>,
     files: &mut [SelectedFile],
     file_idx: &mut usize,
-    read_pos: &mut Position,
-    event_args: &[Value],
+    read_pos: &mut Place,
+    record_args: &[Value],
     compressed_sources: &mut HashMap<i64, CachedSource>,
     deadline: Instant,
 ) -> Result<Vec<WorkChunk>> {
@@ -297,20 +298,10 @@ fn load_chunk_batch(
         }
         let file = &mut files[*file_idx];
         let compressed = file.is_compressed();
-        if batch.len() >= GREP_WORKERS || (compressed && decoder_busy(&batch, file.file_id)) {
+        if batch.len() >= GREP_WORKERS || (compressed && decoder_busy(&batch, file.transcript_id)) {
             break;
         }
-        let (line, ordinal) = if file.file_id == read_pos.0 {
-            (read_pos.1, read_pos.2)
-        } else {
-            (0, 0)
-        };
-        let mut rows = stmt.query(params_from_iter(
-            [file.file_id, line, ordinal]
-                .map(Value::Integer)
-                .into_iter()
-                .chain(event_args.iter().cloned()),
-        ))?;
+        let mut rows = file.ranges(stmt, *read_pos, record_args)?;
         let mut chunk_rows = Vec::new();
         let mut chunk_bytes = 0u64;
         let mut more_in_file = false;
@@ -325,16 +316,16 @@ fn load_chunk_batch(
                 break;
             }
             chunk_bytes = chunk_bytes.saturating_add(item.byte_len);
-            *read_pos = item.position;
+            *read_pos = (file.transcript_id, item.line + 1);
             chunk_rows.push(item);
         }
         let file_done = !more_in_file;
         if file_done {
-            *read_pos = (file.file_id, i64::MAX, i64::MAX);
+            *read_pos = (file.transcript_id, i64::MAX);
             *file_idx += 1;
         }
         let source = if compressed {
-            compressed_sources.remove(&file.file_id)
+            compressed_sources.remove(&file.transcript_id)
         } else {
             None
         };
@@ -383,7 +374,7 @@ fn scan_chunk(chunk: WorkChunk, pattern: &Regex, deadline: Instant) -> ChunkOutc
             stopped_early = true;
             break;
         }
-        match eval_row(&chunk.file, row, pattern, &mut source, &mut buf) {
+        match eval_row(&chunk.file, &row, pattern, &mut source, &mut buf) {
             Ok(outcome) => rows.push(outcome),
             Err(e) => {
                 error = Some(e);
@@ -392,7 +383,7 @@ fn scan_chunk(chunk: WorkChunk, pattern: &Regex, deadline: Instant) -> ChunkOutc
         }
     }
     ChunkOutcome {
-        file_id: chunk.file.file_id,
+        transcript_id: chunk.file.transcript_id,
         file_done: chunk.file_done,
         rows,
         stopped_early,
@@ -407,87 +398,69 @@ fn scan_chunk(chunk: WorkChunk, pattern: &Regex, deadline: Instant) -> ChunkOutc
 
 /// Evaluates one indexed range against its verified source file and `pattern`.
 /// Shared by both serial and chunked paths so verification and `display_range`
-/// error propagation are identical.
+/// error propagation are identical. A record that did not parse is no hit.
+/// Rule: docs/formats.md `record_rows`.
 fn eval_row(
     file: &SelectedFile,
-    row: RangeRow,
+    row: &RangeRow,
     pattern: &Regex,
     source: &mut Option<CachedSource>,
     buf: &mut Vec<u8>,
 ) -> Result<RowOutcome> {
-    let position = row.position;
-    match read_verified_into(
+    let read = read_verified_into(
         &file.path,
         (file.dev, file.inode),
-        &row.raw_hash,
+        row.digest,
         row.byte_off,
         row.byte_len,
         source,
         buf,
-    ) {
-        Ok(()) => {
-            let bytes = buf.len() as u64;
-            if matches_bytes(pattern, buf) {
-                let (body, cut) = excerpt(display_range(buf)?.to_string(), pattern);
-                Ok(RowOutcome::Hit {
-                    event_id: row.event_id,
-                    body,
-                    cut,
-                    bytes,
-                })
-            } else {
-                Ok(RowOutcome::Miss { position, bytes })
-            }
-        }
-        Err(_) => Ok(RowOutcome::Unavailable { position }),
-    }
+    );
+    let hit = if read.is_ok() && matches_bytes(pattern, buf) {
+        display_range(&file.agent, buf)
+            .with_context(|| format!("cannot print {}:{}", file.path, row.line))?
+            .map(|record| excerpt(record.to_string(), pattern))
+    } else {
+        None
+    };
+    Ok(RowOutcome {
+        line: row.line,
+        bytes: read.ok().map(|()| buf.len() as u64),
+        hit,
+    })
 }
 
 /// Commits one evaluated row into `state`, returning `true` when the page is
 /// full or `limit` has been reached.
 fn commit_row(
+    transcript_id: i64,
     outcome: RowOutcome,
     state: &mut ScanState,
     display: &mut rusqlite::Statement<'_>,
 ) -> Result<bool> {
-    Ok(match outcome {
-        RowOutcome::Hit {
-            event_id,
-            body,
-            cut,
-            bytes,
-        } => {
-            if state.hits.len() >= state.limit {
-                return Ok(true);
-            }
-            let mut item = display.query_row([event_id], hit)?;
-            item.body = body;
-            item.cut = cut;
-            let size = line_len(&item, "hit");
-            if !state.hits.is_empty() && state.used + size > PAGE_BYTES {
-                return Ok(true);
-            }
-            state.cursor = item.position;
-            state.coverage.records += 1;
-            state.coverage.bytes += bytes;
-            state.used += size;
-            state.hits.push(item);
-            state.hits.len() >= state.limit
+    let RowOutcome { line, bytes, hit } = outcome;
+    if let Some((body, cut)) = hit {
+        if state.hits.len() >= state.limit {
+            return Ok(true);
         }
-        RowOutcome::Miss { position, bytes } => {
-            state.cursor = position;
-            state.coverage.records += 1;
-            state.coverage.bytes += bytes;
-            false
+        let mut item = display.query_row([transcript_id, line], record)?;
+        item.body = body;
+        item.cut = cut;
+        let size = line_len(&item, "hit");
+        if !state.hits.is_empty() && state.used + size > PAGE_BYTES {
+            return Ok(true);
         }
-        RowOutcome::Unavailable { position } => {
-            state.cursor = position;
-            state.coverage.records += 1;
-            state.coverage.unavailable_ranges += 1;
-            state.coverage.incomplete = true;
-            false
-        }
-    })
+        state.used += size;
+        state.hits.push(item);
+    }
+    state.next = (transcript_id, line + 1);
+    state.coverage.records += 1;
+    state.coverage.bytes += bytes.unwrap_or(0);
+    if bytes.is_none() {
+        state.coverage.unavailable_ranges += 1;
+        state.coverage.incomplete = true;
+    }
+    Ok(state.hits.len() >= state.limit)
 }
 
 fn matches_bytes(pattern: &Regex, bytes: &[u8]) -> bool {
@@ -528,14 +501,74 @@ fn excerpt(display: String, pattern: &Regex) -> (Body, Vec<Cut>) {
     )
 }
 
-/// The transcripts `filters` selects, from `first` on, in file ID order,
-/// with their indexed device and inode so each range verifies source identity
-/// without a per-row lookup.
-fn selected_files(db: &Connection, filters: &Filters, first: i64) -> Result<Vec<SelectedFile>> {
+impl SelectedFile {
+    /// The ranges to read of this file, all or from the place reading stands
+    /// at in it.
+    fn ranges<'s>(
+        &self,
+        stmt: &'s mut rusqlite::Statement<'_>,
+        read_pos: Place,
+        record_args: &[Value],
+    ) -> Result<rusqlite::Rows<'s>> {
+        let first = if self.transcript_id == read_pos.0 {
+            read_pos.1
+        } else {
+            0
+        };
+        let range = [self.transcript_id, first, self.last].map(Value::Integer);
+        Ok(stmt.query(params_from_iter(
+            range.into_iter().chain(record_args.iter().cloned()),
+        ))?)
+    }
+}
+
+/// The filters on records `e` themselves: time, and role, where a record has
+/// that of each of its events and is the assistant's when it states a request.
+/// Rule: docs/formats.md `record_role`.
+fn record_sql(filters: &Filters) -> (String, Vec<Value>) {
+    let mut conditions = vec!["1=1".to_owned()];
+    let mut args = Vec::new();
+    for (op, time) in [(">=", filters.since), ("<", filters.until)] {
+        if let Some(time) = time {
+            conditions.push(format!("e.ts_ms{op}?"));
+            args.push(Value::Integer(time.as_millisecond()));
+        }
+    }
+    if let Some(role) = filters.role {
+        let on_line = "x.transcript_id=e.transcript_id AND x.line_no=e.line_no";
+        let mut has = format!("EXISTS(SELECT 1 FROM event_rows x WHERE {on_line} AND x.role=?)");
+        if role == Role::Assistant {
+            has = format!("({has} OR EXISTS(SELECT 1 FROM request_rows x WHERE {on_line}))");
+        }
+        conditions.push(has);
+        args.push(Value::Text(name(role)));
+    }
+    (conditions.join(" AND "), args)
+}
+
+/// The transcripts `filters` selects, in the order of `session` or, without
+/// one, by ID from `first` on, with their indexed device and inode so each
+/// range verifies source identity without a per-row lookup.
+fn selected_files(
+    db: &Connection,
+    filters: &Filters,
+    session: Option<&[i64]>,
+    first: i64,
+    reach: &Reach,
+) -> Result<Vec<SelectedFile>> {
     let (sessions, mut args) = filters.session_sql(db)?;
-    let mut conditions = vec![sessions, "s.file_id>=?".to_owned()];
-    args.push(Value::Integer(first));
-    // A transcript outside the window holds no event the time filter keeps.
+    let mut conditions = vec![sessions];
+    match session {
+        Some(session) => {
+            conditions.push(format!("s.id IN ({})", vec!["?"; session.len()].join(",")));
+            args.extend(session.iter().map(|id| Value::Integer(*id)));
+        }
+        None => {
+            conditions.push("s.id>=?".into());
+            args.push(Value::Integer(first));
+        }
+    }
+    // A transcript outside the window holds no record the time filter keeps.
     if let Some(since) = filters.since() {
         conditions.push("s.max_ts>=?".into());
         args.push(Value::Text(since));
@@ -544,19 +577,26 @@ fn selected_files(db: &Connection, filters: &Filters, first: i64) -> Result<Vec<
         conditions.push("s.min_ts<?".into());
         args.push(Value::Text(until));
     }
-    Ok(db
+    let mut files = db
         .prepare(&format!(
-            "SELECT s.file_id,s.path,f.dev,f.inode FROM sessions s JOIN files f ON f.id=s.file_id WHERE {} ORDER BY s.file_id",
+            "SELECT s.id,s.path,s.agent,f.dev,f.inode FROM transcripts s JOIN files f ON f.id=s.file_id WHERE {} ORDER BY s.id",
             conditions.join(" AND ")
         ))?
         .query_map(params_from_iter(args), |r| {
+            let transcript_id = r.get(0)?;
             Ok(SelectedFile {
-                file_id: r.get(0)?,
+                transcript_id,
                 path: r.get(1)?,
-                dev: r.get(2)?,
-                inode: r.get(3)?,
+                agent: r.get(2)?,
+                dev: r.get(3)?,
+                inode: r.get(4)?,
+                last: reach.of(transcript_id),
                 compressed: None,
             })
         })?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if let Some(session) = session {
+        files.sort_by_key(|file| session.iter().position(|id| *id == file.transcript_id));
+    }
+    Ok(files)
 }

@@ -1,5 +1,5 @@
 use crate::{
-    model::{Denial, Event},
+    model::{Denial, Outcome},
     normalize::text,
 };
 use regex::Regex;
@@ -30,19 +30,36 @@ pub struct Wording {
     pub line: fn(&str, bool) -> Option<&'static str>,
 }
 
+/// What the output of a result has said so far.
+#[derive(Default)]
+struct Stated {
+    ok: Option<bool>,
+    denials: Vec<Denial>,
+}
+
 /// Reads the denials that the output of a result words, for a record that
-/// carries its own error flag.
-pub fn flagged_result(e: &mut Event, output: &Value, wording: &Wording) {
-    flag_blocks(output, wording, e, &mut true);
+/// carries its own error flag: `ok` is what that says.
+pub fn flagged_result(ok: Option<bool>, output: &Value, wording: &Wording) -> Vec<Denial> {
+    let mut stated = Stated {
+        ok,
+        ..Stated::default()
+    };
+    flag_blocks(output, wording, &mut stated, &mut true);
+    stated.denials
 }
 
 /// Reads the outcome and denials of a result that only its output states:
-/// script summaries, shell and MCP transports, and rejections.
-pub fn script_result(e: &mut Event, output: &Value) {
+/// script summaries, shell and MCP transports, and rejections. `rejected` is
+/// the channel of the rejection that the reply as a whole is.
+pub fn script_result(output: &Value, rejected: Option<&'static str>) -> (Outcome, Vec<Denial>) {
     let mut texts = Vec::new();
-    structured(output, &mut texts, e, 0);
+    let mut stated = Stated {
+        denials: rejected.map(Denial::channel).into_iter().collect(),
+        ..Stated::default()
+    };
+    structured(output, &mut texts, &mut stated, 0);
     let mut codes = Vec::new();
-    let mut failed = e.ok == Some(false);
+    let mut failed = stated.ok == Some(false);
     for s in &texts {
         for capture in EXIT.captures_iter(s) {
             if let Ok(code) = capture[1].parse::<i64>() {
@@ -54,22 +71,33 @@ pub fn script_result(e: &mut Event, output: &Value) {
         {
             failed = true;
         }
-        script_denials(s, e);
+        script_denials(s, &mut stated);
     }
-    failed |= !e.denials.is_empty() || codes.iter().any(|n| *n != 0);
+    failed |= !stated.denials.is_empty() || codes.iter().any(|n| *n != 0);
     // Mixed shell/MCP outcomes: tests/fixtures/outcomes.jsonl.
-    if failed || e.ok_source == "none" && !codes.is_empty() {
-        e.ok = Some(!failed);
-        e.ok_source = "text";
+    if failed || stated.ok.is_none() && !codes.is_empty() {
+        stated.ok = Some(!failed);
     }
-    e.exit_code = codes
+    let exit_code = codes
         .iter()
         .copied()
         .find(|n| *n != 0)
         .or_else(|| codes.first().copied());
+    // Rule: docs/formats.md `exit_code_outcome`.
+    let source = match stated.ok {
+        None => "none",
+        ok if ok == exit_code.map(|n| n == 0) => "exit_code",
+        Some(_) => "text",
+    };
+    let outcome = Outcome {
+        ok: stated.ok,
+        source,
+        exit_code,
+    };
+    (outcome, stated.denials)
 }
 
-fn structured(v: &Value, texts: &mut Vec<String>, e: &mut Event, depth: usize) {
+fn structured(v: &Value, texts: &mut Vec<String>, stated: &mut Stated, depth: usize) {
     // String values are parsed again as JSON, so the parser's own nesting
     // limit does not bound this recursion; deeper values stay unclassified.
     if depth > 32 {
@@ -79,13 +107,12 @@ fn structured(v: &Value, texts: &mut Vec<String>, e: &mut Event, depth: usize) {
     match v {
         Value::Array(a) => {
             for v in a {
-                structured(v, texts, e, depth);
+                structured(v, texts, stated, depth);
             }
         }
         Value::Object(m) => {
             if let Some(error) = m.get("isError").and_then(Value::as_bool) {
-                e.ok = Some(!error && e.ok != Some(false));
-                e.ok_source = "text";
+                stated.ok = Some(!error && stated.ok != Some(false));
                 // A call that Codex skips returns its reason as the only text
                 // of a failed result; in any other the words are the
                 // server's. Rule: docs/formats.md `codex_rejection_position`.
@@ -96,7 +123,7 @@ fn structured(v: &Value, texts: &mut Vec<String>, e: &mut Event, depth: usize) {
                         .map(Vec::as_slice)
                     && let Some(source) = item["text"].as_str().and_then(crate::adapters::rejection)
                 {
-                    crate::adapters::reject(e, source);
+                    crate::adapters::reject(&mut stated.denials, source);
                 }
             }
             // Codex Promise outcomes and shell transports: tests/fixtures/outcomes.jsonl.
@@ -107,22 +134,22 @@ fn structured(v: &Value, texts: &mut Vec<String>, e: &mut Event, depth: usize) {
                         .or_else(|| m.get("error"))
                         .map(|r| r.get("message").map(text).unwrap_or_else(|| text(r)))
                         .unwrap_or_default();
-                    e.ok = Some(false);
-                    e.ok_source = "text";
+                    stated.ok = Some(false);
                     if let Some(source) = crate::adapters::rejection(&reason) {
-                        crate::adapters::reject(e, source);
+                        crate::adapters::reject(&mut stated.denials, source);
                     }
                     if reason
                         .trim_start()
                         .starts_with("Command blocked by PreToolUse hook:")
                     {
-                        e.denials
+                        stated
+                            .denials
                             .push(codex_hook_denial("batch_hook", reason.trim_start()));
                     }
                 } else if status == "fulfilled"
                     && let Some(v) = m.get("value")
                 {
-                    structured(v, texts, e, depth);
+                    structured(v, texts, stated, depth);
                 }
                 return;
             }
@@ -135,14 +162,14 @@ fn structured(v: &Value, texts: &mut Vec<String>, e: &mut Event, depth: usize) {
                 .is_some_and(|t| t == "input_text" || t == "text")
             {
                 if let Some(v) = m.get("text") {
-                    structured(v, texts, e, depth);
+                    structured(v, texts, stated, depth);
                 }
                 return;
             }
             // Codex {i,result}/{index,result} envelopes: tests/fixtures/outcomes.jsonl.
             for key in ["content", "results", "items", "result"] {
                 if let Some(v) = m.get(key) {
-                    structured(v, texts, e, depth);
+                    structured(v, texts, stated, depth);
                 }
             }
             // Labeled shell/MCP transports: tests/fixtures/envelopes.json.
@@ -155,17 +182,17 @@ fn structured(v: &Value, texts: &mut Vec<String>, e: &mut Event, depth: usize) {
                     || v.get("isError").and_then(Value::as_bool).is_some()
                         && v.get("content").is_some())
                 {
-                    structured(v, texts, e, depth);
+                    structured(v, texts, stated, depth);
                 }
             }
         }
-        Value::String(s) => string_outcome(s, texts, e, depth),
+        Value::String(s) => string_outcome(s, texts, stated, depth),
         _ => {}
     }
 }
 
 /// A string value's script summary, and the JSON values it holds.
-fn string_outcome(s: &str, texts: &mut Vec<String>, e: &mut Event, depth: usize) {
+fn string_outcome(s: &str, texts: &mut Vec<String>, stated: &mut Stated, depth: usize) {
     let mut candidate = s.trim();
     let truncated = candidate.starts_with("Warning: truncated output");
     if candidate.starts_with("Script completed")
@@ -192,7 +219,7 @@ fn string_outcome(s: &str, texts: &mut Vec<String>, e: &mut Event, depth: usize)
     let mut parsed = false;
     while let Some(Ok(v)) = values.next() {
         if matches!(v, Value::Object(_) | Value::Array(_)) {
-            structured(&v, texts, e, depth);
+            structured(&v, texts, stated, depth);
             parsed = true;
         } else {
             break;
@@ -205,7 +232,7 @@ fn string_outcome(s: &str, texts: &mut Vec<String>, e: &mut Event, depth: usize)
                 structured(
                     &serde_json::json!({"status":"rejected","reason":reason}),
                     texts,
-                    e,
+                    stated,
                     depth,
                 );
             }
@@ -698,22 +725,22 @@ fn leading_marker(text: &str) -> Option<(&'static str, Marker)> {
     parse_marker(slot).map(|m| ("hook", m))
 }
 
-fn flag_blocks(v: &Value, wording: &Wording, e: &mut Event, leading: &mut bool) {
+fn flag_blocks(v: &Value, wording: &Wording, stated: &mut Stated, leading: &mut bool) {
     match v {
         Value::String(s) => {
-            flag_denials(s, wording, e, *leading);
+            flag_denials(s, wording, stated, *leading);
             if !s.trim().is_empty() {
                 *leading = false;
             }
         }
         Value::Array(a) => {
             for v in a {
-                flag_blocks(v, wording, e, leading);
+                flag_blocks(v, wording, stated, leading);
             }
         }
         Value::Object(m) => {
             if let Some(v) = m.get("text").or_else(|| m.get("content")) {
-                flag_blocks(v, wording, e, leading);
+                flag_blocks(v, wording, stated, leading);
             }
         }
         _ => {}
@@ -721,7 +748,7 @@ fn flag_blocks(v: &Value, wording: &Wording, e: &mut Event, leading: &mut bool) 
 }
 
 /// The denial a script error carries from a hook.
-fn script_denials(s: &str, e: &mut Event) {
+fn script_denials(s: &str, stated: &mut Stated) {
     let Some(payload) = s.trim_start().strip_prefix("Script error:") else {
         return;
     };
@@ -730,39 +757,40 @@ fn script_denials(s: &str, e: &mut Event) {
         .starts_with("Command blocked by PreToolUse hook:")
     {
         let denial = codex_hook_denial("hook", payload.trim_start());
-        if !e.denials.contains(&denial) {
-            e.denials.push(denial);
+        if !stated.denials.contains(&denial) {
+            stated.denials.push(denial);
         }
     }
 }
 
-fn flag_denials(s: &str, wording: &Wording, e: &mut Event, leading: bool) {
+fn flag_denials(s: &str, wording: &Wording, stated: &mut Stated, leading: bool) {
     // Native success and hook-check errors: tests/fixtures/hook-check.jsonl.
-    if e.ok == Some(true) {
+    if stated.ok == Some(true) {
         return;
     }
     // A marker replaces the frozen sentences for its block. Rules:
     // docs/formats.md `reason_marker`, `marker_denial`, `pi_blocked_default`.
-    if leading && e.ok == Some(false) {
+    if leading && stated.ok == Some(false) {
         if let Some((source, marker)) = leading_marker(s.trim_start()) {
-            e.denials.push(Denial::from_marker(source, marker));
+            stated.denials.push(Denial::from_marker(source, marker));
             return;
         } else if Some(s.trim()) == wording.blocked {
-            e.denials.push(Denial::channel("hook"));
+            stated.denials.push(Denial::channel("hook"));
         }
     }
     for line in s.lines() {
         let line = line.trim();
         let source = if line.starts_with("Script error: Command blocked by PreToolUse hook:")
             || (line.starts_with("PreToolUse:") || line.starts_with("Error: PreToolUse:"))
-                && (line.contains("DENIED:") || e.ok == Some(false) && line.contains("hook error:"))
+                && (line.contains("DENIED:")
+                    || stated.ok == Some(false) && line.contains("hook error:"))
         {
             Some("hook")
-        } else if e.ok == Some(false)
+        } else if stated.ok == Some(false)
             && (line.starts_with("DENIED:") || line.starts_with("Blocked by agent-guard:"))
         {
             Some("guard")
-        } else if e.ok == Some(false) && s.trim_start().starts_with(line) {
+        } else if stated.ok == Some(false) && s.trim_start().starts_with(line) {
             (wording.line)(line, leading)
         } else {
             None
@@ -770,8 +798,8 @@ fn flag_denials(s: &str, wording: &Wording, e: &mut Event, leading: bool) {
         if let Some(source) = source {
             let (class, id) = reason_id(line);
             let denial = Denial::legacy(source, class, id);
-            if !e.denials.contains(&denial) {
-                e.denials.push(denial);
+            if !stated.denials.contains(&denial) {
+                stated.denials.push(denial);
             }
         }
     }
