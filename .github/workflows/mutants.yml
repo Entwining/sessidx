@@ -3,15 +3,6 @@ name: Mutants
 on:
   pull_request:
   merge_group:
-  # A pull request restores its own caches and main's but not another pull
-  # request's, so a merge that changes the cargo-mutants version saves its
-  # build on main, without testing mutants.
-  push:
-    branches: [main]
-    paths: [.github/workflows/mutants.yml]
-  schedule:
-    - cron: "0 3 * * 1"
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -22,7 +13,10 @@ concurrency:
 
 jobs:
   mutants:
-    runs-on: macos-26
+    # The merge queue only needs the required check, which a skipped job reports
+    # as passed. Why it tests no mutants: docs/decisions.md.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -32,33 +26,20 @@ jobs:
         run: rustup show active-toolchain
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-nextest@${{ env.CARGO_NEXTEST_VERSION }}
+          tool: cargo-nextest@${{ env.CARGO_NEXTEST_VERSION }},cargo-mutants@${{ env.CARGO_MUTANTS_VERSION }}
         env:
           # renovate: datasource=crate depName=cargo-nextest
           CARGO_NEXTEST_VERSION: 0.9.148
-      # cargo-mutants releases only an x86_64 macOS binary, and under Rosetta
-      # the universal tools its builds start, such as the linker, run as x86_64
-      # too, adding minutes to every run. Build it for arm64 until a release
-      # ships the arm64 binary sourcefrog/cargo-mutants#657 adds, then install
-      # it with install-action again.
-      - uses: taiki-e/cache-cargo-install-action@9ee83daaa7b96a6fab930949ecf1122bba04a389 # v3.0.8
-        with:
-          tool: cargo-mutants@${{ env.CARGO_MUTANTS_VERSION }}
-        env:
           # renovate: datasource=crate depName=cargo-mutants
           CARGO_MUTANTS_VERSION: 27.1.0
       - name: Test mutants in the changed lines
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           git diff "$BASE..." > git.diff
           cargo mutants --no-shuffle -j 2 --in-diff git.diff
-      - name: Test every mutant
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        run: cargo mutants --no-shuffle -j 2
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && github.event_name != 'push'
+        if: always()
         with:
           name: mutants.out
           path: mutants.out

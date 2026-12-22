@@ -1,6 +1,6 @@
 # Installation
 
-Sessidx is developed and tested only on Apple Silicon macOS. Install it with Homebrew:
+Sessidx supports only Apple Silicon macOS. Install it with Homebrew:
 
 ```sh
 brew install entwining/tap/sessidx

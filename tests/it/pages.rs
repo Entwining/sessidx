@@ -218,7 +218,7 @@ fn grep_shows_a_short_record_whole_and_cuts_on_character_boundaries() {
 #[test]
 fn grep_moves_a_hit_that_does_not_fit_to_the_next_page() {
     let serial = serial();
-    let text: String = (0..60)
+    let text: String = (0..100)
         .map(|i| {
             let record = json!({"type":"user","uuid":format!("u{i}"),"sessionId":"pages","timestamp":"2026-10-01T00:00:00Z","message":{"role":"user","content":format!("pairneedle {}", "c".repeat(1000))}});
             format!("{record}\n")
@@ -270,7 +270,7 @@ fn grep_moves_a_hit_that_does_not_fit_to_the_next_page() {
         .iter()
         .flat_map(|(p, _)| p.iter().filter_map(|r| r["line_no"].as_u64()))
         .collect();
-    assert_eq!(lines, (1..=60).collect::<Vec<_>>());
+    assert_eq!(lines, (1..=100).collect::<Vec<_>>());
     // A page ends only where the next page's first hit would not fit it.
     for pair in grep.windows(2) {
         let (rows, sizes) = &pair[0];
