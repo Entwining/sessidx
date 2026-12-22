@@ -1,6 +1,6 @@
 # Sessidx
 
-Sessidx indexes local Claude Code, Codex, Pi, Antigravity CLI, and GitHub Copilot CLI session logs, and a log of the commands a person types in a shell, into SQLite for two uses: lookup (find the session where something happened, the context behind a commit, a past failure) and retrospective counting by agent, model, role, and week with honest denominators. It replaces grepping gigabytes of logs per question and rewriting a throwaway parser per retrospective.
+Sessidx indexes local Claude Code, Codex, Pi, Antigravity CLI, GitHub Copilot CLI, and OpenCode 2 sessions, and a log of the commands a person types in a shell, into SQLite for two uses: lookup (find the session where something happened, the context behind a commit, a past failure) and retrospective counting by agent, model, role, and week with honest denominators. It replaces grepping gigabytes of logs per question and rewriting a throwaway parser per retrospective.
 
 The caller is almost always an agent with a shell, on the machine that wrote the logs, and it learns Sessidx from the [`sessidx` skill](skills/sessidx/SKILL.md) alone. Over three weeks on the maintainer's two Macs agents made about 5,700 calls, 65% of them `sql`, the rest `search`, `show`, and `grep`, and under 1% `count`. So the relations `sql` reads are the interface used most, a call the agent makes on its own costs it a model turn that takes longer than any query here, while several calls in one shell command cost one, and agents pipe results through `jq` and often keep only the first lines.
 
@@ -8,7 +8,7 @@ The caller is almost always an agent with a shell, on the machine that wrote the
 
 - **Start from that caller.** What matters is what an agent can observe: a wrong answer, a result that passes for complete, a secret in the output, a wait, an extra call, an error that does not say what to do next. Count the calls a question takes, not only the time one call takes.
 - **Ship what is reasonable and useful in real use.** A reproduced defect or a claim nobody measured holds a change back; a risk that could exist does not. A gain every call pays for is worth taking when it is found, without waiting for a budget to be exceeded.
-- **Sort a concern by whether the logs agents write and the calls agents make can produce it.** The logs are written by known programs, which append records and compress, archive, or move a finished file, and the index can always be rebuilt from them. Skip a condition only a constructed input reaches, unless covering it is small, and say in the rule what stays uncovered.
+- **Sort a concern by whether the logs agents write and the calls agents make can produce it.** Agents append to logs and compress, archive, or move a finished file. OpenCode 2 updates records in SQLite and can undo turns. The index can always be rebuilt from these sources. Skip a condition only a constructed input reaches, unless covering it is small, and say in the rule what stays uncovered.
 - **Improve what every query uses before adding a shape for one query.** Correct plans, relations an agent reads without guessing, honest status, and errors that name the cause serve questions nobody predicted. Add a verb or flag where a real lookup failed without it or where the SQL workaround loses selector safety, bounded paging, or honest completeness.
 - **Fix the cause where it is owned.** A second code path kept equal to the first by a test, a case for one log, or a raised limit leaves the cause in place. A schema or parser version bump costs users one reindex, which is cheap next to keeping a worse design.
 - **Measure on the real logs.** A claim about a lookup result, a count, database size, or speed is unverified until it is measured with a build into a scratch database from the real roots. A design that held up in a database or search engine is worth borrowing and citing in the rule's `docs/formats.md` row, and its reputation elsewhere is not evidence here.
@@ -17,8 +17,8 @@ The caller is almost always an agent with a shell, on the machine that wrote the
 
 ## Never
 
-- Write to a source log, or open a network connection.
-- Store or print log text that has not passed redaction.
+- Write to a source, or open a network connection.
+- Store or print log text that has not passed redaction. Reading an agent's SQLite database through a private APFS clone, removed before its first row is read, is reading.
 - Let a result pass for complete when it is not: every result states `complete` and `stale`, an error carries its recovery instruction, and nothing an agent needs exists only on stderr or in the exit code.
 - Let a query wait without bound, or need a daemon, a config file, an environment variable, or a manual step on the ordinary path.
 - Report a count whose parts do not add up to the population it names.

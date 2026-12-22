@@ -6,6 +6,7 @@
 mod adapters;
 mod agy;
 mod cli;
+mod clone;
 mod commands;
 mod common;
 mod compressed;
@@ -19,6 +20,7 @@ mod join_views;
 mod lookup;
 mod memory;
 mod messages;
+mod opencode;
 mod outcomes;
 mod output_prefix;
 mod pages;

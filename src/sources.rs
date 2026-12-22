@@ -18,6 +18,7 @@ use std::{
 pub enum Status {
     Missing,
     Unreadable,
+    Unsupported,
     /// The agent's program writes a form its adapter does not know.
     Changed,
 }
@@ -67,7 +68,7 @@ impl Asked<'_> {
 impl Observed {
     /// What is wrong with this root, if anything is: `files` are those under
     /// any root that could not be read.
-    fn trouble(&self, given: bool, files: &[(PathBuf, String)]) -> Option<Trouble> {
+    fn trouble(&self, given: bool, files: &[(PathBuf, Status, String)]) -> Option<Trouble> {
         let source = self.root.source.name();
         let path = self.root.path.display();
         let (status, reason) = match &self.presence {
@@ -91,10 +92,20 @@ impl Observed {
             ),
             Presence::Missing => return None,
             Presence::Present => {
-                let under = files.iter().filter(|(f, _)| f.starts_with(&self.root.path));
+                let under = files
+                    .iter()
+                    .filter(|(f, ..)| f.starts_with(&self.root.path));
                 let mut under: Vec<_> = under.collect();
-                under.sort();
-                let (file, error) = under.first()?;
+                under.sort_by_key(|(f, ..)| f);
+                let (file, status, error) = under.first()?;
+                if *status == Status::Unsupported {
+                    return Some(Trouble {
+                        source,
+                        path: path.to_string(),
+                        status: *status,
+                        reason: format!("{}: {error}", file.display()),
+                    });
+                }
                 let file = file.display();
                 let (what, them, then) = match under.len() {
                     1 => (
@@ -129,7 +140,7 @@ impl Observed {
 /// them leaves the answer incomplete.
 pub fn troubles(
     observed: &[Observed],
-    files: &[(PathBuf, String)],
+    files: &[(PathBuf, Status, String)],
     asked: &Asked,
 ) -> (Vec<Trouble>, bool) {
     let mut named = Vec::new();
@@ -142,7 +153,7 @@ pub fn troubles(
             continue;
         }
         if let Some(trouble) = seen.trouble(asked.given, files) {
-            counted = true;
+            counted |= trouble.status != Status::Unsupported;
             named.push(trouble);
         } else if shell && matches!(seen.presence, Presence::Missing) {
             // A statement that reads the relation asks for this source.
@@ -315,7 +326,7 @@ pub struct SourceReport {
 pub fn report(
     db: &Connection,
     observed: &[Observed],
-    files: &[(PathBuf, String)],
+    files: &[(PathBuf, Status, String)],
     changed: &[Trouble],
     given: bool,
 ) -> Result<Vec<SourceReport>> {

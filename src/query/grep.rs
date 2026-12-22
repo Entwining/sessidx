@@ -1,7 +1,7 @@
 use super::{
     Filters, IN_FLIGHT_LOOKUP, Role,
     page::{Body, Coverage, Cut, Hit, PAGE_BYTES, RECORD_COLUMNS, RECORDS, line_len, record},
-    ranges::{CachedSource, display_range, read_verified_into},
+    ranges::{CachedSource, Databases, display_range, read_verified_into},
     resume::{Continuation, Reach},
     search::{EXCERPT_BYTES, match_window},
     session_transcripts, with_deadline,
@@ -45,24 +45,43 @@ struct SelectedFile {
 
 impl SelectedFile {
     fn is_compressed(&mut self) -> bool {
-        *self
-            .compressed
-            .get_or_insert_with(|| !Path::new(&self.path).exists())
+        *self.compressed.get_or_insert_with(|| {
+            match crate::adapters::named(&self.agent).map(|a| &a.find) {
+                Some(crate::adapters::Find::Database(_)) => false,
+                _ => !Path::new(&self.path).exists(),
+            }
+        })
     }
 }
 
 struct RangeRow {
     line: i64,
-    byte_off: u64,
+    byte_off: Option<u64>,
+    text: Option<Vec<u8>>,
     byte_len: u64,
     digest: [u8; 8],
 }
 
 impl RangeRow {
+    fn load(&mut self, file: &SelectedFile, db: &mut Databases) {
+        if self.byte_off.is_none() {
+            self.text = db
+                .read(
+                    &file.agent,
+                    &file.path,
+                    self.line,
+                    self.byte_len,
+                    self.digest,
+                )
+                .ok();
+        }
+    }
+
     fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             line: row.get(0)?,
             byte_off: row.get(1)?,
+            text: None,
             byte_len: row.get(2)?,
             digest: row.get(3)?,
         })
@@ -97,6 +116,7 @@ struct ChunkOutcome {
 }
 
 struct ScanState {
+    databases: Databases,
     next: Place,
     hits: Vec<Hit>,
     coverage: Coverage,
@@ -131,6 +151,7 @@ pub fn scan(
     };
     let reach = Reach::new(db, from)?;
     let mut state = ScanState {
+        databases: Databases::new(db, deadline),
         next: match (from, &session) {
             (Some(from), _) => (from.at.0, from.at.1),
             (None, Some(session)) => (session[0], 0),
@@ -173,6 +194,7 @@ pub fn scan(
         state.coverage.continuation =
             Some(reach.go_on(db, session.as_deref(), (transcript, line, 0), None)?);
     }
+    state.coverage.unreadable = state.databases.unreadable;
     Ok((state.hits, state.coverage))
 }
 
@@ -205,7 +227,8 @@ fn scan_files(
                 break;
             };
             serial_left -= 1;
-            let row = RangeRow::read(row)?;
+            let mut row = RangeRow::read(row)?;
+            row.load(file, &mut state.databases);
             read_pos = (file.transcript_id, row.line + 1);
             let outcome = eval_row(file, &row, pattern, &mut source, &mut buf)?;
             if commit_row(file.transcript_id, outcome, state, display)? {
@@ -234,7 +257,7 @@ fn scan_files(
         if Instant::now() >= deadline {
             return Ok(true);
         }
-        let batch = load_chunk_batch(
+        let mut batch = load_chunk_batch(
             stmt,
             files,
             &mut file_idx,
@@ -245,6 +268,17 @@ fn scan_files(
         )?;
         if batch.is_empty() {
             return Ok(true);
+        }
+        for chunk in &mut batch {
+            if !chunk.rows.first().is_some_and(|row| row.byte_off.is_none()) {
+                continue;
+            }
+            for row in &mut chunk.rows {
+                if Instant::now() >= deadline {
+                    return Ok(true);
+                }
+                row.load(&chunk.file, &mut state.databases);
+            }
         }
         let outcomes = run_chunk_batch(batch, pattern, deadline)?;
         for outcome in outcomes {
@@ -407,17 +441,25 @@ fn eval_row(
     source: &mut Option<CachedSource>,
     buf: &mut Vec<u8>,
 ) -> Result<RowOutcome> {
-    let read = read_verified_into(
-        &file.path,
-        (file.dev, file.inode),
-        row.digest,
-        row.byte_off,
-        row.byte_len,
-        source,
-        buf,
-    );
-    let hit = if read.is_ok() && matches_bytes(pattern, buf) {
-        display_range(&file.agent, buf)
+    let read = if let Some(offset) = row.byte_off {
+        read_verified_into(
+            &file.path,
+            (file.dev, file.inode),
+            row.digest,
+            offset,
+            row.byte_len,
+            source,
+            buf,
+        )
+        .ok()
+        .map(|()| buf.as_slice())
+    } else {
+        row.text.as_deref()
+    };
+    let hit = if let Some(bytes) = read
+        && matches_bytes(pattern, bytes)
+    {
+        display_range(&file.agent, bytes)
             .with_context(|| format!("cannot print {}:{}", file.path, row.line))?
             .map(|record| excerpt(record.to_string(), pattern))
     } else {
@@ -425,7 +467,7 @@ fn eval_row(
     };
     Ok(RowOutcome {
         line: row.line,
-        bytes: read.ok().map(|()| buf.len() as u64),
+        bytes: read.map(|bytes| bytes.len() as u64),
         hit,
     })
 }

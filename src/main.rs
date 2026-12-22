@@ -487,12 +487,26 @@ fn search(path: &Path, roots: &Roots, query: &str, filters: Filters, limit: usiz
     )
 }
 
+fn source_errors(refresh: &mut Refresh, coverage: &mut Coverage, asked: &Asked) {
+    if coverage.unreadable.is_empty() {
+        return;
+    }
+    for (file, reason) in std::mem::take(&mut coverage.unreadable) {
+        if !refresh.problems.iter().any(|(path, ..)| path == &file) {
+            refresh
+                .problems
+                .push((file, sources::Status::Unreadable, reason));
+        }
+    }
+    refresh.answer(asked);
+}
+
 fn grep(path: &Path, roots: &Roots, pattern: &str, filters: Filters, page: Page) -> Result<i32> {
     anyhow::ensure!(
         filters.narrowed(),
         "grep requires a narrowing filter: add --since, --until, --cwd, --session, or --agent"
     );
-    let (mut store, refresh) = refreshed_snapshot(path, roots, &filters.agent)?;
+    let (mut store, mut refresh) = refreshed_snapshot(path, roots, &filters.agent)?;
     let db = &mut store.db;
     let request = json!(["grep", path, pattern, filters]);
     let from = resume(db, page.cursor.as_deref(), &request)?;
@@ -505,6 +519,11 @@ fn grep(path: &Path, roots: &Roots, pattern: &str, filters: Filters, page: Page)
         sessidx::BUDGET,
     )?;
     let cursor = next(db, &request, coverage.continuation.take())?;
+    source_errors(
+        &mut refresh,
+        &mut coverage,
+        &roots.asked(&filters.agent, false),
+    );
     finish_page("hit", &hits, &refresh, &coverage, cursor, "source_ranges")
 }
 
@@ -526,7 +545,7 @@ fn show(
         messages || role.is_none(),
         "--role applies to show --messages"
     );
-    let (store, refresh) = refreshed_snapshot(path, roots, &[])?;
+    let (store, mut refresh) = refreshed_snapshot(path, roots, &[])?;
     let db = &store.db;
     let request = if messages {
         json!(["show_messages", path, target, around, role])
@@ -545,6 +564,7 @@ fn show(
         ("record", "source_ranges")
     };
     let cursor = next(db, &request, coverage.continuation.take())?;
+    source_errors(&mut refresh, &mut coverage, &roots.asked(&[], false));
     finish_page(kind, &hits, &refresh, &coverage, cursor, unit)
 }
 
@@ -598,7 +618,7 @@ fn doctor(path: &Path, roots: &Roots) -> Result<i32> {
     doctor["sources"] = json!(sources::report(
         db,
         &refresh.observed,
-        &refresh.unreadable,
+        &refresh.problems,
         &refresh.changed,
         roots.given
     )?);

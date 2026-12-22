@@ -16,7 +16,7 @@ use serde_json::Value;
 /// of it. Rule: docs/formats.md `record_rows`.
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) struct Place {
-    pub(super) offset: u64,
+    pub(super) offset: Option<u64>,
     pub(super) length: u64,
     pub(super) digest: [u8; 8],
 }

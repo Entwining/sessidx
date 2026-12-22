@@ -1,3 +1,6 @@
+#[path = "database.rs"]
+mod database;
+
 use super::{
     MAX_RECORD, Store,
     derived::{delete_file, delete_from, mark, settle},
@@ -30,10 +33,14 @@ pub(super) enum FileCoverage {
     Ready,
     DeferredTail,
     BudgetExhausted,
+    Unsupported,
+    Unreadable,
 }
 impl ToSql for FileCoverage {
     fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
         match self {
+            Self::Unsupported => "unsupported",
+            Self::Unreadable => "unreadable",
             Self::Ready => "ready",
             Self::DeferredTail => "deferred_tail",
             Self::BudgetExhausted => "budget_exhausted",
@@ -54,6 +61,8 @@ impl ToSql for Digest {
 impl FromSql for FileCoverage {
     fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
         match value.as_str()? {
+            "unsupported" => Ok(Self::Unsupported),
+            "unreadable" => Ok(Self::Unreadable),
             "ready" => Ok(Self::Ready),
             "deferred_tail" => Ok(Self::DeferredTail),
             "budget_exhausted" => Ok(Self::BudgetExhausted),
@@ -101,12 +110,14 @@ pub(super) struct FileMeta {
     pub(super) parser: i64,
     look: Look,
     status: FileCoverage,
+    reason: Option<String>,
 }
 
 impl FileMeta {
     pub(super) fn load_all(db: &Connection) -> Result<std::collections::HashMap<String, Self>> {
-        let mut stmt =
-            db.prepare("SELECT path,id,source,parser,dev,inode,size,stamp,status FROM files")?;
+        let mut stmt = db.prepare(
+            "SELECT path,id,source,parser,dev,inode,size,stamp,status,reason FROM files",
+        )?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get(0)?,
@@ -121,6 +132,7 @@ impl FileMeta {
                         stamp: r.get(7)?,
                     },
                     status: r.get(8)?,
+                    reason: r.get(9)?,
                 },
             ))
         })?;
@@ -177,7 +189,10 @@ impl FileMeta {
                 && self.look.size < look.size
                 && ends.iter().all(|end| {
                     let mut bytes = vec![0; end.length.min(MAX_RECORD as u64) as usize];
-                    source.file.read_exact_at(&mut bytes, end.offset).is_ok()
+                    source
+                        .file
+                        .read_exact_at(&mut bytes, end.offset.expect("log offset"))
+                        .is_ok()
                         && sha256(&bytes) == end.digest
                 })
     }
@@ -207,8 +222,8 @@ pub(super) struct IndexedFile {
     pub(super) changed: bool,
     pub(super) records: usize,
     pub(super) coverage: FileCoverage,
-    /// Why the file could not be opened; its rows stay as they were.
-    pub(super) unreadable: Option<String>,
+    /// Why the file could not be read.
+    pub(super) reason: Option<String>,
 }
 
 impl IndexedFile {
@@ -217,7 +232,7 @@ impl IndexedFile {
             changed: false,
             records: 0,
             coverage,
-            unreadable: None,
+            reason: None,
         }
     }
 }
@@ -233,6 +248,9 @@ impl Store {
         cached: Option<&FileMeta>,
         deadline: Option<Instant>,
     ) -> Result<Option<IndexedFile>> {
+        if let Some((adapter, db)) = kind.database() {
+            return self.index_database(adapter, db, path, cached, deadline);
+        }
         if let Some(coverage) = cached.and_then(|o| o.unchanged(kind, path, discovered)) {
             return Ok(Some(IndexedFile::unchanged(coverage)));
         }
@@ -241,27 +259,13 @@ impl Store {
             Ok(None) => return Ok(None),
             Err(e) => {
                 return Ok(Some(IndexedFile {
-                    unreadable: Some(e.to_string()),
+                    reason: Some(e.to_string()),
                     ..IndexedFile::unchanged(FileCoverage::Ready)
                 }));
             }
         };
         let tx = self.db.transaction()?;
-        let old = cached.filter(|old| old.source == kind.name());
-        // Another agent's log now has this path.
-        if let (Some(other), None) = (cached, old) {
-            delete_file(&tx, other.id)?;
-            settle(&tx, None)?;
-        }
-        let file_id = match old {
-            Some(old) => old.id,
-            // What was read fills the row in below.
-            None => {
-                tx.prepare_cached("INSERT INTO files(path,source,dev,inode,size,stamp,parser,status) VALUES (?,?,0,0,0,'',0,'ready')")?
-                    .execute([&path.to_string_lossy(), kind.name()])?;
-                tx.last_insert_rowid()
-            }
-        };
+        let (file_id, old) = file_row(&tx, kind, path, cached)?;
         let batch = match kind {
             RootKind::Agent(adapter) => {
                 index_log(&tx, file_id, adapter, path, old, &source, deadline)?
@@ -281,13 +285,37 @@ impl Store {
             changed: true,
             records: batch.records,
             coverage: batch.coverage,
-            unreadable: None,
+            reason: None,
         }))
     }
 }
 
-/// A record as its row describes it, by length and digest.
-type Stored = (u64, [u8; 8]);
+fn file_row<'a>(
+    tx: &Transaction,
+    kind: RootKind,
+    path: &Path,
+    cached: Option<&'a FileMeta>,
+) -> Result<(i64, Option<&'a FileMeta>)> {
+    let old = cached.filter(|old| old.source == kind.name());
+    // Another agent's log now has this path.
+    if let (Some(other), None) = (cached, old) {
+        delete_file(tx, other.id)?;
+        settle(tx, None)?;
+    }
+    let file_id = match old {
+        Some(old) => old.id,
+        // What was read fills the row in below.
+        None => {
+            tx.prepare_cached("INSERT INTO files(path,source,dev,inode,size,stamp,parser,status) VALUES (?,?,0,0,0,'',0,'budget_exhausted')")?
+                    .execute([&path.to_string_lossy(), kind.name()])?;
+            tx.last_insert_rowid()
+        }
+    };
+    Ok((file_id, old))
+}
+
+/// A record as its row describes it, by number, length and digest.
+type Stored = (u64, u64, [u8; 8]);
 
 /// What the index holds of a log it has read.
 struct Known {
@@ -365,11 +393,11 @@ impl Known {
         if old.goes_on(source, &ends) {
             return Ok(Some(Start {
                 resumes: true,
-                stored: self.stored_after(tx, self.cursor.line)?,
+                stored: stored_from(tx, self.transcript_id, self.cursor.line + 1)?,
                 reader: source.records_from(self.cursor.offset)?,
             }));
         }
-        let stored = self.stored_after(tx, 0)?;
+        let stored = stored_from(tx, self.transcript_id, 0)?;
         // An earlier comparison ran out of time and left records behind the
         // cursor, which the memory stored there does not know.
         if stored.len() as u64 > self.cursor.line {
@@ -382,7 +410,7 @@ impl Known {
                 return Ok(None);
             }
             match read_record(&mut *reader, &mut buffer) {
-                Ok((length, true)) if *record == (length, sha256(&buffer)) => {}
+                Ok((length, true)) if (record.1, record.2) == (length, sha256(&buffer)) => {}
                 _ => return from_first(stored),
             }
         }
@@ -392,16 +420,19 @@ impl Known {
             reader,
         }))
     }
-
-    fn stored_after(&self, tx: &Transaction, line: u64) -> Result<Vec<Stored>> {
-        Ok(tx
-            .prepare_cached("SELECT byte_len,digest FROM records WHERE transcript_id=? AND line_no>? ORDER BY line_no")?
-            .query_map(params![self.transcript_id, line], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?)
-    }
 }
 
-/// A transcript whose log is being read.
+fn stored_from(tx: &Transaction, id: i64, line: u64) -> Result<Vec<Stored>> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT line_no,byte_len,digest FROM records
+             WHERE transcript_id=? AND line_no>=? ORDER BY line_no",
+        )?
+        .query_map(params![id, line], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// A transcript being read.
 struct Reading<'t> {
     tx: &'t Transaction<'t>,
     transcript_id: i64,
@@ -415,7 +446,24 @@ struct Reading<'t> {
     first_event: Option<i64>,
 }
 
-impl Reading<'_> {
+impl<'t> Reading<'t> {
+    fn new(
+        tx: &'t Transaction<'t>,
+        transcript_id: i64,
+        transcript: Transcript,
+        stored: Vec<Stored>,
+    ) -> Self {
+        Self {
+            tx,
+            transcript_id,
+            transcript,
+            stored: stored.into_iter(),
+            records: 0,
+            first_line: None,
+            first_event: None,
+        }
+    }
+
     /// Takes in the next record and returns whether it parsed. The parser sees
     /// also a record whose rows stay, for what it remembers.
     fn record(&mut self, line: u64, bytes: Option<&[u8]>, place: Place) -> Result<bool> {
@@ -425,10 +473,10 @@ impl Reading<'_> {
             .as_ref()
             .map_or_else(Default::default, |v| self.transcript.parse(v));
         if let Some(stored) = self.stored.next() {
-            if stored == (place.length, place.digest) {
+            if stored == (line, place.length, place.digest) {
                 return Ok(parsed.is_some());
             }
-            delete_from(self.tx, self.transcript_id, line)?;
+            delete_from(self.tx, self.transcript_id, line.min(stored.0))?;
             self.stored = Vec::new().into_iter();
         }
         let event = Record::insert(self.tx, self.transcript_id, line, time, place)?.insert_items(
@@ -444,11 +492,11 @@ impl Reading<'_> {
 
     /// Writes what the transcript's records have established, and derives
     /// what its new rows and a changed identity touch.
-    fn finish(&self, known: Option<&Known>, errors: u64) -> Result<()> {
+    fn finish(&self, known: Option<(&str, &Option<String>)>, errors: u64) -> Result<()> {
         let (tx, id, state) = (self.tx, self.transcript_id, &self.transcript.state);
         // Its rows derive from its identity and its start.
-        let renamed = known.is_some_and(|known| {
-            known.session_id != *state.session_id || known.started_at != state.first_ts
+        let renamed = known.is_some_and(|(session, start)| {
+            session != &*state.session_id || *start != state.first_ts
         });
         if renamed {
             mark(tx, id, 0)?;
@@ -515,15 +563,7 @@ fn index_log(
             .execute(params![file_id, path.to_string_lossy(), adapter.name])?;
         (tx.last_insert_rowid(), source.records_from(0)?)
     };
-    let mut reading = Reading {
-        tx,
-        transcript_id,
-        transcript,
-        stored: stored.into_iter(),
-        records: 0,
-        first_line: None,
-        first_event: None,
-    };
+    let mut reading = Reading::new(tx, transcript_id, transcript, stored);
     let end = read_lines(
         &mut *reader,
         source.compressed,
@@ -541,7 +581,12 @@ fn index_log(
         if !compared {
             delete_from(tx, transcript_id, cursor.line + 1)?;
         }
-        reading.finish(known.as_ref(), cursor.errors)?;
+        reading.finish(
+            known
+                .as_ref()
+                .map(|k| (k.session_id.as_str(), &k.started_at)),
+            cursor.errors,
+        )?;
     }
     Ok(Some(Batch {
         cursor: Cursor {
@@ -659,7 +704,7 @@ fn read_lines(
             }));
         }
         let place = Place {
-            offset: cursor.offset,
+            offset: Some(cursor.offset),
             length,
             digest: sha256(&buffer),
         };

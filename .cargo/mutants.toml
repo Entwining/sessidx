@@ -7,6 +7,8 @@ test_tool = "nextest"
 # the reason for each. A pattern also hides every future mutant it matches, so
 # keep each one as narrow as the mutant names allow.
 exclude_re = [
+  # SQLite's open flags are distinct bits, so `^` joins them as `|` does.
+  'src/clone\.rs:\d+:\d+: replace \| with \^ in connect',
   # Defensive 256 KiB source caps: only an input of exactly 256 KiB, or one
   # above it, behaves differently, and no recorded command approaches the cap.
   'src/(code_mode|shell)\.rs:\d+:\d+: replace > with (==|>=) in sites',
@@ -68,6 +70,9 @@ exclude_re = [
   'src/query/grep\.rs:\d+:\d+: replace \* with (\+|/)$',
   'src/query/grep\.rs:\d+:\d+: replace SelectedFile::is_compressed -> bool with (true|false)',
   'src/query/grep\.rs:\d+:\d+: delete ! in SelectedFile::is_compressed',
+  # Treating a database as compressed stats each transcript's nonexistent
+  # path and serializes its chunks. Its records still come from the clone.
+  'src/query/grep\.rs:\d+:\d+: delete match arm Some\(crate::adapters::Find::Database\(_\)\) in SelectedFile::is_compressed',
   'src/query/grep\.rs:\d+:\d+: replace -= with (\+=|/=) in scan_files',
   'src/query/grep\.rs:\d+:\d+: delete ! in scan_files',
   'src/query/grep\.rs:\d+:\d+: replace > with (==|<|>=) in load_chunk_batch',
