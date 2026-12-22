@@ -132,6 +132,8 @@ pub struct Coverage {
     /// search, which has no cursor: the sessions it matched and what returned
     /// fewer.
     pub ranked: Option<Ranked>,
+    /// `end.not_recorded`: what the answer took that an agent never writes.
+    pub not_recorded: std::collections::BTreeMap<String, Vec<&'static str>>,
 }
 
 /// Data lines per page, in bytes. Rule: docs/formats.md `display_page`.

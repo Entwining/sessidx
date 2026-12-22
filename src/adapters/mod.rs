@@ -8,7 +8,7 @@ use crate::{
     normalize::{stored_time, string, timestamp},
     shell::Site,
 };
-use clap::{ValueEnum, builder::PossibleValue};
+use clap::builder::{OsStringValueParser, TypedValueParser};
 use jiff::Timestamp;
 use serde::{Serialize, Serializer, de::DeserializeOwned};
 use serde_json::Value;
@@ -36,6 +36,11 @@ pub const ADAPTERS: &[&Adapter] = &[
 pub struct Adapter {
     /// What `--agent`, `--root` and the `agent` column call it.
     pub name: &'static str,
+    /// What its maker calls it, for `doctor` and errors.
+    pub product: &'static str,
+    /// How far its reader is trusted: `full` or `lookup`, a word `doctor`
+    /// prints and nothing reads.
+    pub level: &'static str,
     /// Raised when this agent's file reads a record differently, so that only
     /// its transcripts are read again. Rule: docs/formats.md
     /// `parser_version`.
@@ -52,6 +57,9 @@ pub struct Adapter {
     pub shells: &'static [(&'static str, CommandField)],
     /// What a link to one of its sessions starts with.
     pub links: &'static [&'static str],
+    /// The public relations and `relation.column`s it never fills; a final `*`
+    /// stands for the rest of a name. Rule: docs/formats.md `not_recorded`.
+    pub not_recorded: &'static [&'static str],
 }
 
 /// The input field that states a shell tool's command.
@@ -121,15 +129,22 @@ pub fn named(name: &str) -> Option<&'static Adapter> {
     ADAPTERS.iter().copied().find(|a| a.name == name)
 }
 
-/// `--agent` takes a name in the table.
-impl ValueEnum for &'static Adapter {
-    fn value_variants<'a>() -> &'a [Self] {
-        ADAPTERS
-    }
+/// The names of the agents, as help and errors list them.
+pub fn names() -> String {
+    ADAPTERS
+        .iter()
+        .map(|a| a.name)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
-    fn to_possible_value(&self) -> Option<PossibleValue> {
-        Some(PossibleValue::new(self.name))
-    }
+/// `--agent` takes a name in the table. A value that is not UTF-8 is refused
+/// with the same names. Rule: docs/formats.md `agent_name`.
+pub fn agent() -> impl TypedValueParser<Value = &'static Adapter> {
+    OsStringValueParser::new().try_map(|given| {
+        let name = given.to_string_lossy();
+        named(&name).ok_or_else(|| format!("Sessidx does not read {name}. It reads {}.", names()))
+    })
 }
 
 /// What one adapter remembers between the records of a transcript, and how it

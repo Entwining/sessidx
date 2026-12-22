@@ -1356,7 +1356,7 @@ fn a_filtered_search_without_sessions_counts_what_its_filters_hid() {
     // The lookup itself, which names its own term while it runs.
     let running = serde_json::json!({"type":"assistant","uuid":"running","sessionId":"caller","cwd":"/x/caller","timestamp":"2026-10-03T00:00:00Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"running","name":"Bash","input":{"command":"sessidx search hintneedle --cwd /x/none"}}]}}).to_string()
         + "\n";
-    let (_dir, store, roots) = indexed_files(
+    let (dir, store, mut roots) = indexed_files(
         &CLAUDE,
         &[
             // Two matches in one session, which counts once.
@@ -1374,6 +1374,15 @@ fn a_filtered_search_without_sessions_counts_what_its_filters_hid() {
             ("caller", &running),
         ],
     );
+    // An agent asked for has to be among the roots given.
+    for agent in [&CODEX, &PI] {
+        let path = dir.path().join(agent.name);
+        fs::create_dir(&path).unwrap();
+        roots.push(Root {
+            source: RootKind::Agent(agent),
+            path,
+        });
+    }
     let end = |args: &[&str], exit: i32| {
         let args = [&["search"], args].concat();
         let out = sessidx(&serial, &store.path, &roots, &args)

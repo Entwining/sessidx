@@ -40,8 +40,7 @@ pub enum Role {
 
 #[derive(Args, Clone, Debug, Default, Serialize)]
 pub struct Filters {
-    /// Only this agent; repeat for a union
-    #[arg(long, value_enum)]
+    #[arg(long, value_parser = adapters::agent(), help = format!("Only this agent ({}); repeat for a union", adapters::names()))]
     pub agent: Vec<&'static Adapter>,
     /// Only events from this speaker
     #[arg(long, value_enum)]

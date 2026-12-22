@@ -14,6 +14,8 @@ pub const VERSION: i64 = 2;
 
 pub const CODEX: Adapter = Adapter {
     name: "codex",
+    product: "Codex",
+    level: "full",
     version: VERSION,
     roots: &[".codex/sessions", ".codex/archived_sessions"],
     not_session: |_| false,
@@ -25,6 +27,14 @@ pub const CODEX: Adapter = Adapter {
         ("shell", CommandField::Words("command")),
     ],
     links: &["codex://threads/"],
+    not_recorded: &[
+        "request_errors",
+        "request_passes.kind",
+        "requests.cache_write_5m_tokens",
+        "requests.cache_write_1h_tokens",
+        "compactions.trigger",
+        "compactions.tokens_*",
+    ],
 };
 
 /// How the content items start that Codex writes into the user's role

@@ -1,7 +1,8 @@
 //! Every adapter in the table over a store its own program wrote: one
 //! directory per agent under `tests/fixtures/stores`, holding the program's
 //! home in `store/`, what happened in `truth.json`, and how it was made in
-//! `README.md`.
+//! `README.md`. `synthetic/`, a tree in the shape of a home, holds records
+//! written by hand for what the store happens to lack and the agent can write.
 //!
 //! `truth.json` states what an index of the store has to hold, as a caller reads
 //! it. `sessions` lists each session with its `id`, `parent`, `kind`, `cwd`, the
@@ -25,8 +26,10 @@
 use crate::common::search_hits;
 use serde_json::{Value, json};
 use sessidx::adapters::{ADAPTERS, Adapter};
+use sessidx::counting::RELATIONS;
 use sessidx::discovery::{self, Root, RootKind};
 use sessidx::query::{self, Filters};
+use sessidx::sources;
 use sessidx::store::Store;
 use std::{
     collections::BTreeSet,
@@ -288,4 +291,66 @@ fn events(store: &Store) -> Vec<String> {
     let mut events: Vec<String> = rows(store).into_iter().map(|(_, row)| row).collect();
     events.sort();
     events
+}
+
+/// What an agent's store, with the synthetic records laid over it for what the
+/// store happens to lack, leaves empty in the public relations is what its
+/// adapter lists in `not_recorded`, and nothing it fills is listed.
+#[test]
+fn every_public_fact_is_filled_or_listed_never_both() {
+    let stores = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stores");
+    let mut wrong = Vec::new();
+    for adapter in ADAPTERS {
+        let name = adapter.name;
+        let home = tempfile::tempdir().unwrap();
+        copy(&stores.join(name).join("store"), home.path());
+        copy(&stores.join(name).join("synthetic"), home.path());
+        let roots: Vec<Root> = (discovery::defaults(home.path()).into_iter())
+            .filter(|root| root.source == RootKind::Agent(adapter))
+            .collect();
+        let db = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&db.path().join("index.db")).unwrap();
+        store.refresh(&roots, false, None).unwrap();
+        // The shell log is no agent's.
+        for relation in RELATIONS.iter().filter(|r| **r != "typed_commands") {
+            let columns: Vec<String> = (store.db)
+                .prepare("SELECT name FROM pragma_table_info(?1)")
+                .unwrap()
+                .query_map([relation], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let filled: Vec<bool> = (columns.iter())
+                .map(|column| {
+                    // A flag says nothing where it only ever has its default.
+                    let empty = if ["synthetic", "text_truncated"].contains(&column.as_str()) {
+                        "0"
+                    } else {
+                        "'unknown'"
+                    };
+                    let sql = format!(
+                        "SELECT EXISTS(SELECT 1 FROM {relation} WHERE {column} IS NOT NULL AND {column} IS NOT {empty})"
+                    );
+                    store.db.query_row(&sql, [], |r| r.get(0)).unwrap()
+                })
+                .collect();
+            let read = columns.iter().map(|column| (*relation, column.as_str()));
+            let listed = sources::not_recorded(read, |a| Ok(a.name == name)).unwrap();
+            // A relation listed whole has no row at all.
+            let whole = listed.contains_key(*relation);
+            for (column, filled) in columns.iter().zip(filled) {
+                let fact = format!("{relation}.{column}");
+                let listed = whole || listed.contains_key(&fact);
+                if filled == listed {
+                    let how = if filled {
+                        "filled and listed"
+                    } else {
+                        "neither"
+                    };
+                    wrong.push(format!("{name} {fact}: {how}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

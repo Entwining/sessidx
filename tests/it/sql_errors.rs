@@ -1,7 +1,7 @@
 //! `sql` errors name what a caller needs for its next query. Rules:
 //! docs/formats.md `sql_timeout_cause` and `sql_missing_name`.
 
-use crate::common::indexed_files;
+use crate::common::{indexed, indexed_files};
 use sessidx::adapters::CODEX;
 use sessidx::{
     counting, join_views,
@@ -329,4 +329,24 @@ fn a_name_that_does_not_exist_is_answered_with_every_relation_and_column() {
         .unwrap();
     let names: Vec<&str> = listed.split('`').skip(1).step_by(2).collect();
     assert_eq!(names, counting::RELATIONS);
+}
+
+#[test]
+fn the_relations_and_columns_a_statement_reads_are_those_sqlite_resolves() {
+    let (_dir, mut store, _) = indexed(&CODEX, include_str!("../fixtures/codex.jsonl"));
+    let mut read = |statement: &str| {
+        sessidx::reads::reads(&mut store.db, statement)
+            .unwrap()
+            .into_iter()
+            .map(|(relation, column)| format!("{relation}.{column}"))
+            .collect::<Vec<_>>()
+    };
+    assert!(read("SELECT count(*) FROM typed_commands").contains(&"typed_commands.".into()));
+    assert!(
+        read("WITH x AS (SELECT * FROM compactions) SELECT sum(tokens_before) FROM x")
+            .contains(&"compactions.tokens_before".into())
+    );
+    assert!(read("SELECT (SELECT max(route) FROM requests)").contains(&"requests.route".into()));
+    assert!(read("SELECT line_no FROM commands").contains(&"commands.line_no".into()));
+    assert!(!read("SELECT count(*) FROM events").contains(&"typed_commands.".into()));
 }
