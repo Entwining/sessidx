@@ -109,6 +109,15 @@ impl Default for Outcome {
 }
 
 impl Outcome {
+    /// What the exit code of a command says.
+    pub fn exit(code: i64) -> Self {
+        Self {
+            ok: Some(code == 0),
+            source: "exit_code",
+            exit_code: Some(code),
+        }
+    }
+
     /// What a record's own error flag says, where it has one.
     pub fn flag(ok: Option<bool>) -> Self {
         Self {

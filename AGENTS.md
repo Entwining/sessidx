@@ -1,6 +1,6 @@
 # Sessidx
 
-Sessidx indexes local Claude Code, Codex, Pi, and Antigravity CLI session logs, and a log of the commands a person types in a shell, into SQLite for two uses: lookup (find the session where something happened, the context behind a commit, a past failure) and retrospective counting by agent, model, role, and week with honest denominators. It replaces grepping gigabytes of logs per question and rewriting a throwaway parser per retrospective.
+Sessidx indexes local Claude Code, Codex, Pi, Antigravity CLI, and GitHub Copilot CLI session logs, and a log of the commands a person types in a shell, into SQLite for two uses: lookup (find the session where something happened, the context behind a commit, a past failure) and retrospective counting by agent, model, role, and week with honest denominators. It replaces grepping gigabytes of logs per question and rewriting a throwaway parser per retrospective.
 
 The caller is almost always an agent with a shell, on the machine that wrote the logs, and it learns Sessidx from the [`sessidx` skill](skills/sessidx/SKILL.md) alone. Over three weeks on the maintainer's two Macs agents made about 5,700 calls, 65% of them `sql`, the rest `search`, `show`, and `grep`, and under 1% `count`. So the relations `sql` reads are the interface used most, a call the agent makes on its own costs it a model turn that takes longer than any query here, while several calls in one shell command cost one, and agents pipe results through `jq` and often keep only the first lines.
 

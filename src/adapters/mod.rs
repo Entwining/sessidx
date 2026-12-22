@@ -1,6 +1,7 @@
 mod agy;
 mod claude;
 mod codex;
+mod copilot;
 mod pi;
 pub(crate) mod typed;
 
@@ -37,6 +38,7 @@ pub const ADAPTERS: &[&Adapter] = &[
     &codex::CODEX,
     &pi::PI,
     &agy::AGY,
+    &copilot::COPILOT,
 ];
 
 /// What the core knows about one agent.
