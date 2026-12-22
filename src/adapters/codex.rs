@@ -1,6 +1,6 @@
 use super::{Adapter, CommandField, Records};
 use crate::{
-    model::{Compaction, Event, EventKind, Request, Route, SessionKind, State, Usage},
+    model::{Compaction, Denial, Event, EventKind, Request, Route, SessionKind, State, Usage},
     normalize::{arguments, label, native_id, text, timestamp},
     redaction::{Label, Redacted},
 };
@@ -203,6 +203,9 @@ fn response_item(v: &Value, p: &Value, m: &mut Memory) -> Vec<Event> {
         "function_call_output" | "custom_tool_call_output" | "tool_search_output" => {
             let mut e = Event::new("tool", EventKind::ToolResult, "payload.type");
             e.call_id = native_id(p, "call_id");
+            if let Some(source) = own_message(&p["output"]).and_then(rejection) {
+                reject(&mut e, source);
+            }
             // Codex text and structured outcomes: tests/fixtures/outcomes.jsonl.
             crate::outcomes::script_result(&mut e, &p["output"]);
             crate::normalize::output_prefix(&mut e, &p["output"]);
@@ -222,6 +225,156 @@ fn response_item(v: &Value, p: &Value, m: &mut Memory) -> Vec<Event> {
     e.ts = timestamp(v);
     e.native_id = native_id(p, "id").or_else(|| e.call_id.clone());
     vec![e]
+}
+
+/// The message of a result that Codex wrote in place of what a call would
+/// have returned: the whole output, what follows a tool's timing header when
+/// nothing else does, or the error that stopped a script, which Codex appends
+/// as the last item. What a command or a script printed is not.
+/// Rule: docs/formats.md `codex_rejection_position`.
+fn own_message(output: &Value) -> Option<&str> {
+    let (first, rest) = match output {
+        Value::String(s) => (s.as_str(), &[][..]),
+        Value::Array(items) => (items.first()?["text"].as_str()?, items.get(1..)?),
+        _ => return None,
+    };
+    let mut lines = first.splitn(3, '\n');
+    let header = lines.next()?;
+    let timed = header.starts_with("Wall time") && lines.next() == Some("Output:");
+    if timed {
+        match (lines.next().filter(|message| !message.is_empty()), rest) {
+            (Some(message), []) => Some(message),
+            (None, [item]) => item["text"].as_str(),
+            _ => None,
+        }
+    } else if header == "Script failed" {
+        rest.last()?["text"].as_str()?.strip_prefix("Script error:")
+    } else {
+        matches!(output, Value::String(_)).then_some(first)
+    }
+}
+
+/// Replies in which Codex says that it did not run a call, as Codex 0.178.0
+/// words them: these are the whole reply.
+const REPLIES: &[(&str, &[&str])] = &[
+    (
+        "classifier",
+        &["automatic approval review denied the action"],
+    ),
+    (
+        "classifier_unavailable",
+        &[
+            "automatic approval review did not complete",
+            "automatic approval review could not prepare the action",
+            "automatic approval review could not complete",
+            "automatic approval review cannot access the terminal's environment; select it before retrying",
+            "automatic approval review cannot access the request's environment",
+            "automatic approval review returned an unsupported decision",
+            "terminal input and permission details are too large to review safely; use a smaller input or start a new terminal with fewer grants",
+        ],
+    ),
+    (
+        "permission_rule",
+        &[
+            "patch rejected: writing outside of the project; rejected by user approval settings",
+            "patch rejected: writing is blocked by read-only sandbox; rejected by user approval settings",
+            "approval required by policy, but AskForApproval is set to Never",
+            "approval required by policy, but AskForApproval::Granular.sandbox_approval is false",
+            "approval required by policy rule, but AskForApproval::Granular.rules is false",
+            "approval policy disallowed sandbox approval prompt",
+            "Managed command policy requires human approval, but this session requires automatic review.",
+            "Managed command policy requires a one-time human approval.",
+            "rm -f style commands are not permitted. Use a safer approach",
+            "MCP tool call requires approval, but approval policy is never",
+            "MCP tool call blocked by app configuration",
+            "MCP tool approval via request_user_input requires the root thread. Ask the parent agent to handle this request. Do not retry the blocked action until the parent confirms the blocker is resolved.",
+        ],
+    ),
+    (
+        "user_rejected",
+        &[
+            "rejected by user",
+            "exec command rejected by user",
+            "patch rejected by user",
+            "user rejected MCP tool call",
+            "user cancelled MCP tool call",
+            "MCP tool call cancelled: interactive approval is unavailable in exec mode",
+        ],
+    ),
+];
+
+/// Replies whose end varies, by how they begin.
+const OPENINGS: &[(&str, &str)] = &[
+    (
+        "classifier",
+        "This action was rejected due to unacceptable risk.",
+    ),
+    (
+        "classifier_unavailable",
+        "The automatic permission approval review did not finish",
+    ),
+    (
+        "classifier_unavailable",
+        "Automatic approval review failed: ",
+    ),
+    (
+        "classifier_unavailable",
+        "Guardian V3 could not prepare the evidence for this action: ",
+    ),
+    (
+        "classifier_unavailable",
+        "could not prepare approval action: ",
+    ),
+];
+
+/// The channel of a message in which Codex says that it did not run a call.
+/// Rules: docs/formats.md `codex_reviewer_rejection`,
+/// `codex_review_undecided`, `codex_user_rejection` and
+/// `codex_policy_rejection`.
+pub(crate) fn rejection(message: &str) -> Option<&'static str> {
+    const FRAME: &str = "CreateProcess { message: \"Rejected(\\\"";
+    let message = message.trim();
+    // The shell tool returns the rejection inside the error that stopped it,
+    // after naming the command in older releases.
+    let framed = message
+        .strip_prefix("exec_command failed")
+        .and_then(|rest| match rest.strip_prefix(" for `") {
+            Some(named) => named.split_once(&format!("`: {FRAME}")).map(|(_, r)| r),
+            None => rest.strip_prefix(": ")?.strip_prefix(FRAME),
+        });
+    let reason = match framed {
+        Some(framed) => framed.strip_suffix("\\\")\" }").unwrap_or(framed),
+        None => message
+            .strip_prefix("write_stdin rejected: ")
+            .unwrap_or(message),
+    };
+    let reply = REPLIES
+        .iter()
+        .find(|(_, replies)| replies.contains(&reason))
+        .map(|(source, _)| *source);
+    let opening = || {
+        OPENINGS
+            .iter()
+            .find(|(_, head)| reason.starts_with(head))
+            .map(|(source, _)| *source)
+    };
+    // These two name what they refuse in the middle: the approval policy, and
+    // the command that a policy rule forbids.
+    let policy = || {
+        (reason.starts_with("approval policy is ") && reason.contains("; reject command "))
+            || (framed.is_some() && reason.starts_with('`') && reason.contains("` rejected: "))
+    };
+    reply
+        .or_else(opening)
+        .or_else(|| policy().then_some("permission_rule"))
+}
+
+/// Records one rejection of a result, once for each channel.
+pub(crate) fn reject(e: &mut Event, source: &'static str) {
+    let denial = Denial::channel(source);
+    if !e.denials.contains(&denial) {
+        e.denials.push(denial);
+    }
 }
 
 /// The event of a `token_usage_record` payload, wherever it is written.

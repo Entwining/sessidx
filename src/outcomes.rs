@@ -86,6 +86,18 @@ fn structured(v: &Value, texts: &mut Vec<String>, e: &mut Event, depth: usize) {
             if let Some(error) = m.get("isError").and_then(Value::as_bool) {
                 e.ok = Some(!error && e.ok != Some(false));
                 e.ok_source = "text";
+                // A call that Codex skips returns its reason as the only text
+                // of a failed result; in any other the words are the
+                // server's. Rule: docs/formats.md `codex_rejection_position`.
+                if error
+                    && let Some([item]) = m
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                    && let Some(source) = item["text"].as_str().and_then(crate::adapters::rejection)
+                {
+                    crate::adapters::reject(e, source);
+                }
             }
             // Codex Promise outcomes and shell transports: tests/fixtures/outcomes.jsonl.
             if let Some(status) = m.get("status").and_then(Value::as_str) {
@@ -97,6 +109,9 @@ fn structured(v: &Value, texts: &mut Vec<String>, e: &mut Event, depth: usize) {
                         .unwrap_or_default();
                     e.ok = Some(false);
                     e.ok_source = "text";
+                    if let Some(source) = crate::adapters::rejection(&reason) {
+                        crate::adapters::reject(e, source);
+                    }
                     if reason
                         .trim_start()
                         .starts_with("Command blocked by PreToolUse hook:")
