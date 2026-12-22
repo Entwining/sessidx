@@ -4,11 +4,17 @@ use std::{fs, os::unix::fs::symlink, path::Path, process::Output};
 const SKILL: &str = include_str!("../../skills/sessidx/SKILL.md");
 
 /// A package prefix laid out as Homebrew links one: `bin/sessidx` a link to
-/// the built binary, and the skill under `share/`.
+/// the built binary, and the skill under `share/`. Linux reports a running
+/// binary by its resolved path, so there the prefix holds a copy.
 fn package(dir: &Path) -> std::path::PathBuf {
     let prefix = dir.join("prefix");
     fs::create_dir_all(prefix.join("bin")).unwrap();
-    symlink(env!("CARGO_BIN_EXE_sessidx"), prefix.join("bin/sessidx")).unwrap();
+    let binary = prefix.join("bin/sessidx");
+    if cfg!(target_os = "macos") {
+        symlink(env!("CARGO_BIN_EXE_sessidx"), binary).unwrap();
+    } else {
+        fs::copy(env!("CARGO_BIN_EXE_sessidx"), binary).unwrap();
+    }
     let skill = prefix.join("share/sessidx/skills/sessidx");
     fs::create_dir_all(&skill).unwrap();
     fs::write(skill.join("SKILL.md"), SKILL).unwrap();

@@ -48,7 +48,7 @@ The [`sessidx` skill](skills/sessidx/SKILL.md) teaches agents when to look up pa
 
 ## Get started
 
-Developed and tested only on Apple Silicon macOS.
+Sessidx supports only Apple Silicon macOS.
 
 ```sh
 brew install entwining/tap/sessidx

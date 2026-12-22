@@ -11,9 +11,22 @@ jobs:
   check:
     uses: ./.github/workflows/check.yml
 
-  release:
-    needs: check
+  # Sessidx ships only for macOS, and pull requests test it on Linux.
+  macos:
     runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain
+      - name: Test
+        run: cargo test --locked
+
+  release:
+    needs: [check, macos]
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
