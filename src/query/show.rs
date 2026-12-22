@@ -235,7 +235,7 @@ pub fn show_messages_snapshot(
          JOIN sessions s ON s.file_id=e.file_id
          JOIN event_texts t ON t.event_id=e.id
          WHERE e.file_id=? AND (e.line_no,e.ordinal){resume}(?,?) AND e.line_no<=?
-         AND e.id<=? AND e.kind='message' AND {role_clause} AND t.text<>''
+         AND e.id<=? AND e.kind='message' AND {role_clause} AND (t.text<>'' OR t.truncated)
          ORDER BY e.line_no,e.ordinal LIMIT ?"
     ))?;
     let mut rows = stmt.query(params_from_iter(args))?;

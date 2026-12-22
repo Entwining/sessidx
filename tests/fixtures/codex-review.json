@@ -1,0 +1,20 @@
+{
+ "review": [
+  {"type":"session_meta","payload":{"id":"review-thread","cwd":"/synthetic","source":{"subagent":{"other":"guardian"}}}},
+  {"type":"response_item","timestamp":"2026-10-01T00:00:01Z","payload":{"type":"message","id":"review-1","role":"user","content":[{"type":"input_text","text":"Assess the planned action, first request."},{"type":"input_text","text":">>> TRANSCRIPT START\n"},{"type":"input_text","text":"[1] user: quotedfirst\n"},{"type":"input_text","text":">>> TRANSCRIPT END\n"},{"type":"input_text","text":"Planned action JSON:\n"},{"type":"input_text","text":"{\"command\":[\"rm\",\"quotedplan\"]}\n"}]}},
+  {"type":"response_item","timestamp":"2026-10-01T00:00:02Z","payload":{"type":"message","id":"review-10","role":"user","content":[{"type":"input_text","text":"A note between two quotations."}]}},
+  {"type":"response_item","timestamp":"2026-10-01T00:00:02Z","payload":{"type":"message","id":"review-2","role":"assistant","content":[{"type":"output_text","text":">>> TRANSCRIPT START\n"},{"type":"output_text","text":"The verdict: verdictword."}]}},
+  {"type":"response_item","timestamp":"2026-10-01T00:00:03Z","payload":{"type":"message","id":"review-3","role":"user","content":[{"type":"input_text","text":"Assess the planned action, follow-up."},{"type":"input_text","text":">>> RETAINED USER INSTRUCTIONS START\n"},{"type":"input_text","text":"user: quotedretained\n"},{"type":"input_text","text":">>> RETAINED USER INSTRUCTIONS END\n"},{"type":"input_text","text":">>> TRANSCRIPT DELTA START\n"},{"type":"input_text","text":"[2] assistant: quoteddelta\n"},{"type":"input_text","text":">>> TRANSCRIPT DELTA END\n"}]}},
+  {"type":"response_item","timestamp":"2026-10-01T00:00:04Z","payload":{"type":"message","id":"review-4","role":"user","content":[{"type":"input_text","text":"A note without a quotation."},{"type":"input_text","text":"Its second part: plainsecond."}]}},
+  {"type":"response_item","timestamp":"2026-10-01T00:00:05Z","payload":{"type":"message","id":"review-5","role":"user","content":[{"type":"input_text","text":"Assess the planned action, split request."},{"type":"input_text","text":">>> TRANSCRIPT START\n"},{"type":"input_text","text":"[3] user: quotedopen\n"}]}},
+  {"type":"response_item","timestamp":"2026-10-01T00:00:06Z","payload":{"type":"agent_message","id":"review-6","role":"assistant","content":[{"type":"input_text","text":"A message between agents."}]}},
+  {"type":"response_item","timestamp":"2026-10-01T00:00:07Z","payload":{"type":"message","id":"review-7","role":"user","content":[{"type":"input_text","text":"[4] assistant: quotedmiddle\n"}]}},
+  {"type":"response_item","timestamp":"2026-10-01T00:00:08Z","payload":{"type":"message","id":"review-8","role":"user","content":[{"type":"input_text","text":"[5] user: quotedclosing\n"},{"type":"input_text","text":">>> TRANSCRIPT END\n\n"},{"type":"input_text","text":"Planned action JSON:\n"},{"type":"input_text","text":"quotedaction\n"}]}},
+  {"type":"response_item","timestamp":"2026-10-01T00:00:09Z","payload":{"type":"message","id":"review-9","role":"user","content":[{"type":"input_text","text":"A note after the quotation."}]}}
+ ],
+ "ordinary": [
+  {"type":"session_meta","payload":{"id":"ordinary-thread","cwd":"/synthetic","source":"cli"}},
+  {"type":"response_item","timestamp":"2026-10-01T00:00:10Z","payload":{"type":"message","id":"ordinary-1","role":"user","content":[{"type":"input_text","text":"Look at what I pasted."},{"type":"input_text","text":">>> TRANSCRIPT START\n"},{"type":"input_text","text":"user: pastedword\n"}]}},
+  {"type":"response_item","timestamp":"2026-10-01T00:00:11Z","payload":{"type":"message","id":"ordinary-2","role":"user","content":[{"type":"input_text","text":"And a note after it."}]}}
+ ]
+}
