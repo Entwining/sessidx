@@ -382,7 +382,7 @@ fn memory_pages_end_by_limit_or_size_and_cut_long_sections() {
 fn memory_pages_stay_whole_at_24_kib_and_a_deadline_leaves_files_unread() {
     use sessidx::memory::{self, EndedBy, Hit, Kind};
     let hit = |text: String| Hit {
-        agent: sessidx::model::Agent::Claude,
+        agent: &sessidx::adapters::CLAUDE,
         kind: Kind::Memory,
         path: "/m.md".into(),
         first_line: 1,

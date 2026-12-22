@@ -3,39 +3,201 @@ mod codex;
 mod pi;
 pub(crate) mod typed;
 
-use crate::model::{Agent, Event, EventKind, State};
+use crate::{
+    model::{Event, EventKind, State},
+    normalize::string,
+};
+use clap::{ValueEnum, builder::PossibleValue};
+use serde::{Serialize, Serializer, de::DeserializeOwned};
 use serde_json::Value;
+use std::path::Path;
 
-pub fn parse(agent: Agent, v: &Value, state: &mut State) -> Vec<Event> {
-    if let Some(ts) = crate::normalize::timestamp(v)
-        && state.first_ts.is_none()
-    {
-        state.first_ts = Some(ts);
-    }
-    let mut events = match agent {
-        Agent::Claude => claude::parse(v, state),
-        Agent::Codex => codex::parse(v, state),
-        Agent::Pi => pi::parse(v, state),
-    };
-    // A record no rule reads keeps only its location: docs/formats.md
-    // `context_pointers`.
-    if events.is_empty() {
-        events.push(Event::context(v));
-    }
-    for e in &mut events {
-        if let Some(command) = &e.command {
-            e.sites = crate::shell::sites(command);
-        } else if e.kind == EventKind::ToolCall
-            && e.tool
-                .as_deref()
-                .is_some_and(crate::normalize::is_shell_tool)
-        {
-            e.sites = vec![crate::shell::Site {
-                program: None,
-                argv: Vec::new(),
-                parsed: false,
-            }];
+pub use claude::{CLAUDE, WORDING as CLAUDE_WORDING};
+pub use codex::CODEX;
+pub use pi::{PI, WORDING as PI_WORDING};
+
+/// Every agent Sessidx reads, in the order that help, errors and default
+/// roots list them. An agent that writes logs is one file beside this one,
+/// its `mod` line and its line here; `check.yml` passes those two lines over,
+/// as they change no other agent's rows.
+#[rustfmt::skip]
+pub const ADAPTERS: &[&Adapter] = &[
+    &claude::CLAUDE,
+    &codex::CODEX,
+    &pi::PI,
+];
+
+/// What the core knows about one agent.
+#[derive(Debug)]
+pub struct Adapter {
+    /// What `--agent`, `--root` and the `agent` column call it.
+    pub name: &'static str,
+    /// Raised when this agent's file reads a record differently, so that only
+    /// its transcripts are read again. Rule: docs/formats.md
+    /// `parser_version`.
+    pub version: i64,
+    /// The default session directories, below the home directory.
+    pub roots: &'static [&'static str],
+    /// Whether a file under a root is not a session.
+    pub not_session: fn(&Path) -> bool,
+    /// How a line becomes a JSON value.
+    pub record: fn(&[u8]) -> serde_json::Result<Value>,
+    /// A reader of one transcript, with the memory an earlier one saved.
+    pub reader: fn(Value) -> serde_json::Result<Box<dyn Reader>>,
+    /// The tools that run a command, and where their input states it.
+    pub shells: &'static [(&'static str, CommandField)],
+    /// What a link to one of its sessions starts with.
+    pub links: &'static [&'static str],
+}
+
+/// The input field that states a shell tool's command.
+#[derive(Debug)]
+pub enum CommandField {
+    /// One command line.
+    Line(&'static str),
+    /// The words of one command.
+    Words(&'static str),
+}
+
+impl Adapter {
+    /// The command line a call of `tool` runs, when it is a shell tool.
+    pub(crate) fn command(&self, tool: &str, args: &Value) -> Option<String> {
+        match self.shell(tool)? {
+            CommandField::Line(field) => string(args, field),
+            CommandField::Words(field) => args.get(field).and_then(Value::as_array).map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| format!("'{}'", s.replace('\'', "'\\''")))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }),
         }
     }
-    events
+
+    fn shell(&self, tool: &str) -> Option<&CommandField> {
+        self.shells
+            .iter()
+            .find(|(name, _)| *name == tool)
+            .map(|(_, field)| field)
+    }
+}
+
+impl PartialEq for Adapter {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
+impl Serialize for Adapter {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name)
+    }
+}
+
+pub fn named(name: &str) -> Option<&'static Adapter> {
+    ADAPTERS.iter().copied().find(|a| a.name == name)
+}
+
+/// `--agent` takes a name in the table.
+impl ValueEnum for &'static Adapter {
+    fn value_variants<'a>() -> &'a [Self] {
+        ADAPTERS
+    }
+
+    fn to_possible_value(&self) -> Option<PossibleValue> {
+        Some(PossibleValue::new(self.name))
+    }
+}
+
+/// What one adapter remembers between the records of a transcript, and how it
+/// reads the next one.
+pub(crate) trait Records: Default + Serialize + DeserializeOwned + 'static {
+    fn parse(&mut self, v: &Value, state: &mut State) -> Vec<Event>;
+}
+
+/// [`Records`] as the core holds it, without knowing its shape.
+pub trait Reader {
+    fn read(&mut self, v: &Value, state: &mut State) -> Vec<Event>;
+    fn save(&self) -> serde_json::Result<Value>;
+}
+
+impl<R: Records> Reader for R {
+    fn read(&mut self, v: &Value, state: &mut State) -> Vec<Event> {
+        self.parse(v, state)
+    }
+
+    fn save(&self) -> serde_json::Result<Value> {
+        serde_json::to_value(self)
+    }
+}
+
+fn reader<R: Records>(saved: Value) -> serde_json::Result<Box<dyn Reader>> {
+    Ok(Box::new(if saved.is_null() {
+        R::default()
+    } else {
+        R::deserialize(saved)?
+    }))
+}
+
+/// One transcript being read: what every agent has established of it, and
+/// what its adapter remembers.
+pub struct Transcript {
+    pub adapter: &'static Adapter,
+    pub state: State,
+    memory: Box<dyn Reader>,
+}
+
+impl Transcript {
+    pub fn new(adapter: &'static Adapter, state: State) -> Self {
+        Self {
+            adapter,
+            state,
+            memory: (adapter.reader)(Value::Null).expect("a new reader restores nothing"),
+        }
+    }
+
+    /// Continues from what [`Self::save`] wrote.
+    pub fn resume(adapter: &'static Adapter, saved: &str) -> serde_json::Result<Self> {
+        let (state, memory): (State, Value) = serde_json::from_str(saved)?;
+        Ok(Self {
+            adapter,
+            state,
+            memory: (adapter.reader)(memory)?,
+        })
+    }
+
+    pub fn save(&self) -> serde_json::Result<String> {
+        serde_json::to_string(&(&self.state, self.memory.save()?))
+    }
+
+    pub fn parse(&mut self, v: &Value) -> Vec<Event> {
+        let state = &mut self.state;
+        if let Some(ts) = crate::normalize::timestamp(v)
+            && state.first_ts.is_none()
+        {
+            state.first_ts = Some(ts);
+        }
+        let mut events = self.memory.read(v, state);
+        // A record no rule reads keeps only its location: docs/formats.md
+        // `context_pointers`.
+        if events.is_empty() {
+            events.push(Event::context(v));
+        }
+        for e in &mut events {
+            if let Some(command) = &e.command {
+                e.sites = crate::shell::sites(command);
+            } else if e.kind == EventKind::ToolCall
+                && e.tool
+                    .as_deref()
+                    .is_some_and(|tool| self.adapter.shell(tool).is_some())
+            {
+                e.sites = vec![crate::shell::Site {
+                    program: None,
+                    argv: Vec::new(),
+                    parsed: false,
+                }];
+            }
+        }
+        events
+    }
 }

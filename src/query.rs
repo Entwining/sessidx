@@ -5,7 +5,8 @@ mod search;
 mod show;
 
 use crate::{
-    model::{Agent, SessionKind, name},
+    adapters::{self, Adapter},
+    model::{SessionKind, name},
     normalize::stored_time,
 };
 use anyhow::{Context, Result};
@@ -39,7 +40,7 @@ pub enum Role {
 pub struct Filters {
     /// Only this agent; repeat for a union
     #[arg(long, value_enum)]
-    pub agent: Vec<Agent>,
+    pub agent: Vec<&'static Adapter>,
     /// Only events from this speaker
     #[arg(long, value_enum)]
     pub role: Option<Role>,
@@ -138,7 +139,11 @@ impl Filters {
             conditions.push(Condition {
                 option: "--agent",
                 sql: format!("s.agent IN ({})", vec!["?"; self.agent.len()].join(",")),
-                args: self.agent.iter().map(|h| Value::Text(name(*h))).collect(),
+                args: self
+                    .agent
+                    .iter()
+                    .map(|a| Value::Text(a.name.into()))
+                    .collect(),
             });
         }
         if let Some(kind) = self.session_kind {
@@ -209,8 +214,10 @@ pub const IN_FLIGHT_LOOKUP: &str = "EXISTS (SELECT 1 FROM event_rows c JOIN comm
 /// only within their parent session, so an ID shared by several transcripts is
 /// refused with their paths rather than merged.
 pub fn session_file(db: &Connection, selector: &str) -> Result<i64> {
-    let id = selector
-        .strip_prefix("codex://threads/")
+    let id = adapters::ADAPTERS
+        .iter()
+        .flat_map(|a| a.links)
+        .find_map(|link| selector.strip_prefix(link))
         .unwrap_or(selector);
     let matches: Vec<(i64, String)> = db
         .prepare_cached(

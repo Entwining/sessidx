@@ -1,9 +1,11 @@
 use crate::common::{indexed_files, serial, sessidx, shell, stream, three_agents};
 use serde_json::{Value, json};
-use sessidx::model::Agent;
+use sessidx::adapters::{CLAUDE, CODEX};
 use std::{
+    ffi::OsStr,
     fs,
     io::Write,
+    os::unix::ffi::OsStrExt,
     process::Stdio,
     time::{Duration, Instant},
 };
@@ -233,7 +235,8 @@ fn cli_rejects_malformed_values_in_one_end_record_naming_the_flag() {
             vec![
                 "'--root <SOURCE=PATH>'",
                 "'claude_code'",
-                "claude, codex, pi, shell",
+                "claude, codex, pi",
+                ", shell",
             ],
         ),
         (
@@ -370,7 +373,7 @@ fn unmatched_session_selectors_fail_naming_the_selector() {
         .map(|i| format!("{}\n", json!({"type":"user","uuid":format!("u-{i}"),"sessionId":"deleted-session","message":{"role":"user","content":"sharedneedle"}})))
         .collect();
     let (_dir, store, roots) = indexed_files(
-        Agent::Claude,
+        &CLAUDE,
         &[("claude-session", &records), ("deleted-session", &records)],
     );
     let deleted = roots[0].path.join("deleted-session.jsonl");
@@ -516,7 +519,7 @@ fn sql_answers_after_refreshing_the_index() {
 fn sql_binds_one_transcript_and_refuses_ambiguous_or_unused_bindings() {
     let serial = serial();
     let fixture = include_str!("../fixtures/codex.jsonl");
-    let (_dir, store, roots) = indexed_files(Agent::Codex, &[("one", fixture)]);
+    let (_dir, store, roots) = indexed_files(&CODEX, &[("one", fixture)]);
     let sql = |args: &[&str], exit| {
         let out = sessidx(&serial, &store.path, &roots, args)
             .output()
@@ -563,7 +566,7 @@ fn sql_counts_chinese_words_through_fts_query() {
         json!({"type":"user","uuid":"u2","sessionId":"cjk","message":{"role":"user","content":"部署成功"}}),
     ];
     let content: String = records.iter().map(|r| format!("{r}\n")).collect();
-    let (_dir, store, roots) = indexed_files(Agent::Claude, &[("cjk", &content)]);
+    let (_dir, store, roots) = indexed_files(&CLAUDE, &[("cjk", &content)]);
     let count = |matched: &str| {
         let sql = format!(
             "SELECT agent, role, count(*) AS events FROM events WHERE id IN (SELECT rowid FROM fts WHERE fts MATCH {matched}) GROUP BY agent, role"
@@ -668,7 +671,7 @@ fn a_complete_window_links_to_the_question_and_a_later_correction() {
             )
         })
         .collect();
-    let (_dir, store, roots) = indexed_files(Agent::Claude, &[("plan", &data)]);
+    let (_dir, store, roots) = indexed_files(&CLAUDE, &[("plan", &data)]);
     let invoke = |args: &[&str], exit| {
         stream(
             &sessidx(&guard, &store.path, &roots, args).output().unwrap(),
@@ -751,4 +754,24 @@ fn a_complete_window_links_to_the_question_and_a_later_correction() {
     let window = &fresh.last().unwrap()["window"];
     assert_eq!(window["last_event_line"], 7);
     assert_eq!(window["next_user"], reference(7));
+}
+
+/// The error names the flag and the choices, not only the encoding.
+#[test]
+fn an_agent_name_that_is_not_utf8_is_refused_with_the_names() {
+    let serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let out = sessidx(
+        &serial,
+        &dir.path().join("index.db"),
+        &[],
+        &["search", "x", "--agent"],
+    )
+    .arg(OsStr::from_bytes(b"\xff"))
+    .output()
+    .unwrap();
+    let error = stream(&out, 2)[0]["error"].as_str().unwrap().to_owned();
+    for part in ["'--agent <AGENT>'", "claude, codex, pi"] {
+        assert!(error.contains(part), "{error}");
+    }
 }

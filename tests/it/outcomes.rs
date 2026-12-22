@@ -1,10 +1,12 @@
+use crate::common::{classify, parse_one, transcript};
 use crate::common::{events, indexed};
-use clap::ValueEnum;
+use sessidx::adapters::{CLAUDE, CODEX, PI};
+use sessidx::discovery::RootKind;
 use sessidx::{
     adapters,
     counting::{self, Metric},
     discovery::Root,
-    model::{Agent, EventKind, Source, State},
+    model::EventKind,
     outcomes,
     query::Filters,
 };
@@ -12,7 +14,7 @@ use std::fs;
 
 #[test]
 fn codex_text_array_batch_failures_and_quoted_negative_control() {
-    let (_, es) = events(Agent::Codex, include_str!("../fixtures/outcomes.jsonl"));
+    let (_, es) = events(&CODEX, include_str!("../fixtures/outcomes.jsonl"));
     assert_eq!(
         es.iter()
             .filter(|e| e.ok == Some(false) && e.ok_source == "text")
@@ -46,7 +48,7 @@ fn codex_text_array_batch_failures_and_quoted_negative_control() {
 
 #[test]
 fn split_script_error_and_truncated_batch_are_denials_with_transport_quote_control() {
-    let (_, store, _) = indexed(Agent::Codex, include_str!("../fixtures/truncated.jsonl"));
+    let (_, store, _) = indexed(&CODEX, include_str!("../fixtures/truncated.jsonl"));
     let mut stmt = store
         .db
         .prepare(
@@ -85,31 +87,31 @@ fn split_script_error_and_truncated_batch_are_denials_with_transport_quote_contr
 fn successful_stdout_guard_examples_are_not_denials() {
     for (agent, value) in [
         (
-            Agent::Claude,
+            &CLAUDE,
             serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","content":"DENIED: rg has no --include flag."}]}}),
         ),
         (
-            Agent::Pi,
+            &PI,
             serde_json::json!({"type":"message","message":{"role":"toolResult","content":"DENIED: rg has no --include flag."}}),
         ),
         (
-            Agent::Claude,
+            &CLAUDE,
             serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","is_error":false,"content":"DENIED: rg has no --include flag."}]}}),
         ),
         (
-            Agent::Pi,
+            &PI,
             serde_json::json!({"type":"message","message":{"role":"toolResult","isError":false,"content":"DENIED: rg has no --include flag."}}),
         ),
         (
-            Agent::Codex,
+            &CODEX,
             serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","output":"Process exited with code 0\nOutput:\nDENIED: rg has no --include flag."}}),
         ),
         (
-            Agent::Claude,
+            &CLAUDE,
             serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","content":"Permission to use Bash has been denied.\nPreToolUse:Bash hook error: quoted log line"}]}}),
         ),
     ] {
-        let events = adapters::parse(agent, &value, &mut State::default());
+        let events = parse_one(agent, &value);
         assert_eq!(
             events.iter().flat_map(|e| &e.denials).count(),
             0,
@@ -121,7 +123,7 @@ fn successful_stdout_guard_examples_are_not_denials() {
 #[test]
 fn an_unflagged_claude_result_succeeds_unless_a_flag_or_denial_says_otherwise() {
     let (_, store, _) = indexed(
-        Agent::Claude,
+        &CLAUDE,
         &[
             r#"{"type":"assistant","sessionId":"s","message":{"content":[{"type":"tool_use","id":"plain","name":"Read","input":{}}]}}"#,
             r#"{"type":"user","sessionId":"s","toolUseResult":null,"message":{"content":[{"type":"tool_result","tool_use_id":"plain","content":"DENIED: quoted guard text"}]}}"#,
@@ -185,7 +187,7 @@ fn an_unflagged_claude_result_succeeds_unless_a_flag_or_denial_says_otherwise() 
 
 #[test]
 fn claude_hook_check_errors_respect_native_success_flags() {
-    let (_, store, _) = indexed(Agent::Claude, include_str!("../fixtures/hook-check.jsonl"));
+    let (_, store, _) = indexed(&CLAUDE, include_str!("../fixtures/hook-check.jsonl"));
     let mut stmt = store
         .db
         .prepare("SELECT source,reason_id FROM denials ORDER BY id")
@@ -210,7 +212,7 @@ fn claude_hook_check_errors_respect_native_success_flags() {
 #[test]
 fn call_outcomes_are_isolated_by_agent() {
     let (dir, mut store, _) = indexed(
-        Agent::Claude,
+        &CLAUDE,
         "{\"type\":\"assistant\",\"sessionId\":\"shared-session\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"shared-call\",\"name\":\"Bash\",\"input\":{\"command\":\"rg word\"}}]}}\n{\"type\":\"user\",\"sessionId\":\"shared-session\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"shared-call\",\"is_error\":true}]}}\n",
     );
     let other = dir.path().join("codex");
@@ -219,7 +221,7 @@ fn call_outcomes_are_isolated_by_agent() {
     store
         .refresh(
             &[Root {
-                source: Source::Codex,
+                source: RootKind::Agent(&CODEX),
                 path: other,
             }],
             false,
@@ -232,7 +234,7 @@ fn call_outcomes_are_isolated_by_agent() {
         &[],
         None,
         &Filters {
-            agent: vec![Agent::Codex],
+            agent: vec![&CODEX],
             ..Filters::default()
         },
     )
@@ -271,7 +273,7 @@ fn a_call_pairs_with_its_result_across_transcripts_of_one_session() {
     store
         .refresh(
             &[Root {
-                source: Source::Codex,
+                source: RootKind::Agent(&CODEX),
                 path: root,
             }],
             false,
@@ -337,7 +339,7 @@ fn a_call_reads_its_result_first_recorded_in_another_session() {
     store
         .refresh(
             &[Root {
-                source: Source::Codex,
+                source: RootKind::Agent(&CODEX),
                 path: root,
             }],
             false,
@@ -355,13 +357,13 @@ fn a_call_reads_its_result_first_recorded_in_another_session() {
 
 #[test]
 fn codex_mcp_transport_error_flag_is_text_evidence_with_content_control() {
-    let mut state = State::default();
+    let mut state = transcript(&CODEX);
     let es:Vec<_>=[
         serde_json::json!({"status":"fulfilled","value":{"isError":true,"content":[{"type":"text","text":"synthetic failure"}]}}),
         serde_json::json!({"status":"fulfilled","value":{"isError":false,"content":[{"type":"text","text":"=== refusal.txt ===\nScript error: Command blocked by PreToolUse hook: rg has no --include flag."}]}}),
         serde_json::json!({"opaque":"synthetic result"}),
         serde_json::json!([{ "isError":true },{ "isError":false }]),
-    ].iter().flat_map(|v|adapters::parse(Agent::Codex,&serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","output":v.to_string()}}),&mut state)).collect();
+    ].iter().flat_map(|v|state.parse(&serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","output":v.to_string()}}))).collect();
     assert_eq!(
         es.iter()
             .filter(|e| e.ok == Some(false) && e.ok_source == "text")
@@ -383,12 +385,12 @@ fn result_envelopes_exclude_quoted_markers_and_preserve_native_denials() {
     let fixtures: serde_json::Value =
         serde_json::from_str(include_str!("../fixtures/envelopes.json")).unwrap();
     for (i, f) in fixtures.as_array().unwrap().iter().enumerate() {
-        let agent = Agent::from_str(f["agent"].as_str().unwrap(), false).unwrap();
+        let agent = adapters::named(f["agent"].as_str().unwrap()).unwrap();
         let mut e = sessidx::model::Event::new("tool", EventKind::ToolResult, "fixture");
-        if agent != Agent::Codex {
+        if agent != &CODEX {
             e.ok = f["ok"].as_bool();
         }
-        sessidx::outcomes::classify(&mut e, &f["output"], agent);
+        classify(agent, &mut e, &f["output"]);
         assert_eq!(e.ok, f["ok"].as_bool(), "fixture {i}");
         assert_eq!(e.exit_code, f["exit_code"].as_i64(), "fixture {i}");
         let sources: Vec<_> = e.denials.iter().map(|d| d.source).collect();
@@ -450,7 +452,7 @@ fn claude_denial_kinds_map_channels_and_interruptions_record_no_denial() {
         if let Some(d) = decision {
             record["permissionDecision"] = d.clone();
         }
-        let events = adapters::parse(Agent::Claude, &record, &mut State::default());
+        let events = parse_one(&CLAUDE, &record);
         assert_eq!(
             events[0].denials,
             [sessidx::model::Denial::channel(source)],
@@ -461,14 +463,14 @@ fn claude_denial_kinds_map_channels_and_interruptions_record_no_denial() {
     // not a denial; the result still counts as failed from is_error.
     for kind in ["interrupted", "cancelled"] {
         let record = serde_json::json!({"type":"user","toolDenialKind":kind,"message":{"content":[{"type":"tool_result","is_error":true,"content":"synthetic interruption"}]}});
-        let events = adapters::parse(Agent::Claude, &record, &mut State::default());
+        let events = parse_one(&CLAUDE, &record);
         assert!(events[0].denials.is_empty(), "{kind}");
         assert_eq!(events[0].ok, Some(false), "{kind}");
     }
     // A text-derived denial row is kept, with its reason, and the
     // structured channel is pushed only when no text-derived row remains.
     let record = serde_json::json!({"type":"user","toolDenialKind":"permission-rule","permissionDecision":{"decision":"reject","source":"hook","reasonType":"hook"},"message":{"content":[{"type":"tool_result","is_error":true,"content":"PreToolUse:Bash hook error: rg has no --include flag."}]}});
-    let events = adapters::parse(Agent::Claude, &record, &mut State::default());
+    let events = parse_one(&CLAUDE, &record);
     assert_eq!(
         events[0].denials,
         [sessidx::model::Denial::legacy(
@@ -512,7 +514,7 @@ fn published_guard_sentences_classify_and_recognize_only_leading_pi_reasons() {
         for output in [text.to_owned(), format!("Blocked: {text}")] {
             let mut e = sessidx::model::Event::new("tool", EventKind::ToolResult, "fixture");
             e.ok = Some(false);
-            outcomes::classify(&mut e, &serde_json::json!(output), Agent::Pi);
+            classify(&PI, &mut e, &serde_json::json!(output));
             assert_eq!(e.denials.len(), 1, "{text}");
             let d = &e.denials[0];
             assert_eq!(
@@ -542,7 +544,7 @@ fn published_guard_sentences_classify_and_recognize_only_leading_pi_reasons() {
             }
             let mut e = sessidx::model::Event::new("tool", EventKind::ToolResult, "fixture");
             e.ok = Some(false);
-            outcomes::classify(&mut e, &serde_json::json!(output), Agent::Pi);
+            classify(&PI, &mut e, &serde_json::json!(output));
             assert!(e.denials.is_empty(), "{text}");
         }
     }
@@ -632,12 +634,12 @@ fn markers_read_at_slot_starts_and_win_over_frozen_sentences() {
     let fixtures: serde_json::Value =
         serde_json::from_str(include_str!("../fixtures/markers.json")).unwrap();
     for (i, f) in fixtures.as_array().unwrap().iter().enumerate() {
-        let agent = Agent::from_str(f["agent"].as_str().unwrap(), false).unwrap();
+        let agent = adapters::named(f["agent"].as_str().unwrap()).unwrap();
         let mut e = sessidx::model::Event::new("tool", EventKind::ToolResult, "fixture");
-        if agent != Agent::Codex {
+        if agent != &CODEX {
             e.ok = f["ok"].as_bool();
         }
-        sessidx::outcomes::classify(&mut e, &f["output"], agent);
+        classify(agent, &mut e, &f["output"]);
         assert_eq!(e.ok, f["ok"].as_bool(), "fixture {i}");
         let denials: Vec<_> = e
             .denials
@@ -671,7 +673,7 @@ fn markers_read_at_slot_starts_and_win_over_frozen_sentences() {
 #[test]
 fn marker_and_legacy_denial_rows_reach_the_sql_table() {
     let (_, store, _) = indexed(
-        Agent::Claude,
+        &CLAUDE,
         concat!(
             "{\"type\":\"assistant\",\"uuid\":\"marker-call\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"m\",\"name\":\"Bash\",\"input\":{\"command\":\"rg word\"}}]}}\n",
             "{\"type\":\"user\",\"uuid\":\"marker-result\",\"toolDenialKind\":\"permission-rule\",\"permissionDecision\":{\"decision\":\"reject\",\"source\":\"hook\"},\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"m\",\"is_error\":true,\"content\":\"PreToolUse:Bash hook error: [policy:example-guard/credential_file] this reads a credential file.\"}]}}\n",

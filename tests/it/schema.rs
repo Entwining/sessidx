@@ -1,7 +1,8 @@
 use crate::common::{indexed, serial, sessidx, snapshot, stream};
+use sessidx::adapters::{CLAUDE, CODEX};
+use sessidx::discovery::RootKind;
 use sessidx::{
     discovery::Root,
-    model::{Agent, Source},
     store::{SCHEMA_VERSION, Store},
 };
 use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
@@ -31,7 +32,7 @@ fn table_changes_raise_the_schema_version() {
 
 #[test]
 fn changed_views_and_indexes_are_rebuilt_without_reindexing() {
-    let (_dir, mut store, roots) = indexed(Agent::Claude, include_str!("../fixtures/claude.jsonl"));
+    let (_dir, mut store, roots) = indexed(&CLAUDE, include_str!("../fixtures/claude.jsonl"));
     let definitions = |store: &Store| {
         store
             .db
@@ -132,7 +133,7 @@ fn previous_schema_requires_explicit_locked_rebuild() {
     )
     .unwrap();
     let roots = [Root {
-        source: Source::Codex,
+        source: RootKind::Agent(&CODEX),
         path: root,
     }];
     let mut upgrade = Store::open_for_rebuild(&path).unwrap();
@@ -205,7 +206,7 @@ fn initial_schema_creation_respects_the_writer_lock() {
     let r = second.refresh(&[], false, None).unwrap();
     assert!(r.writer_busy && r.stale);
     let roots = [Root {
-        source: Source::Codex,
+        source: RootKind::Agent(&CODEX),
         path: dir.path().into(),
     }];
     let rows = stream(
@@ -238,7 +239,7 @@ fn initial_schema_creation_respects_the_writer_lock() {
 
 #[test]
 fn a_busy_upgrade_reads_current_views_without_installing_them() {
-    let (_dir, store, roots) = indexed(Agent::Claude, include_str!("../fixtures/claude.jsonl"));
+    let (_dir, store, roots) = indexed(&CLAUDE, include_str!("../fixtures/claude.jsonl"));
     store
         .db
         .execute_batch("DROP VIEW user_lines; DROP INDEX events_user_lines;")

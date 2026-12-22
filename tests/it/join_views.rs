@@ -4,7 +4,8 @@
 use crate::common::indexed_files;
 use rusqlite::{Connection, types::ValueRef};
 use serde_json::{Value, json};
-use sessidx::{counting, join_views, model::Agent, store::Store};
+use sessidx::adapters::CODEX;
+use sessidx::{counting, join_views, store::Store};
 use std::time::Duration;
 
 const RELATIONS: [&str; 4] = ["events", "canonical_events", "call_outcomes", "requests"];
@@ -216,7 +217,7 @@ fn plan(db: &Connection, statement: &str) -> Vec<String> {
 /// The fixture's transcripts and `copies` copies of them under other IDs,
 /// which no probe matches.
 fn store(copies: i64) -> (tempfile::TempDir, Store) {
-    let (dir, store, _) = indexed_files(Agent::Codex, &[]);
+    let (dir, store, _) = indexed_files(&CODEX, &[]);
     store
         .db
         .execute_batch(include_str!("../fixtures/join-views.sql"))
@@ -325,7 +326,7 @@ fn call_id_is_the_stored_hash_in_lowercase_hexadecimal() {
         r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"call-1","output":"Process exited with code 0"}}"#,
     ];
     let (_dir, store, _) = indexed_files(
-        Agent::Codex,
+        &CODEX,
         &[("rollout-1", &format!("{}\n", transcript.join("\n")))],
     );
     let mut stmt = store
@@ -774,7 +775,7 @@ fn sql_runs_and_explains_the_swapped_views() {
 
 #[test]
 fn a_busy_upgrade_swaps_over_this_binarys_definitions() {
-    let (_dir, store, roots) = indexed_files(Agent::Codex, &[]);
+    let (_dir, store, roots) = indexed_files(&CODEX, &[]);
     store
         .db
         .execute_batch(include_str!("../fixtures/join-views.sql"))

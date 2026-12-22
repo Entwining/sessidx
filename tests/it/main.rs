@@ -25,5 +25,6 @@ mod refresh;
 mod schema;
 mod skill;
 mod sql_errors;
+mod stores;
 mod typed;
 mod usage;

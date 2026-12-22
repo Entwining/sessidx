@@ -1,7 +1,8 @@
 use crate::common::{body, snapshot};
+use sessidx::adapters::CODEX;
+use sessidx::discovery::RootKind;
 use sessidx::{
     discovery::Root,
-    model::{Agent, Source},
     query::{self, Filters},
     source,
     store::Store,
@@ -26,7 +27,7 @@ fn codex(dir: &Path) -> (Store, Vec<Root>, PathBuf) {
     (
         store,
         vec![Root {
-            source: Source::Codex,
+            source: RootKind::Agent(&CODEX),
             path: root,
         }],
         plain,
@@ -56,7 +57,7 @@ fn reference(dir: &Path) -> Store {
     store
         .refresh(
             &[Root {
-                source: Source::Codex,
+                source: RootKind::Agent(&CODEX),
                 path,
             }],
             false,
@@ -68,7 +69,7 @@ fn reference(dir: &Path) -> Store {
 
 fn grepped(store: &mut Store, pattern: &str) -> Vec<String> {
     let filters = Filters {
-        agent: vec![Agent::Codex],
+        agent: vec![&CODEX],
         ..Filters::default()
     };
     let (hits, coverage) = query::scan(

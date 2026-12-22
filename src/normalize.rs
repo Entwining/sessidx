@@ -1,7 +1,4 @@
-use crate::{
-    model::Agent,
-    redaction::{Label, Redacted, is_run_char},
-};
+use crate::redaction::{Label, Redacted, is_run_char};
 use jiff::Timestamp;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -146,37 +143,11 @@ pub fn output_prefix(e: &mut crate::model::Event, output: &Value) {
     e.text = (!redacted.is_empty()).then_some(redacted);
 }
 
-pub fn shell(tool: &str, args: &Value) -> Option<String> {
-    if !is_shell_tool(tool) {
-        return None;
-    }
-    if tool == "shell" {
-        args.get("command").and_then(Value::as_array).map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(|s| format!("'{}'", s.replace('\'', "'\\''")))
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-    } else {
-        string(args, "command").or_else(|| string(args, "cmd"))
-    }
-}
-
-pub fn is_shell_tool(tool: &str) -> bool {
-    matches!(
-        tool,
-        "Bash" | "bash" | "exec_command" | "shell_command" | "shell"
-    )
-}
-
 // Pi thinkingSignature and opaque image/thinking blocks: tests/fixtures/opaque.jsonl.
-pub fn record_for_index(bytes: &[u8], agent: Agent) -> serde_json::Result<Value> {
+pub fn record_without_opaque_blocks(bytes: &[u8]) -> serde_json::Result<Value> {
     use serde_json::value::RawValue;
     use std::collections::BTreeMap;
-    if !matches!(agent, Agent::Claude | Agent::Pi)
-        || bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{')
-    {
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return serde_json::from_slice(bytes);
     }
     let fields: BTreeMap<String, &RawValue> = serde_json::from_slice(bytes)?;

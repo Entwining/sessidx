@@ -1,15 +1,14 @@
 use crate::common::events;
-use sessidx::{
-    adapters,
-    discovery::Root,
-    model::{Agent, EventKind, Source, State},
-    store::Store,
-};
+use crate::common::{parse_one, transcript};
+use sessidx::adapters;
+use sessidx::adapters::{CLAUDE, CODEX, PI};
+use sessidx::discovery::RootKind;
+use sessidx::{discovery::Root, model::EventKind, store::Store};
 use std::fs;
 
 #[test]
 fn claude_blocks_flags_and_synthetic_model() {
-    let (s, es) = events(Agent::Claude, include_str!("../fixtures/claude.jsonl"));
+    let (s, es) = events(&CLAUDE, include_str!("../fixtures/claude.jsonl"));
     assert_eq!(
         es.iter().filter(|e| e.kind == EventKind::ToolCall).count(),
         1
@@ -31,7 +30,7 @@ fn claude_blocks_flags_and_synthetic_model() {
 
 #[test]
 fn codex_context_arguments_and_telemetry() {
-    let (s, es) = events(Agent::Codex, include_str!("../fixtures/codex.jsonl"));
+    let (s, es) = events(&CODEX, include_str!("../fixtures/codex.jsonl"));
     assert_eq!(s.model.as_deref(), Some("gpt-fixture"));
     assert_eq!(
         es.iter()
@@ -43,34 +42,18 @@ fn codex_context_arguments_and_telemetry() {
         es.iter().filter(|e| e.kind == EventKind::Message).count(),
         1
     );
-    let mut state = State::default();
-    let search = adapters::parse(
-        Agent::Codex,
-        &serde_json::json!({"type":"response_item","payload":{"type":"tool_search_call","call_id":"search"}}),
-        &mut state,
-    );
+    let mut state = transcript(&CODEX);
+    let search = state.parse(&serde_json::json!({"type":"response_item","payload":{"type":"tool_search_call","call_id":"search"}}));
     assert_eq!(search[0].tool.as_deref(), Some("tool_search"));
-    let found = adapters::parse(
-        Agent::Codex,
-        &serde_json::json!({"type":"response_item","payload":{"type":"tool_search_output","call_id":"search","tools":[]}}),
-        &mut state,
-    );
+    let found = state.parse(&serde_json::json!({"type":"response_item","payload":{"type":"tool_search_output","call_id":"search","tools":[]}}));
     assert_eq!(found[0].kind, EventKind::ToolResult);
-    let sent = adapters::parse(
-        Agent::Codex,
-        &serde_json::json!({"type":"response_item","payload":{"type":"agent_message","id":"synthetic-id","recipient":"synthetic-name","role":"assistant","content":[{"type":"input_text","text":"synthetic-text"}]}}),
-        &mut state,
-    );
+    let sent = state.parse(&serde_json::json!({"type":"response_item","payload":{"type":"agent_message","id":"synthetic-id","recipient":"synthetic-name","role":"assistant","content":[{"type":"input_text","text":"synthetic-text"}]}}));
     assert_eq!(
         (sent[0].kind, &*sent[0].role),
         (EventKind::Communication, "assistant")
     );
     assert_eq!(sent[0].text.as_deref(), Some("synthetic-text"));
-    let array = adapters::parse(
-        Agent::Codex,
-        &serde_json::json!({"type":"response_item","payload":{"type":"function_call","name":"shell","arguments":{"command":["printf", "literal quote's"]}}}),
-        &mut state,
-    );
+    let array = state.parse(&serde_json::json!({"type":"response_item","payload":{"type":"function_call","name":"shell","arguments":{"command":["printf", "literal quote's"]}}}));
     assert_eq!(array[0].sites[0].program.as_deref(), Some("printf"));
     assert_eq!(
         array[0].sites[0]
@@ -89,7 +72,7 @@ fn codex_context_arguments_and_telemetry() {
 
 #[test]
 fn pi_model_tool_call_and_camel_case_flag() {
-    let (s, es) = events(Agent::Pi, include_str!("../fixtures/pi.jsonl"));
+    let (s, es) = events(&PI, include_str!("../fixtures/pi.jsonl"));
     assert_eq!(s.model.as_deref(), Some("pi-model"));
     assert_eq!(
         es.iter().filter(|e| e.kind == EventKind::ToolCall).count(),
@@ -102,10 +85,9 @@ fn pi_model_tool_call_and_camel_case_flag() {
         1
     );
     assert_eq!(es.iter().filter(|e| e.ok.is_none()).count(), 5);
-    let system = adapters::parse(
-        Agent::Pi,
+    let system = parse_one(
+        &PI,
         &serde_json::json!({"type":"message","id":"numeric-system","message":{"role":"system","timestamp":1234,"content":"synthetic system"}}),
-        &mut State::default(),
     );
     assert_eq!(system[0].kind, EventKind::Message);
     assert_eq!(&*system[0].role, "system");
@@ -117,19 +99,19 @@ fn records_no_rule_reads_keep_only_a_context_pointer() {
     // A record type an agent added, Codex telemetry, and a command the user ran in Pi.
     for (agent, record) in [
         (
-            Agent::Claude,
+            &CLAUDE,
             serde_json::json!({"type":"api-request-blob","hash":"synthetic-hash","sessionId":"synthetic-session","message":{"role":"user","content":"copied request text"}}),
         ),
         (
-            Agent::Codex,
+            &CODEX,
             serde_json::json!({"type":"event_msg","payload":{"type":"agent_reasoning","text":"telemetry text"}}),
         ),
         (
-            Agent::Pi,
+            &PI,
             serde_json::json!({"type":"message","id":"synthetic-id","message":{"role":"bashExecution","command":"ls","output":"synthetic-text"}}),
         ),
     ] {
-        let events = adapters::parse(agent, &record, &mut State::default());
+        let events = parse_one(agent, &record);
         assert_eq!(events.len(), 1, "{record}");
         assert_eq!(events[0].kind, EventKind::Context, "{record}");
         assert!(events[0].text.is_none(), "{record}");
@@ -157,56 +139,56 @@ fn content_blocks_become_their_event_kinds() {
     let mut failures = Vec::new();
     for (agent, record, expected) in [
         (
-            Agent::Claude,
+            &CLAUDE,
             assistant(serde_json::json!({"type":"text","text":"synthetic-text"})),
             vec![Message],
         ),
         (
-            Agent::Claude,
+            &CLAUDE,
             assistant(serde_json::json!({"type":"thinking","thinking":"synthetic-text"})),
             vec![Message],
         ),
         (
-            Agent::Claude,
+            &CLAUDE,
             assistant(serde_json::json!({"type":"fallback"})),
             vec![Message],
         ),
         (
-            Agent::Claude,
+            &CLAUDE,
             assistant(with_type("tool_use", call.clone())),
             vec![Message, ToolCall],
         ),
         (
-            Agent::Claude,
+            &CLAUDE,
             assistant(with_type("server_tool_use", call.clone())),
             vec![Message, ServerToolCall],
         ),
         (
-            Agent::Claude,
+            &CLAUDE,
             assistant(serde_json::json!({"type":"advisor_tool_result","content":"synthetic-text"})),
             vec![Message, ServerToolResult],
         ),
         (
-            Agent::Claude,
+            &CLAUDE,
             user(serde_json::json!({"type":"text","text":"synthetic-text"})),
             vec![Message],
         ),
         (
-            Agent::Claude,
+            &CLAUDE,
             user(
                 serde_json::json!({"type":"image","source":{"type":"synthetic-type","data":"synthetic-data"}}),
             ),
             vec![Message],
         ),
         (
-            Agent::Claude,
+            &CLAUDE,
             user(
                 serde_json::json!({"type":"tool_result","tool_use_id":"synthetic-id","content":"synthetic-text"}),
             ),
             vec![ToolResult],
         ),
         (
-            Agent::Pi,
+            &PI,
             pi(
                 "user",
                 serde_json::json!({"type":"text","text":"synthetic-text"}),
@@ -214,7 +196,7 @@ fn content_blocks_become_their_event_kinds() {
             vec![Message],
         ),
         (
-            Agent::Pi,
+            &PI,
             pi(
                 "user",
                 serde_json::json!({"type":"image","data":"synthetic-data"}),
@@ -222,7 +204,7 @@ fn content_blocks_become_their_event_kinds() {
             vec![Message],
         ),
         (
-            Agent::Pi,
+            &PI,
             pi(
                 "assistant",
                 serde_json::json!({"type":"thinking","thinking":"synthetic-text"}),
@@ -230,7 +212,7 @@ fn content_blocks_become_their_event_kinds() {
             vec![Message],
         ),
         (
-            Agent::Pi,
+            &PI,
             pi(
                 "assistant",
                 serde_json::json!({"type":"toolCall","id":"synthetic-call","name":"bash","arguments":{"command":"rg needle src"}}),
@@ -238,7 +220,7 @@ fn content_blocks_become_their_event_kinds() {
             vec![Message, ToolCall],
         ),
     ] {
-        let events = adapters::parse(agent, &record, &mut State::default());
+        let events = parse_one(agent, &record);
         let kinds: Vec<_> = events.iter().map(|e| e.kind).collect();
         let text_kept = record.pointer("/message/content/0/type") != Some(&"text".into())
             || events
@@ -255,7 +237,7 @@ fn content_blocks_become_their_event_kinds() {
 fn opaque_blocks_are_not_materialized_and_normalized_counts_are_preserved() {
     let raw = include_bytes!("../fixtures/opaque.jsonl");
     let original: serde_json::Value = serde_json::from_slice(raw).unwrap();
-    let filtered = sessidx::normalize::record_for_index(raw, Agent::Pi).unwrap();
+    let filtered = sessidx::normalize::record_without_opaque_blocks(raw).unwrap();
     let payload_fields: usize = filtered["message"]["content"]
         .as_array()
         .unwrap()
@@ -264,8 +246,8 @@ fn opaque_blocks_are_not_materialized_and_normalized_counts_are_preserved() {
         .map(|b| b.as_object().unwrap().len() - 1)
         .sum();
     assert_eq!(payload_fields, 0);
-    let original = adapters::parse(Agent::Pi, &original, &mut State::default());
-    let filtered = adapters::parse(Agent::Pi, &filtered, &mut State::default());
+    let original = parse_one(&PI, &original);
+    let filtered = parse_one(&PI, &filtered);
     let snapshot = |events: Vec<sessidx::model::Event>| {
         events
             .into_iter()
@@ -275,17 +257,16 @@ fn opaque_blocks_are_not_materialized_and_normalized_counts_are_preserved() {
     assert_eq!(snapshot(original), snapshot(filtered));
     let scalar = b"true";
     assert_eq!(
-        sessidx::normalize::record_for_index(scalar, Agent::Pi).unwrap(),
+        sessidx::normalize::record_without_opaque_blocks(scalar).unwrap(),
         serde_json::json!(true)
     );
     assert_eq!(
-        sessidx::normalize::record_for_index(br#"{"message":"plain"}"#, Agent::Claude).unwrap(),
+        sessidx::normalize::record_without_opaque_blocks(br#"{"message":"plain"}"#).unwrap(),
         serde_json::json!({"message":"plain"})
     );
     assert!(
-        sessidx::normalize::record_for_index(
-            b"{\"message\":{\"content\":[{\"type\":\"thinking\",\"thinkingSignature\":invalid}]}}",
-            Agent::Pi
+        sessidx::normalize::record_without_opaque_blocks(
+            b"{\"message\":{\"content\":[{\"type\":\"thinking\",\"thinkingSignature\":invalid}]}}"
         )
         .is_err()
     );
@@ -302,7 +283,7 @@ fn opaque_blocks_are_not_materialized_and_normalized_counts_are_preserved() {
     let large = record("large", 2 << 20) + &record("oversized", sessidx::store::MAX_RECORD + 1);
     fs::write(dir.path().join("large.jsonl"), large).unwrap();
     let roots = [Root {
-        source: Source::Pi,
+        source: RootKind::Agent(&PI),
         path: dir.path().into(),
     }];
     let r = Store::open(&dir.path().join("index.db"))
@@ -341,15 +322,88 @@ fn codex_parent_fields_follow_their_precedence() {
             None,
         ),
     ] {
-        let mut s = State::default();
-        adapters::parse(
-            Agent::Codex,
-            &serde_json::json!({"type":"session_meta","payload":payload}),
-            &mut s,
-        );
-        if s.parent_id.as_deref() != expected {
-            failures.push(format!("{payload} -> {:?}", s.parent_id));
+        let mut s = transcript(&CODEX);
+        s.parse(&serde_json::json!({"type":"session_meta","payload":payload}));
+        if s.state.parent_id.as_deref() != expected {
+            failures.push(format!("{payload} -> {:?}", s.state.parent_id));
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn no_source_outside_the_adapters_spells_an_agent_name() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let files: Vec<_> = walkdir::WalkDir::new(src)
+        .into_iter()
+        .filter_entry(|e| e.file_name() != "adapters")
+        .map(|e| e.unwrap().into_path())
+        .filter(|path| path.extension().is_some_and(|e| e == "rs"))
+        .collect();
+    assert!(files.len() > 10);
+    for path in files {
+        let text = fs::read_to_string(&path).unwrap();
+        for adapter in adapters::ADAPTERS {
+            for spelled in [
+                format!("\"{}\"", adapter.name),
+                format!("'{}'", adapter.name),
+            ] {
+                assert!(
+                    !text.contains(&spelled),
+                    "{} spells {spelled}; take the name from the adapter",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_shell_tool_and_its_command_field_are_each_agents_own() {
+    use serde_json::json;
+    let inputs = [
+        json!({"command":"rg a"}),
+        json!({"cmd":"rg a"}),
+        json!({"command":["rg","a"]}),
+    ];
+    // Per agent, each shell tool with the input above that states its command.
+    let own = [
+        (&CLAUDE, &[("Bash", 0), ("bash", 0)][..]),
+        (
+            &CODEX,
+            &[("exec_command", 1), ("shell_command", 0), ("shell", 2)],
+        ),
+        (&PI, &[("bash", 0)]),
+    ];
+    for (agent, shells) in own {
+        for tool in ["Bash", "bash", "exec_command", "shell_command", "shell"] {
+            for (shape, input) in inputs.iter().enumerate() {
+                let record = match agent.name {
+                    "claude" => {
+                        json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"c","name":tool,"input":input}]}})
+                    }
+                    "codex" => {
+                        json!({"type":"response_item","payload":{"type":"function_call","call_id":"c","name":tool,"arguments":input}})
+                    }
+                    _ => {
+                        json!({"type":"message","id":"r","message":{"role":"assistant","content":[{"type":"toolCall","id":"c","name":tool,"arguments":input}]}})
+                    }
+                };
+                let events = parse_one(agent, &record);
+                let call = events.iter().find(|e| e.kind == EventKind::ToolCall);
+                let call = call.unwrap();
+                let shell = shells.iter().find(|(name, _)| *name == tool);
+                let states = shell.is_some_and(|(_, stated)| *stated == shape);
+                let at = format!("{} {tool} {input}", agent.name);
+                assert_eq!(call.command.is_some(), states, "{at}");
+                assert_eq!(call.sites.len(), usize::from(shell.is_some()), "{at}");
+                assert_eq!(
+                    call.sites.iter().any(|s| s.program.is_some()),
+                    states,
+                    "{at}"
+                );
+                assert!(call.sites.iter().all(|s| s.parsed == states), "{at}");
+            }
+        }
+    }
 }

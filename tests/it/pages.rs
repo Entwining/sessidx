@@ -1,6 +1,7 @@
 use crate::common::{indexed_files, serial, sessidx, stream};
 use serde_json::{Value, json};
-use sessidx::{model::Agent, query::EXCERPT_BYTES, redaction};
+use sessidx::adapters::CLAUDE;
+use sessidx::{query::EXCERPT_BYTES, redaction};
 use std::fs;
 
 /// The page size docs/cli.md promises.
@@ -41,7 +42,7 @@ fn within_page(stdout: &[u8]) -> usize {
 fn show_pages_continue_inside_a_record_and_move_whole_records() {
     let serial = serial();
     let text = transcript();
-    let (_dir, store, roots) = indexed_files(Agent::Claude, &[("pages", &text)]);
+    let (_dir, store, roots) = indexed_files(&CLAUDE, &[("pages", &text)]);
     let target = format!("{}:1", roots[0].path.join("pages.jsonl").display());
     let page = |cursor: Option<&str>, exit| {
         let mut args = vec!["show", &target, "--around", "3"];
@@ -151,7 +152,7 @@ fn assert_excerpt(hit: &Value, display: &str, needle: &str) {
 fn grep_shows_a_record_larger_than_a_page_around_its_match() {
     let serial = serial();
     let text = transcript();
-    let (_dir, store, roots) = indexed_files(Agent::Claude, &[("pages", &text)]);
+    let (_dir, store, roots) = indexed_files(&CLAUDE, &[("pages", &text)]);
     let path = roots[0].path.join("pages.jsonl").display().to_string();
     let out = sessidx(
         &serial,
@@ -186,7 +187,7 @@ fn grep_shows_a_short_record_whole_and_cuts_on_character_boundaries() {
     .enumerate()
     .map(|(i, content)| json!({"type":"user","uuid":format!("u{i}"),"sessionId":"utf","timestamp":"2026-10-01T00:00:00Z","message":{"role":"user","content":content}}).to_string())
     .collect();
-    let (_dir, store, roots) = indexed_files(Agent::Claude, &[("utf", &(lines.join("\n") + "\n"))]);
+    let (_dir, store, roots) = indexed_files(&CLAUDE, &[("utf", &(lines.join("\n") + "\n"))]);
     let path = roots[0].path.join("utf.jsonl").display().to_string();
     let rows = stream(
         &sessidx(
@@ -224,7 +225,7 @@ fn grep_moves_a_hit_that_does_not_fit_to_the_next_page() {
             format!("{record}\n")
         })
         .collect();
-    let (_dir, store, roots) = indexed_files(Agent::Claude, &[("pages", &text)]);
+    let (_dir, store, roots) = indexed_files(&CLAUDE, &[("pages", &text)]);
     let path = roots[0].path.join("pages.jsonl").display().to_string();
     let pages = |args: &[&str], exit| {
         // Each page's rows with the byte length of each line.
@@ -287,7 +288,7 @@ fn grep_moves_a_hit_that_does_not_fit_to_the_next_page() {
 #[test]
 fn a_page_of_exactly_24_kib_stays_whole() {
     let serial = serial();
-    let (_dir, store, roots) = indexed_files(Agent::Claude, &[("exact", "")]);
+    let (_dir, store, roots) = indexed_files(&CLAUDE, &[("exact", "")]);
     let file = roots[0].path.join("exact.jsonl");
     let path = file.display().to_string();
     let target = format!("{path}:1");
@@ -365,7 +366,7 @@ fn search_leaves_out_a_session_that_does_not_fit_and_keeps_an_exact_page_whole()
         .map(|(id, line)| (id.as_str(), line.as_str()))
         .collect();
     sessions.push(("exact", ""));
-    let (_dir, store, roots) = indexed_files(Agent::Claude, &sessions);
+    let (_dir, store, roots) = indexed_files(&CLAUDE, &sessions);
     let file = roots[0].path.join("exact.jsonl");
     let search = |filler: usize| {
         fs::write(&file, message("exact", "2026-10-02T00:00:00Z", filler)).unwrap();
@@ -418,7 +419,7 @@ fn search_shows_a_session_larger_than_a_page_alone() {
         "{}\n",
         json!({"type":"user","uuid":"big-1","sessionId":"big","cwd":format!("/{}", "d".repeat(PAGE)),"timestamp":"2026-10-01T00:00:00Z","message":{"role":"user","content":"bigneedle"}})
     );
-    let (_dir, store, roots) = indexed_files(Agent::Claude, &[("big", &line)]);
+    let (_dir, store, roots) = indexed_files(&CLAUDE, &[("big", &line)]);
     let out = sessidx(&serial, &store.path, &roots, &["search", "bigneedle"])
         .output()
         .unwrap();
@@ -431,7 +432,7 @@ fn search_shows_a_session_larger_than_a_page_alone() {
 fn a_lookup_cut_to_its_first_line_still_states_its_status() {
     let serial = serial();
     let text = transcript();
-    let (_dir, store, roots) = indexed_files(Agent::Claude, &[("pages", &text)]);
+    let (_dir, store, roots) = indexed_files(&CLAUDE, &[("pages", &text)]);
     let path = roots[0].path.join("pages.jsonl").display().to_string();
     for (args, more) in [
         (
@@ -469,7 +470,7 @@ fn show_messages_pages_filters_roles_and_splits_long_messages_without_reading_so
     ]
     .map(|v| format!("{v}\n"))
     .concat();
-    let (_dir, store, roots) = indexed_files(Agent::Claude, &[("msg-session", &lines)]);
+    let (_dir, store, roots) = indexed_files(&CLAUDE, &[("msg-session", &lines)]);
     let path = roots[0].path.join("msg-session.jsonl");
     let path_str = path.display().to_string();
 
@@ -729,7 +730,7 @@ fn show_messages_pages_filters_roles_and_splits_long_messages_without_reading_so
                 + "\n"
         })
         .collect();
-    let (_sdir, sstore, _) = indexed_files(Agent::Claude, &[("stream", &many)]);
+    let (_sdir, sstore, _) = indexed_files(&CLAUDE, &[("stream", &many)]);
     let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = reads.clone();
     sstore

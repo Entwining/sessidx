@@ -1,11 +1,12 @@
 use super::{
-    MAX_RECORD, PARSER_VERSION, Store,
+    MAX_RECORD, Store,
     derived::{delete_file, mark, settle},
     rollups::add_counts,
 };
 use crate::{
-    adapters,
-    model::{Agent, Event, EventKind, Source, State, name},
+    adapters::{self, Adapter, Transcript},
+    discovery::RootKind,
+    model::{Event, EventKind, State, name},
     normalize::{Digest, hash},
     redaction::{Label, spaced_cjk},
     source,
@@ -113,7 +114,7 @@ impl FileMeta {
     /// be read.
     pub(super) fn unchanged(
         &self,
-        agent: &str,
+        kind: RootKind,
         path: &Path,
         discovered: Option<&fs::Metadata>,
     ) -> Option<FileCoverage> {
@@ -121,8 +122,8 @@ impl FileMeta {
         // cached rows nor an append to them can be reused. Only a refresh that
         // ran out of budget leaves an unchanged file's records unread. Most
         // files a refresh visits are unchanged, so a stat decides before opening.
-        if self.agent != agent
-            || self.parser != PARSER_VERSION
+        if self.agent != kind.name()
+            || self.parser != kind.version()
             || self.index_status == FileCoverage::BudgetExhausted
         {
             return None;
@@ -195,9 +196,9 @@ impl FileRow {
     /// stored prefix, and only grew or did not change, so indexing resumes
     /// where they end: after an append, or after a refresh that ran out of
     /// budget in the file.
-    fn appended(&self, agent: &str, meta: &fs::Metadata, prefix: &[u8], mtime: &str) -> bool {
-        self.agent == agent
-            && self.parser == PARSER_VERSION
+    fn appended(&self, kind: RootKind, meta: &fs::Metadata, prefix: &[u8], mtime: &str) -> bool {
+        self.agent == kind.name()
+            && self.parser == kind.version()
             && self.dev == meta.dev()
             && self.inode == meta.ino()
             && meta.len() >= self.size
@@ -206,36 +207,38 @@ impl FileRow {
             && (meta.len() > self.size || self.mtime == mtime)
     }
 
-    fn cursor(&self) -> Result<Cursor> {
-        Ok(Cursor {
+    fn cursor(&self) -> Cursor {
+        Cursor {
             offset: self.bytes_indexed,
             line: self.lines_indexed,
-            state: serde_json::from_str(&self.state_json)?,
             errors: self.parse_errors,
-        })
+        }
     }
 }
 /// Where indexing stands in a file, as its `files` row keeps it between
 /// transactions: only complete records advance it.
+#[derive(Default)]
 struct Cursor {
     offset: u64,
     line: u64,
-    state: State,
     errors: u64,
 }
-impl Cursor {
-    fn start(path: &Path) -> Self {
-        Self {
-            offset: 0,
-            line: 0,
-            state: State {
-                session_id: Label::new(&path.file_stem().unwrap_or_default().to_string_lossy()),
-                session_kind_source: "none".into(),
-                ..State::default()
-            },
-            errors: 0,
-        }
-    }
+
+/// A session transcript that nothing has been read from.
+fn new_transcript(adapter: &'static Adapter, path: &Path) -> Transcript {
+    Transcript::new(
+        adapter,
+        State {
+            session_id: Label::new(&path.file_stem().unwrap_or_default().to_string_lossy()),
+            session_kind_source: "none".into(),
+            ..State::default()
+        },
+    )
+}
+
+/// What `files.state_json` keeps; a shell log establishes nothing.
+fn saved(transcript: Option<&Transcript>) -> serde_json::Result<String> {
+    transcript.map_or_else(|| Ok("null".into()), Transcript::save)
 }
 /// What one transaction read from a file.
 struct Batch {
@@ -252,15 +255,14 @@ pub(super) struct IndexedFile {
 impl Store {
     pub(super) fn index_file(
         &mut self,
-        kind: Source,
+        kind: RootKind,
         path: &Path,
         discovered: Option<&fs::Metadata>,
         cached: Option<&FileMeta>,
         deadline: Option<Instant>,
     ) -> Result<IndexedFile> {
         let path_text = path.to_string_lossy();
-        let kind_name = name(kind);
-        if let Some(coverage) = cached.and_then(|o| o.unchanged(&kind_name, path, discovered)) {
+        if let Some(coverage) = cached.and_then(|o| o.unchanged(kind, path, discovered)) {
             return Ok(IndexedFile {
                 changed: false,
                 records: 0,
@@ -295,10 +297,14 @@ impl Store {
         let prefix_hash = hash(&prefix);
         let appended = old
             .as_ref()
-            .filter(|o| o.appended(&kind_name, &meta, &prefix, &mtime));
-        let mut cursor = match appended {
-            Some(o) => o.cursor()?,
-            None => Cursor::start(path),
+            .filter(|o| o.appended(kind, &meta, &prefix, &mtime));
+        let mut cursor = appended.map_or_else(Cursor::default, FileRow::cursor);
+        let mut transcript = match kind {
+            RootKind::Agent(adapter) => Some(match appended {
+                Some(o) => Transcript::resume(adapter, &o.state_json)?,
+                None => new_transcript(adapter, path),
+            }),
+            RootKind::Shell => None,
         };
         let tx = self.db.transaction()?;
         if appended.is_none()
@@ -306,17 +312,17 @@ impl Store {
         {
             delete_file(&tx, o.id)?;
         }
-        tx.execute("INSERT INTO files(path,agent,dev,inode,size,mtime,prefix_hash,prefix_len,state_json,parser) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET dev=excluded.dev,inode=excluded.inode,size=excluded.size,mtime=excluded.mtime,prefix_hash=excluded.prefix_hash,prefix_len=excluded.prefix_len", params![path_text, kind_name, meta.dev(), meta.ino(), source_size, mtime, prefix_hash, prefix_len, serde_json::to_string(&cursor.state)?, PARSER_VERSION])?;
+        tx.execute("INSERT INTO files(path,agent,dev,inode,size,mtime,prefix_hash,prefix_len,state_json,parser) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET dev=excluded.dev,inode=excluded.inode,size=excluded.size,mtime=excluded.mtime,prefix_hash=excluded.prefix_hash,prefix_len=excluded.prefix_len", params![path_text, kind.name(), meta.dev(), meta.ino(), source_size, mtime, prefix_hash, prefix_len, saved(transcript.as_ref())?, kind.version()])?;
         let file_id: i64 = tx.query_row(
             "SELECT id FROM files WHERE path=?",
             [path_text.as_ref()],
             |r| r.get(0),
         )?;
-        let batch = match kind.agent() {
-            Some(agent) => index_session(
+        let batch = match transcript.as_mut() {
+            Some(transcript) => index_session(
                 &tx,
                 file_id,
-                agent,
+                transcript,
                 &path_text,
                 source,
                 &mut cursor,
@@ -326,7 +332,7 @@ impl Store {
                 typed_command(&tx, file_id, line, cursor)
             })?,
         };
-        tx.execute("UPDATE files SET bytes_indexed=?,lines_indexed=?,state_json=?,parse_errors=?,index_status=? WHERE id=?", params![cursor.offset,cursor.line,serde_json::to_string(&cursor.state)?,cursor.errors,batch.coverage,file_id])?;
+        tx.execute("UPDATE files SET bytes_indexed=?,lines_indexed=?,state_json=?,parse_errors=?,index_status=? WHERE id=?", params![cursor.offset,cursor.line,saved(transcript.as_ref())?,cursor.errors,batch.coverage,file_id])?;
         tx.execute(
             "UPDATE index_identity SET written=written+?",
             [batch.records as i64],
@@ -350,7 +356,7 @@ impl Store {
 fn index_session(
     tx: &Transaction,
     file_id: i64,
-    agent: Agent,
+    transcript: &mut Transcript,
     path_text: &str,
     source: source::Source,
     cursor: &mut Cursor,
@@ -372,7 +378,7 @@ fn index_session(
         session_record(
             tx,
             file_id,
-            agent,
+            transcript,
             record,
             cursor,
             &mut first_event,
@@ -380,7 +386,7 @@ fn index_session(
         )
     })?;
     batch.first_event = first_event;
-    let state = &cursor.state;
+    let state = &transcript.state;
     let identity_changed =
         before.is_some_and(|(id, started)| id != *state.session_id || started != state.first_ts);
     if identity_changed {
@@ -388,7 +394,7 @@ fn index_session(
     }
     let (min_ts, max_ts) = bounds.unzip();
     // SQLite's two-argument min and max are NULL when either side is.
-    tx.execute("INSERT INTO sessions(file_id,agent,session_id,parent_id,session_kind,session_kind_source,path,cwd,started_at,min_ts,max_ts) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(file_id) DO UPDATE SET session_id=excluded.session_id,parent_id=excluded.parent_id,session_kind=excluded.session_kind,session_kind_source=excluded.session_kind_source,cwd=excluded.cwd,started_at=excluded.started_at,min_ts=coalesce(min(min_ts,excluded.min_ts),min_ts,excluded.min_ts),max_ts=coalesce(max(max_ts,excluded.max_ts),max_ts,excluded.max_ts)", params![file_id,name(agent),state.session_id,state.parent_id,name(state.session_kind),state.session_kind_source,path_text,state.cwd,state.first_ts,min_ts,max_ts])?;
+    tx.execute("INSERT INTO sessions(file_id,agent,session_id,parent_id,session_kind,session_kind_source,path,cwd,started_at,min_ts,max_ts) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(file_id) DO UPDATE SET session_id=excluded.session_id,parent_id=excluded.parent_id,session_kind=excluded.session_kind,session_kind_source=excluded.session_kind_source,cwd=excluded.cwd,started_at=excluded.started_at,min_ts=coalesce(min(min_ts,excluded.min_ts),min_ts,excluded.min_ts),max_ts=coalesce(max(max_ts,excluded.max_ts),max_ts,excluded.max_ts)", params![file_id,transcript.adapter.name,state.session_id,state.parent_id,name(state.session_kind),state.session_kind_source,path_text,state.cwd,state.first_ts,min_ts,max_ts])?;
     if identity_changed {
         mark(tx, "r.file_id=?", file_id)?;
     } else if let Some(first) = batch.first_event {
@@ -406,7 +412,7 @@ fn read_lines(
     source: source::Source,
     cursor: &mut Cursor,
     deadline: Option<Instant>,
-    mut record: impl FnMut(&[u8], &mut Cursor) -> Result<bool>,
+    mut record: impl FnMut(&[u8], &Cursor) -> Result<bool>,
 ) -> Result<Batch> {
     let mut batch = Batch {
         records: 0,
@@ -453,17 +459,17 @@ fn read_lines(
 fn session_record(
     tx: &Transaction,
     file_id: i64,
-    agent: Agent,
+    transcript: &mut Transcript,
     record: &[u8],
-    cursor: &mut Cursor,
+    cursor: &Cursor,
     first_event: &mut Option<i64>,
     bounds: &mut Option<(String, String)>,
 ) -> Result<bool> {
-    let Ok(v) = crate::normalize::record_for_index(record, agent) else {
+    let Ok(v) = (transcript.adapter.record)(record) else {
         return Ok(false);
     };
-    let events = adapters::parse(agent, &v, &mut cursor.state);
-    let state = &cursor.state;
+    let events = transcript.parse(&v);
+    let state = &transcript.state;
     let raw_hash = hash(record);
     let length = record.len();
     let mut line_roles: Vec<Label> = Vec::new();

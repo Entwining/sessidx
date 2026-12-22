@@ -289,7 +289,7 @@ fn roots(given: &[String], synthetic: &Path) -> Result<Vec<String>> {
         let home = std::env::home_dir().context("home directory unknown")?;
         sessidx::discovery::defaults(&home)
             .into_iter()
-            .map(|r| format!("{}={}", sessidx::model::name(r.source), r.path.display()))
+            .map(|r| format!("{}={}", r.source.name(), r.path.display()))
             .collect()
     } else {
         given.to_vec()

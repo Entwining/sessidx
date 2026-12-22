@@ -1,8 +1,10 @@
 use crate::common::{indexed, indexed_files};
+use sessidx::adapters::{CLAUDE, CODEX, PI};
+use sessidx::discovery::RootKind;
 use sessidx::{
     counting::{self, By, Metric},
     discovery::Root,
-    model::{Agent, SessionKind, Source, name},
+    model::SessionKind,
     normalize::stored_time,
     query::{Filters, Role},
     store::Store,
@@ -18,7 +20,7 @@ use std::{
 #[test]
 fn counts_select_by_program_and_shared_filters_and_sql_is_read_only() {
     let (_dir, mut store, roots) = indexed_files(
-        Agent::Claude,
+        &CLAUDE,
         &[("claude-fixture", include_str!("../fixtures/claude.jsonl"))],
     );
     let commands = counting::count(
@@ -86,7 +88,7 @@ fn counts_select_by_program_and_shared_filters_and_sql_is_read_only() {
     ] {
         for session in &sessions {
             let mut filters = Filters {
-                agent: vec![Agent::Claude, Agent::Pi],
+                agent: vec![&CLAUDE, &PI],
                 role: Some(role),
                 session_kind: Some(SessionKind::Unknown),
                 session: Some(session.clone()),
@@ -126,7 +128,7 @@ fn doctor_reports_stored_coverage_gaps_and_sql_bounds() {
         "{\"type\":\"user\",\"sessionId\":\"doctor\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"bad\",\"is_error\":true,\"content\":\"DENIED: synthetic policy\"}]}}\n",
         "{\"type\":\"future-shape\"}\n{invalid\n{\"partial\":"
     );
-    let (_, mut store, _) = indexed(Agent::Claude, data);
+    let (_, mut store, _) = indexed(&CLAUDE, data);
     let d = counting::doctor(&store.db).unwrap();
     for (key, expected) in [
         ("files", 1),
@@ -200,7 +202,7 @@ fn doctor_reports_stored_coverage_gaps_and_sql_bounds() {
 #[test]
 fn program_selection_names_calls_whose_program_is_unresolved_apart_from_its_population() {
     let fixture=include_str!("../fixtures/claude.jsonl").to_owned()+&serde_json::json!({"type":"assistant","uuid":"bad-call","sessionId":"claude-fixture","message":{"role":"assistant","content":[{"type":"tool_use","id":"bad-shell","name":"Bash","input":{"command":"echo 'unterminated"}},{"type":"tool_use","id":"no-command","name":"Bash","input":{}}]}}).to_string()+"\n"+&serde_json::json!({"type":"user","uuid":"bad-result","sessionId":"claude-fixture","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"bad-shell","content":"done"}]}}).to_string()+"\n";
-    let (_, store, _) = indexed(Agent::Claude, &fixture);
+    let (_, store, _) = indexed(&CLAUDE, &fixture);
     let result = counting::count(
         &store.db,
         Metric::Failures,
@@ -273,22 +275,22 @@ fn copied_history() -> (tempfile::TempDir, Store) {
         .replace(r#""id":"p2""#, r#""id":"p2-rerun""#);
     let mut roots = Vec::new();
     for (agent, fixture, copy) in [
-        (Agent::Claude, claude.as_str(), claude.clone()),
+        (&CLAUDE, claude.as_str(), claude.clone()),
         (
-            Agent::Codex,
+            &CODEX,
             include_str!("../fixtures/codex.jsonl"),
             include_str!("../fixtures/codex.jsonl").replace("gpt-fixture", "gpt-copy"),
         ),
-        (Agent::Pi, pi.as_str(), pi_fork),
+        (&PI, pi.as_str(), pi_fork),
     ] {
-        let root = dir.path().join(name(agent));
+        let root = dir.path().join(agent.name);
         fs::create_dir(&root).unwrap();
         // A resumed or forked session repeats its parent's records with the same
         // native IDs; the copy's own context can attribute them differently.
         fs::write(root.join("a.jsonl"), fixture).unwrap();
         fs::write(root.join("b.jsonl"), copy).unwrap();
         roots.push(Root {
-            source: agent.into(),
+            source: RootKind::Agent(agent),
             path: root,
         });
     }
@@ -489,7 +491,7 @@ fn failure_count_work_follows_the_selected_calls() {
     store
         .refresh(
             &[Root {
-                source: Source::Codex,
+                source: RootKind::Agent(&CODEX),
                 path: root,
             }],
             false,
@@ -594,7 +596,7 @@ fn count_rows_partition_their_population() {
 
 #[test]
 fn whole_days_are_counted_from_daily_counts_not_events() {
-    let (_dir, mut store, _) = indexed(Agent::Claude, include_str!("../fixtures/claude.jsonl"));
+    let (_dir, mut store, _) = indexed(&CLAUDE, include_str!("../fixtures/claude.jsonl"));
     let calls = |store: &Store, program: Option<&str>, filters: &Filters| {
         counting::count(&store.db, Metric::Failures, &[], program, filters).unwrap()[0]["calls"]
             .as_i64()
@@ -674,7 +676,7 @@ fn whole_days_are_counted_from_daily_counts_not_events() {
 #[test]
 fn planner_statistics_guide_join_order_without_regressing_counts() {
     let (_dir, mut store, roots) = indexed_files(
-        Agent::Claude,
+        &CLAUDE,
         &[
             ("usage", include_str!("../fixtures/usage-claude.jsonl")),
             ("other", include_str!("../fixtures/claude.jsonl")),

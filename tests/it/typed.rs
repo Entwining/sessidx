@@ -1,6 +1,8 @@
 use crate::common::{serial, sessidx, stream};
 use serde_json::Value;
-use sessidx::{discovery::Root, model::Source, store::Store};
+use sessidx::adapters::CODEX;
+use sessidx::discovery::RootKind;
+use sessidx::{discovery::Root, store::Store};
 use std::{
     fs,
     path::Path,
@@ -57,7 +59,7 @@ fn typed_commands_are_read_from_a_shell_log_and_replaced_with_it() {
     fs::write(&log, &content).unwrap();
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
     let roots = [Root {
-        source: Source::Shell,
+        source: RootKind::Shell,
         path: log.clone(),
     }];
     store.refresh(&roots, false, None).unwrap();
@@ -107,11 +109,11 @@ fn a_deleted_or_moved_shell_log_counts_as_a_clean_index_of_the_roots_given() {
     let run = |shell: &Path, args: &[&str], exit| {
         let roots = [
             Root {
-                source: Source::Codex,
+                source: RootKind::Agent(&CODEX),
                 path: sessions.clone(),
             },
             Root {
-                source: Source::Shell,
+                source: RootKind::Shell,
                 path: shell.to_owned(),
             },
         ];
@@ -167,7 +169,7 @@ fn a_shell_log_that_cannot_be_checked_keeps_its_rows_and_leaves_results_stale() 
     let log = locked.join("commands.tsv");
     fs::write(&log, "2026-12-01\tgit\tstatus\t0\t~\n").unwrap();
     let roots = [Root {
-        source: Source::Shell,
+        source: RootKind::Shell,
         path: log.clone(),
     }];
     let query =
@@ -212,7 +214,7 @@ fn the_documented_window_query_reads_its_days_not_the_whole_log() {
     fs::write(&log, "2020-01-01\tgit\tstatus\t0\t~\n").unwrap();
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
     let roots = [Root {
-        source: Source::Shell,
+        source: RootKind::Shell,
         path: log,
     }];
     store.refresh(&roots, false, None).unwrap();

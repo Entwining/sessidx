@@ -5,7 +5,7 @@
 //! docs/formats.md `memory_sources`.
 
 use crate::{
-    model::Agent,
+    adapters::{Adapter, CLAUDE, CODEX},
     query::{Cut, PAGE_BYTES, line_len, terms},
     redaction::redact,
 };
@@ -40,7 +40,7 @@ pub enum Kind {
 pub const EXCERPT_BYTES: usize = 1024;
 
 struct File {
-    agent: Agent,
+    agent: &'static Adapter,
     kind: Kind,
     path: PathBuf,
     modified: Option<SystemTime>,
@@ -48,7 +48,7 @@ struct File {
 
 #[derive(Debug, Serialize)]
 pub struct Hit {
-    pub agent: Agent,
+    pub agent: &'static Adapter,
     pub kind: Kind,
     pub path: String,
     pub first_line: usize,
@@ -64,7 +64,7 @@ pub struct Hit {
 /// the sections of them that matched, on this page or not.
 #[derive(Debug, Serialize)]
 pub struct Store {
-    pub agent: Agent,
+    pub agent: &'static Adapter,
     pub path: String,
     pub files: usize,
     pub matched_sections: usize,
@@ -101,17 +101,17 @@ pub enum EndedBy {
 /// Every section of the memory files under `home` of `agents`, or of every
 /// agent, that holds all the terms of `query` once redacted, by kind, then
 /// newest file first. Rule: docs/formats.md `memory_sections`.
-pub fn search(home: &Path, agents: &[Agent], query: &str, deadline: Instant) -> Result<Found> {
+pub fn search(home: &Path, agents: &[&Adapter], query: &str, deadline: Instant) -> Result<Found> {
     let terms: Vec<String> = terms(query)?.into_iter().map(str::to_lowercase).collect();
     let mut found = Found::default();
     let mut files = Vec::new();
     let wanted = |agent| agents.is_empty() || agents.contains(&agent);
-    if wanted(Agent::Claude) {
+    if wanted(&CLAUDE) {
         let projects = home.join(".claude/projects");
         for project in entries(&projects, &mut found) {
             markdown(
                 &project.join("memory"),
-                Agent::Claude,
+                &CLAUDE,
                 &mut files,
                 &mut found,
                 |name| {
@@ -123,11 +123,9 @@ pub fn search(home: &Path, agents: &[Agent], query: &str, deadline: Instant) -> 
                 },
             );
         }
-        found
-            .stores
-            .push(store(Agent::Claude, &projects, files.len()));
+        found.stores.push(store(&CLAUDE, &projects, files.len()));
     }
-    if wanted(Agent::Codex) {
+    if wanted(&CODEX) {
         // Codex reads `memories_v2` once a setting in `config.toml` says so,
         // and Sessidx does not read that file, which can hold credentials. A
         // `memories_v2` that cannot be checked is not taken to be absent.
@@ -137,28 +135,20 @@ pub fn search(home: &Path, agents: &[Agent], query: &str, deadline: Instant) -> 
             _ => v2,
         };
         let before = files.len();
-        markdown(
-            &codex,
-            Agent::Codex,
-            &mut files,
-            &mut found,
-            |name| match name {
-                "memory_summary.md" => Some(Kind::Summary),
-                "MEMORY.md" => Some(Kind::Consolidated),
-                _ => None,
-            },
-        );
-        let notes = codex.join("extensions/ad_hoc/notes");
-        markdown(&notes, Agent::Codex, &mut files, &mut found, |_| {
-            Some(Kind::Note)
+        markdown(&codex, &CODEX, &mut files, &mut found, |name| match name {
+            "memory_summary.md" => Some(Kind::Summary),
+            "MEMORY.md" => Some(Kind::Consolidated),
+            _ => None,
         });
+        let notes = codex.join("extensions/ad_hoc/notes");
+        markdown(&notes, &CODEX, &mut files, &mut found, |_| Some(Kind::Note));
         let rollouts = codex.join("rollout_summaries");
-        markdown(&rollouts, Agent::Codex, &mut files, &mut found, |_| {
+        markdown(&rollouts, &CODEX, &mut files, &mut found, |_| {
             Some(Kind::RolloutSummary)
         });
         found
             .stores
-            .push(store(Agent::Codex, &codex, files.len() - before));
+            .push(store(&CODEX, &codex, files.len() - before));
     }
 
     // Codex rewrites every rollout summary when it consolidates, so their
@@ -220,7 +210,7 @@ pub fn page(hits: &mut Vec<Hit>, limit: usize) -> Option<EndedBy> {
     None
 }
 
-fn store(agent: Agent, path: &Path, files: usize) -> Store {
+fn store(agent: &'static Adapter, path: &Path, files: usize) -> Store {
     Store {
         agent,
         path: path.display().to_string(),
@@ -262,7 +252,7 @@ fn entries(dir: &Path, found: &mut Found) -> Vec<PathBuf> {
 /// links inside a session root are not, since it can lead outside the store.
 fn markdown(
     dir: &Path,
-    agent: Agent,
+    agent: &'static Adapter,
     files: &mut Vec<File>,
     found: &mut Found,
     kind: impl Fn(&str) -> Option<Kind>,

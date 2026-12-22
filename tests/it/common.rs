@@ -1,8 +1,10 @@
 use serde_json::{Value, json};
+use sessidx::adapters::{Adapter, CLAUDE, CLAUDE_WORDING, CODEX, PI, PI_WORDING, Transcript};
+use sessidx::discovery::RootKind;
+use sessidx::outcomes;
 use sessidx::{
-    adapters,
     discovery::Root,
-    model::{Agent, Event, State, name},
+    model::{Event, State},
     query::{self, Filters},
     store::Store,
 };
@@ -30,7 +32,7 @@ pub fn sessidx(_serial: &MutexGuard<()>, db: &Path, roots: &[Root], args: &[&str
     cmd.arg("--db").arg(db);
     for r in roots {
         cmd.arg("--root")
-            .arg(format!("{}={}", name(r.source), r.path.display()));
+            .arg(format!("{}={}", r.source.name(), r.path.display()));
     }
     cmd.args(args);
     cmd
@@ -136,13 +138,13 @@ pub fn stream(out: &Output, exit: i32) -> Vec<Value> {
     records
 }
 
-pub fn indexed(agent: Agent, content: &str) -> (tempfile::TempDir, Store, Vec<Root>) {
+pub fn indexed(agent: &'static Adapter, content: &str) -> (tempfile::TempDir, Store, Vec<Root>) {
     indexed_files(agent, &[("session", content)])
 }
 
 /// One transcript per session, named `<SESSION>.jsonl` as Claude names its own.
 pub fn indexed_files(
-    agent: Agent,
+    agent: &'static Adapter,
     sessions: &[(&str, &str)],
 ) -> (tempfile::TempDir, Store, Vec<Root>) {
     let dir = tempfile::tempdir().unwrap();
@@ -153,7 +155,7 @@ pub fn indexed_files(
     }
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
     let roots = vec![Root {
-        source: agent.into(),
+        source: RootKind::Agent(agent),
         path: root,
     }];
     store.refresh(&roots, false, None).unwrap();
@@ -164,19 +166,19 @@ pub fn three_agents() -> (tempfile::TempDir, Store, Vec<Root>) {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
     let mut roots = Vec::new();
-    for agent in [Agent::Claude, Agent::Codex, Agent::Pi] {
+    for agent in [&CLAUDE, &CODEX, &PI] {
         // Claude names a transcript after its session ID.
-        let file = match agent {
-            Agent::Claude => "claude-session".to_owned(),
-            _ => name(agent),
+        let file = match agent.name {
+            "claude" => "claude-session".to_owned(),
+            _ => agent.name.to_owned(),
         };
         let path = dir.path().join(format!("{file}.jsonl"));
-        let mut records: Vec<Value> = (0..2).map(|i| match agent {
-            Agent::Claude => json!({"type":"user","uuid":format!("c-{i}"),"sessionId":"claude-session","timestamp":"2026-10-01T00:00:00Z","message":{"role":"user","content":"sharedneedle"}}),
-            Agent::Codex => json!({"type":"response_item","timestamp":"2026-10-01T00:00:00Z","payload":{"type":"message","id":format!("x-{i}"),"role":"user","content":[{"type":"input_text","text":"sharedneedle"}]}}),
-            Agent::Pi => json!({"type":"message","id":format!("p-{i}"),"timestamp":"2026-10-01T00:00:00Z","message":{"role":"user","content":"sharedneedle"}}),
+        let mut records: Vec<Value> = (0..2).map(|i| match agent.name {
+            "claude" => json!({"type":"user","uuid":format!("c-{i}"),"sessionId":"claude-session","timestamp":"2026-10-01T00:00:00Z","message":{"role":"user","content":"sharedneedle"}}),
+            "codex" => json!({"type":"response_item","timestamp":"2026-10-01T00:00:00Z","payload":{"type":"message","id":format!("x-{i}"),"role":"user","content":[{"type":"input_text","text":"sharedneedle"}]}}),
+            _ => json!({"type":"message","id":format!("p-{i}"),"timestamp":"2026-10-01T00:00:00Z","message":{"role":"user","content":"sharedneedle"}}),
         }).collect();
-        if agent == Agent::Claude {
+        if agent == &CLAUDE {
             records.push(json!({"type":"assistant","uuid":"c-call","sessionId":"claude-session","message":{"role":"assistant","content":[{"type":"tool_use","id":"call","name":"Bash","input":{"command":"rg needle ."}}]}}));
         }
         fs::write(
@@ -185,7 +187,7 @@ pub fn three_agents() -> (tempfile::TempDir, Store, Vec<Root>) {
         )
         .unwrap();
         roots.push(Root {
-            source: agent.into(),
+            source: RootKind::Agent(agent),
             path,
         });
     }
@@ -226,13 +228,32 @@ pub fn snapshot(store: &Store) -> Vec<String> {
         .query_map([], |r| { Ok((0..10).map(|i| match r.get_ref(i).unwrap() { rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(), rusqlite::types::ValueRef::Integer(n) => n.to_string(), _ => String::new() }).collect::<Vec<_>>().join("|")) }).unwrap().map(Result::unwrap).collect()
 }
 
-pub fn events(h: Agent, fixture: &str) -> (State, Vec<Event>) {
-    let mut s = State::default();
+/// A transcript of `agent` that nothing has been read from.
+pub fn transcript(agent: &'static Adapter) -> Transcript {
+    Transcript::new(agent, State::default())
+}
+
+/// The events of one record that starts a transcript.
+pub fn parse_one(agent: &'static Adapter, record: &Value) -> Vec<Event> {
+    transcript(agent).parse(record)
+}
+
+/// Reads a result's output as `agent`'s adapter does.
+pub fn classify(agent: &'static Adapter, e: &mut Event, output: &Value) {
+    match agent.name {
+        "claude" => outcomes::flagged_result(e, output, &CLAUDE_WORDING),
+        "codex" => outcomes::script_result(e, output),
+        _ => outcomes::flagged_result(e, output, &PI_WORDING),
+    }
+}
+
+pub fn events(h: &'static Adapter, fixture: &str) -> (State, Vec<Event>) {
+    let mut s = transcript(h);
     let es = fixture
         .lines()
-        .flat_map(|l| adapters::parse(h, &serde_json::from_str(l).unwrap(), &mut s))
+        .flat_map(|l| s.parse(&serde_json::from_str(l).unwrap()))
         .collect();
-    (s, es)
+    (s.state, es)
 }
 
 /// A hit's body as one string: its indexed text, or its source record's JSON text.

@@ -1,14 +1,14 @@
 #![warn(clippy::unwrap_used)]
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand, ValueEnum, builder::RangedU64ValueParser};
+use clap::{Parser, Subcommand, builder::RangedU64ValueParser};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sessidx::{
+    adapters::Adapter,
     counting::{self, By, Metric},
-    discovery::{self, Root},
+    discovery::{self, Root, RootKind},
     memory,
-    model::{Agent, Source, name},
     query::{self, Coverage, Filters},
     redaction::redact,
     store::{Refresh, Store},
@@ -116,7 +116,7 @@ enum Command {
         query: String,
         /// Only this agent's memory; repeat for a union
         #[arg(long, value_enum)]
-        agent: Vec<Agent>,
+        agent: Vec<&'static Adapter>,
         /// Maximum sections, 1-1000; the result also ends within 24 KiB
         #[arg(long, default_value_t = 20, value_parser = RangedU64ValueParser::<usize>::new().range(1..=1000))]
         limit: usize,
@@ -146,8 +146,8 @@ enum SkillCommand {
 
 fn root(s: &str) -> Result<Root, String> {
     let (source, path) = s.split_once('=').ok_or("expected SOURCE=PATH")?;
-    let source = Source::from_str(source, false).map_err(|_| {
-        let names: Vec<_> = Source::value_variants().iter().map(|h| name(*h)).collect();
+    let source = RootKind::named(source).ok_or_else(|| {
+        let names: Vec<_> = RootKind::names().collect();
         format!("SOURCE '{source}' must be one of {}", names.join(", "))
     })?;
     // Rule: docs/formats.md `root_empty_path`.
@@ -615,7 +615,7 @@ fn sql(path: &Path, roots: &[Root], query: &str, bind_session: Option<&str>) -> 
 }
 
 /// Rule: docs/formats.md `memory_page`.
-fn memory(home: &Path, agents: &[Agent], query: &str, limit: usize) -> Result<i32> {
+fn memory(home: &Path, agents: &[&Adapter], query: &str, limit: usize) -> Result<i32> {
     let mut found = memory::search(home, agents, query, Instant::now() + sessidx::BUDGET)?;
     let matched = found.hits.len();
     let ended_by = memory::page(&mut found.hits, limit);

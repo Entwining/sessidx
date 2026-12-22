@@ -6,6 +6,7 @@
   {"agent":"codex","ok":true,"exit_code":0,"output":{"label":"synthetic-check","transport":{"exit_code":0,"output":"Script error: Command blocked by PreToolUse hook: quoted"}}},
   {"agent":"codex","ok":null,"output":"The example says Exit code: 7 inline."},
   {"agent":"claude","ok":false,"source":"native_denial","output":"Error: Permission to use Bash denied"},
+  {"agent":"claude","ok":false,"output":"cat: note: Permission denied"},
   {"agent":"claude","ok":false,"source":"hook","output":"PreToolUse:Bash DENIED: rg has no --include flag."},
   {"agent":"pi","ok":false,"output":[{"type":"text","text":"ordinary diagnostic"},{"type":"text","text":"rg has no --include flag."}]},
   {"agent":"pi","ok":false,"output":"rg has no --include flag. The example is \"quoted\"."},

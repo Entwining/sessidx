@@ -4,10 +4,7 @@ mod lock;
 mod rollups;
 mod schema;
 
-use crate::{
-    discovery::{self, DiscoveredFile, Presence, Root, UncheckedRoot},
-    model::{Source, name},
-};
+use crate::discovery::{self, DiscoveredFile, Presence, Root, RootKind, UncheckedRoot};
 use anyhow::{Context, Result};
 use derived::{delete_file, settle};
 use files::{FileCoverage, FileMeta};
@@ -26,10 +23,11 @@ use std::{
 
 pub const MAX_RECORD: usize = 16 * 1024 * 1024;
 pub const SCHEMA_VERSION: i64 = 17;
-/// The version of how records become rows: adapters, normalization,
-/// redaction, outcomes, denials and shell sites. A file indexed by another
-/// version is reindexed like a changed file, so that a parser change reaches
-/// every row without a rebuild. Rule: docs/formats.md `parser_version`.
+/// The version of what every parser shares in how records become rows:
+/// normalization, redaction, outcomes, denials and shell sites. Each adapter
+/// has its own beside it. A file indexed by another version is reindexed like
+/// a changed file, so that a parser change reaches its rows without a rebuild.
+/// Rule: docs/formats.md `parser_version`.
 pub const PARSER_VERSION: i64 = 11;
 
 #[derive(Default, Debug, Serialize)]
@@ -128,12 +126,12 @@ impl Store {
             .zip(&presence)
             .find(|(r, presence)| match presence {
                 Presence::Present => false,
-                Presence::Missing => r.source != Source::Shell && held(&r.path),
+                Presence::Missing => r.source != RootKind::Shell && held(&r.path),
                 Presence::Unchecked(_) => true,
             });
         // A rebuild would drop the rows that keep later refreshes stale.
         if let (true, Some((root, presence))) = (full, unverified) {
-            let (source, path) = (name(root.source), root.path.display());
+            let (source, path) = (root.source.name(), root.path.display());
             match presence {
                 Presence::Unchecked(error) => anyhow::bail!(
                     "{source} root {path} cannot be checked: {error}; make it readable, or rebuild with --root for each root that remains"
@@ -175,7 +173,7 @@ impl Store {
         // Only the shell logs this refresh reads, or cannot check, keep their
         // rows, as in a clean index of these roots, so a deleted or moved log's
         // rows go.
-        let shell = name(Source::Shell);
+        let shell = RootKind::Shell.name();
         let mut vanished: Vec<(i64, String)> = existing
             .iter()
             .filter(|(path, meta)| {
@@ -339,13 +337,14 @@ fn partition_stale_parser(
     files: Vec<DiscoveredFile>,
     existing: &HashMap<String, FileMeta>,
 ) -> (Vec<DiscoveredFile>, Vec<DiscoveredFile>) {
-    if !existing.values().any(|m| m.parser != PARSER_VERSION) {
+    let current = |m: &FileMeta| RootKind::named(&m.agent).is_some_and(|k| k.version() == m.parser);
+    if existing.values().all(current) {
         return (Vec::new(), files);
     }
     let (mut stale, current): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| {
         existing
             .get(f.path.to_string_lossy().as_ref())
-            .is_some_and(|meta| meta.parser != PARSER_VERSION)
+            .is_some_and(|meta| meta.parser != f.source.version())
     });
     stale.sort_by(|a, b| {
         let a_ts = existing

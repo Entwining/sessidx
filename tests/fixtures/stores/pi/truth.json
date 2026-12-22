@@ -1,0 +1,144 @@
+{
+ "agent": "pi",
+ "sessions": [
+  {
+   "label": "acp",
+   "id": "01a29cfd-8da6-703b-9365-5afe25bbbf7d",
+   "how": "ACP session/new through pi adapter",
+   "cwd": "/Users/dev/demo",
+   "parent": null,
+   "kind": "main",
+   "events": [
+    {
+     "text": "Check the kumquat pantry list.",
+     "by": "person"
+    },
+    {
+     "request": {
+      "model": "fake",
+      "status": 200,
+      "failed": false,
+      "usage": {
+       "inp": 1090,
+       "cached": 200,
+       "write": 30,
+       "out": 140,
+       "reason": 7
+      }
+     }
+    },
+    {
+     "text": "Listing the pantry.",
+     "by": "agent"
+    },
+    {
+     "tool": "bash",
+     "command": "printf 'kumquat\\nfig\\n'",
+     "outcome": "succeeded",
+     "exit": 0
+    },
+    {
+     "request": {
+      "model": "fake",
+      "status": 200,
+      "failed": false,
+      "usage": {
+       "inp": 1091,
+       "cached": 200,
+       "write": 30,
+       "out": 141,
+       "reason": 7
+      }
+     }
+    },
+    {
+     "text": "Two things at once.",
+     "by": "agent"
+    },
+    {
+     "tool": "bash",
+     "command": "echo missing-jar >&2; exit 3",
+     "outcome": "failed",
+     "exit": 3
+    },
+    {
+     "tool": "read",
+     "path": "/Users/dev/demo/note.txt",
+     "outcome": "succeeded"
+    },
+    {
+     "request": {
+      "model": "fake",
+      "status": 200,
+      "failed": false,
+      "usage": {
+       "inp": 1092,
+       "cached": 200,
+       "write": 30,
+       "out": 142,
+       "reason": 7
+      }
+     }
+    },
+    {
+     "text": "Updating the count.",
+     "by": "agent"
+    },
+    {
+     "tool": "edit",
+     "path": "/Users/dev/demo/note.txt",
+     "outcome": "succeeded"
+    },
+    {
+     "request": {
+      "model": "fake",
+      "status": 200,
+      "failed": false,
+      "usage": {
+       "inp": 1093,
+       "cached": 200,
+       "write": 30,
+       "out": 143,
+       "reason": 7
+      }
+     }
+    },
+    {
+     "text": "Pantry checked; one command exited 3.",
+     "by": "agent"
+    },
+    {
+     "text": "Start the tamarind timer.",
+     "by": "person"
+    },
+    {
+     "request": {
+      "model": "fake",
+      "status": 200,
+      "failed": false,
+      "usage": {
+       "inp": 1094,
+       "cached": 200,
+       "write": 30,
+       "out": 144,
+       "reason": 7
+      }
+     }
+    },
+    {
+     "text": "Starting the timer.",
+     "by": "agent"
+    },
+    {
+     "tool": "bash",
+     "command": "echo timer-on; echo x > cut-started.txt; sleep 45; echo never",
+     "outcome": "no result",
+     "note": "process group killed while it ran"
+    }
+   ]
+  }
+ ],
+ "side_requests": [],
+ "compactions": [],
+ "turns_taken_back": []
+}

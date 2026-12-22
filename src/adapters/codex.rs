@@ -1,69 +1,102 @@
+use super::{Adapter, CommandField, Records};
 use crate::{
-    model::{Agent, Compaction, Event, EventKind, Request, Route, SessionKind, State, Usage},
-    normalize::{arguments, label, native_id, shell, text, timestamp},
+    model::{Compaction, Event, EventKind, Request, Route, SessionKind, State, Usage},
+    normalize::{arguments, label, native_id, text, timestamp},
     redaction::{Label, Redacted},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub fn parse(v: &Value, s: &mut State) -> Vec<Event> {
-    let p = &v["payload"];
-    match v["type"].as_str().unwrap_or("") {
-        "session_meta" => {
-            session_meta(p, s);
-            Vec::new()
-        }
-        "turn_context" => {
-            // Codex models are turn-scoped: tests/fixtures/codex.jsonl.
-            if let Some(m) = label(p, "model") {
-                s.model = Some(m);
-                s.model_source = "turn_context.model".into();
+pub const VERSION: i64 = 1;
+
+pub const CODEX: Adapter = Adapter {
+    name: "codex",
+    version: VERSION,
+    roots: &[".codex/sessions", ".codex/archived_sessions"],
+    not_session: |_| false,
+    record: |line| serde_json::from_slice(line),
+    reader: super::reader::<Memory>,
+    shells: &[
+        ("exec_command", CommandField::Line("cmd")),
+        ("shell_command", CommandField::Line("command")),
+        ("shell", CommandField::Words("command")),
+    ],
+    links: &["codex://threads/"],
+};
+
+#[derive(Default, Serialize, Deserialize)]
+struct Memory {
+    /// Whether this rollout has written a `token_usage_record`, and the
+    /// running total of its last `token_count`. Rule: docs/formats.md
+    /// `codex_token_count_request`.
+    usage_records: bool,
+    total_tokens: Option<i64>,
+    /// The provider this rollout's own header names. Rule: docs/formats.md
+    /// `request_route`.
+    provider: Option<Label>,
+}
+
+impl Records for Memory {
+    fn parse(&mut self, v: &Value, s: &mut State) -> Vec<Event> {
+        let p = &v["payload"];
+        match v["type"].as_str().unwrap_or("") {
+            "session_meta" => {
+                session_meta(p, s, self);
+                Vec::new()
             }
-            Vec::new()
-        }
-        "response_item" => response_item(v, p),
-        // Codex request usage: tests/fixtures/usage-codex.jsonl.
-        "token_usage_record" => {
-            s.codex_usage_records = true;
-            vec![usage_record(v, p, s)]
-        }
-        // A running total that moved is a request, until the rollout writes a
-        // record per request. Rule: docs/formats.md `codex_token_count_request`.
-        "event_msg" if p["type"] == "token_count" && !s.codex_usage_records => {
-            let mut e = Event::context(v);
-            let info = &p["info"];
-            let total = info
-                .pointer("/total_token_usage/total_tokens")
-                .and_then(Value::as_i64);
-            if total.is_some() && total != s.codex_total_tokens {
-                s.codex_total_tokens = total;
-                e.request = request(&info["last_token_usage"], s);
+            "turn_context" => {
+                // Codex models are turn-scoped: tests/fixtures/codex.jsonl.
+                if let Some(model) = label(p, "model") {
+                    s.model = Some(model);
+                    s.model_source = "turn_context.model".into();
+                }
+                Vec::new()
             }
-            vec![e]
-        }
-        // A window ID that repeats in another rollout is a copy. The usage
-        // record it embeds is one more record of its response. Rule:
-        // docs/formats.md `codex_compaction_request`.
-        "compacted" => {
-            let mut e = Event::context(v);
-            e.native_id = native_id(p, "window_id");
-            e.compaction = Some(Compaction {
-                trigger: "unknown",
-                pre_tokens: None,
-                post_tokens: None,
-                summary: None,
-                request_id: native_id(p, "compaction_response_id"),
-            });
-            let mut events = vec![e];
-            if let Some(record) = p.get("latest_token_usage_record").filter(|r| r.is_object()) {
-                events.push(usage_record(v, record, s));
+            "response_item" => response_item(v, p),
+            // Codex request usage: tests/fixtures/usage-codex.jsonl.
+            "token_usage_record" => {
+                self.usage_records = true;
+                vec![usage_record(v, p, self)]
             }
-            events
+            // A running total that moved is a request, until the rollout writes a
+            // record per request. Rule: docs/formats.md `codex_token_count_request`.
+            "event_msg" if p["type"] == "token_count" && !self.usage_records => {
+                let mut e = Event::context(v);
+                let info = &p["info"];
+                let total = info
+                    .pointer("/total_token_usage/total_tokens")
+                    .and_then(Value::as_i64);
+                if total.is_some() && total != self.total_tokens {
+                    self.total_tokens = total;
+                    e.request = request(&info["last_token_usage"], self);
+                }
+                vec![e]
+            }
+            // A window ID that repeats in another rollout is a copy. The usage
+            // record it embeds is one more record of its response. Rule:
+            // docs/formats.md `codex_compaction_request`.
+            "compacted" => {
+                let mut e = Event::context(v);
+                e.native_id = native_id(p, "window_id");
+                e.compaction = Some(Compaction {
+                    trigger: "unknown",
+                    pre_tokens: None,
+                    post_tokens: None,
+                    summary: None,
+                    request_id: native_id(p, "compaction_response_id"),
+                });
+                let mut events = vec![e];
+                if let Some(record) = p.get("latest_token_usage_record").filter(|r| r.is_object()) {
+                    events.push(usage_record(v, record, self));
+                }
+                events
+            }
+            _ => Vec::new(),
         }
-        _ => Vec::new(),
     }
 }
 
-fn session_meta(p: &Value, s: &mut State) {
+fn session_meta(p: &Value, s: &mut State, m: &mut Memory) {
     if !s.identified {
         if let Some(id) = label(p, "id") {
             s.session_id = id;
@@ -71,7 +104,7 @@ fn session_meta(p: &Value, s: &mut State) {
         if let Some(cwd) = label(p, "cwd") {
             s.cwd = cwd;
         }
-        s.codex_provider = label(p, "model_provider");
+        m.provider = label(p, "model_provider");
         // Rule: docs/formats.md `codex_parent`.
         s.parent_id = label(p, "parent_thread_id")
             .or_else(|| label(p, "forked_from_id"))
@@ -113,7 +146,7 @@ fn response_item(v: &Value, p: &Value) -> Vec<Event> {
                     .or_else(|| p.get("input"))
                     .unwrap_or(&Value::Null),
             );
-            e.command = e.tool.as_deref().and_then(|t| shell(t, &args));
+            e.command = e.tool.as_deref().and_then(|t| CODEX.command(t, &args));
             if matches!(e.tool.as_deref(), Some("exec")) {
                 e.sites = args
                     .as_str()
@@ -133,7 +166,7 @@ fn response_item(v: &Value, p: &Value) -> Vec<Event> {
             let mut e = Event::new("tool", EventKind::ToolResult, "payload.type");
             e.call_id = native_id(p, "call_id");
             // Codex text and structured outcomes: tests/fixtures/outcomes.jsonl.
-            crate::outcomes::classify(&mut e, &p["output"], Agent::Codex);
+            crate::outcomes::script_result(&mut e, &p["output"]);
             crate::normalize::output_prefix(&mut e, &p["output"]);
             e
         }
@@ -154,20 +187,20 @@ fn response_item(v: &Value, p: &Value) -> Vec<Event> {
 }
 
 /// The event of a `token_usage_record` payload, wherever it is written.
-fn usage_record(v: &Value, record: &Value, s: &State) -> Event {
+fn usage_record(v: &Value, record: &Value, m: &Memory) -> Event {
     let mut e = Event::context(v);
     e.native_id = native_id(record, "response_id");
-    e.request = request(&record["usage"], s);
+    e.request = request(&record["usage"], m);
     e
 }
 
 /// A request with the tokens a Codex usage object states, sent to the
 /// provider of the rollout's header.
-fn request(u: &Value, s: &State) -> Option<Request> {
+fn request(u: &Value, m: &Memory) -> Option<Request> {
     Some(Request {
         finished: true,
         stop_reason: None,
-        route: s.codex_provider.clone().map(|value| Route {
+        route: m.provider.clone().map(|value| Route {
             value,
             source: "session_meta.model_provider",
         }),

@@ -1,0 +1,293 @@
+{
+ "agent": "claude",
+ "sessions": [
+  {
+   "label": "acp",
+   "id": "72c33ef7-0e19-48e6-b362-06d75cec9847",
+   "how": "ACP session/new through claude adapter",
+   "cwd": "/Users/dev/demo",
+   "parent": null,
+   "kind": "main",
+   "events": [
+    {
+     "text": "Check the kumquat pantry list.",
+     "by": "person"
+    },
+    {
+     "text": "Invented vendor text (environment).",
+     "by": "program"
+    },
+    {
+     "request": {
+      "model": "claude-opus-5-5",
+      "status": 200,
+      "failed": false,
+      "usage": {
+       "inp": 1022,
+       "cached": 200,
+       "write": 30,
+       "out": 72,
+       "reason": 7
+      }
+     }
+    },
+    {
+     "text": "Listing the pantry.",
+     "by": "agent"
+    },
+    {
+     "tool": "Bash",
+     "command": "printf 'kumquat\\nfig\\n'",
+     "outcome": "succeeded",
+     "exit": 0
+    },
+    {
+     "request": {
+      "model": "claude-opus-5-5",
+      "status": 200,
+      "failed": false,
+      "usage": {
+       "inp": 1023,
+       "cached": 200,
+       "write": 30,
+       "out": 73,
+       "reason": 7
+      }
+     }
+    },
+    {
+     "text": "Two things at once.",
+     "by": "agent"
+    },
+    {
+     "tool": "Bash",
+     "command": "echo missing-jar >&2; exit 3",
+     "outcome": "failed",
+     "exit": 3
+    },
+    {
+     "tool": "Read",
+     "path": "/Users/dev/demo/note.txt",
+     "outcome": "succeeded"
+    },
+    {
+     "request": {
+      "model": "claude-opus-5-5",
+      "status": 200,
+      "failed": false,
+      "usage": {
+       "inp": 1024,
+       "cached": 200,
+       "write": 30,
+       "out": 74,
+       "reason": 7
+      }
+     }
+    },
+    {
+     "text": "Updating the count.",
+     "by": "agent"
+    },
+    {
+     "tool": "Edit",
+     "path": "/Users/dev/demo/note.txt",
+     "outcome": "succeeded"
+    },
+    {
+     "request": {
+      "model": "claude-opus-5-5",
+      "status": 200,
+      "failed": false,
+      "usage": {
+       "inp": 1025,
+       "cached": 200,
+       "write": 30,
+       "out": 75,
+       "reason": 7
+      }
+     }
+    },
+    {
+     "text": "Pantry checked; one command exited 3.",
+     "by": "agent"
+    },
+    {
+     "text": "Empty the obsidian drawer.",
+     "by": "person"
+    },
+    {
+     "request": {
+      "model": "claude-opus-5-5",
+      "status": 200,
+      "failed": false,
+      "usage": {
+       "inp": 1026,
+       "cached": 200,
+       "write": 30,
+       "out": 76,
+       "reason": 7
+      }
+     }
+    },
+    {
+     "text": "Clearing the drawer.",
+     "by": "agent"
+    },
+    {
+     "tool": "Bash",
+     "command": "rm -r obsidian-drawer",
+     "outcome": "declined",
+     "by": "ACP client"
+    },
+    {
+     "request": {
+      "model": "claude-opus-5-5",
+      "status": 200,
+      "failed": false,
+      "usage": {
+       "inp": 1028,
+       "cached": 200,
+       "write": 30,
+       "out": 78,
+       "reason": 7
+      }
+     }
+    },
+    {
+     "text": "Understood, the drawer stays.",
+     "by": "agent"
+    },
+    {
+     "text": "Shred the rambutan crate.",
+     "by": "person"
+    },
+    {
+     "request": {
+      "model": "claude-opus-5-5",
+      "status": 200,
+      "failed": false,
+      "usage": {
+       "inp": 1029,
+       "cached": 200,
+       "write": 30,
+       "out": 79,
+       "reason": 7
+      }
+     }
+    },
+    {
+     "text": "Shredding the crate.",
+     "by": "agent"
+    },
+    {
+     "tool": "Bash",
+     "command": "rm -rf rambutan-crate",
+     "outcome": "declined",
+     "by": "deny rule in settings"
+    },
+    {
+     "request": {
+      "model": "claude-opus-5-5",
+      "status": 200,
+      "failed": false,
+      "usage": {
+       "inp": 1031,
+       "cached": 200,
+       "write": 30,
+       "out": 81,
+       "reason": 7
+      }
+     }
+    },
+    {
+     "text": "A rule forbids shredding.",
+     "by": "agent"
+    },
+    {
+     "text": "Start the tamarind timer.",
+     "by": "person"
+    },
+    {
+     "request": {
+      "model": "claude-opus-5-5",
+      "status": 200,
+      "failed": false,
+      "usage": {
+       "inp": 1032,
+       "cached": 200,
+       "write": 30,
+       "out": 82,
+       "reason": 7
+      }
+     }
+    },
+    {
+     "text": "Starting the timer.",
+     "by": "agent"
+    },
+    {
+     "tool": "Bash",
+     "command": "echo timer-on; echo x > cut-started.txt; sleep 45; echo never",
+     "outcome": "no result",
+     "note": "process group killed while it ran"
+    }
+   ]
+  }
+ ],
+ "side_requests": [
+  {
+   "model": "claude-opus-5-5",
+   "status": 200,
+   "failed": false,
+   "usage": {
+    "inp": 1021,
+    "cached": 200,
+    "write": 30,
+    "out": 71,
+    "reason": 7
+   },
+   "in_store": false
+  },
+  {
+   "model": "claude-opus-5-5",
+   "status": 200,
+   "failed": false,
+   "usage": {
+    "inp": 1027,
+    "cached": 200,
+    "write": 30,
+    "out": 77,
+    "reason": 7
+   },
+   "in_store": false
+  },
+  {
+   "model": "claude-opus-5-5",
+   "status": 200,
+   "failed": false,
+   "usage": {
+    "inp": 1030,
+    "cached": 200,
+    "write": 30,
+    "out": 80,
+    "reason": 7
+   },
+   "in_store": false
+  },
+  {
+   "model": "claude-opus-5-5",
+   "status": 200,
+   "failed": false,
+   "usage": {
+    "inp": 1033,
+    "cached": 200,
+    "write": 30,
+    "out": 83,
+    "reason": 7
+   },
+   "in_store": false
+  }
+ ],
+ "compactions": [],
+ "turns_taken_back": []
+}

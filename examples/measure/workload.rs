@@ -290,11 +290,11 @@ mod tests {
             .refresh(
                 &[
                     sessidx::discovery::Root {
-                        source: sessidx::model::Source::Claude,
+                        source: sessidx::discovery::RootKind::Agent(&sessidx::adapters::CLAUDE),
                         path: root,
                     },
                     sessidx::discovery::Root {
-                        source: sessidx::model::Source::Codex,
+                        source: sessidx::discovery::RootKind::Agent(&sessidx::adapters::CODEX),
                         path: codex,
                     },
                 ],
