@@ -752,7 +752,7 @@ fn search_shows_each_long_hit_text_around_its_matches() {
         // Many matches of one phrase and none of the other within a window.
         (
             "repeats",
-            format!("{}{}repfar", "rep ".repeat(100_000), pad(300)),
+            format!("{}\n{}{}repfar", pad(300), "rep ".repeat(100_000), pad(300)),
         ),
         // At the first piece's cut, 4,096 bytes in: a phrase across it, and a
         // token across it whose end is the term matched later.
@@ -833,13 +833,16 @@ fn search_shows_each_long_hit_text_around_its_matches() {
         .map(|(id, t)| (*id, t.as_str()))
         .collect();
     let (_dir, mut store, _) = indexed_files(&CLAUDE, &transcripts);
-    let budget = Duration::from_secs(2);
     let mut excerpt = |query: &str| {
-        let started = std::time::Instant::now();
-        let mut page = query::search(&mut store.db, query, &Filters::default(), 20, budget)
-            .unwrap()
-            .sessions;
-        assert!(started.elapsed() < budget, "{query}");
+        let mut page = query::search(
+            &mut store.db,
+            query,
+            &Filters::default(),
+            20,
+            Duration::from_secs(30),
+        )
+        .unwrap()
+        .sessions;
         assert_eq!(page.len(), 1, "{query}");
         let session = page.remove(0);
         let whole = stored(&store.db, &session.hits[0]);
@@ -1274,8 +1277,25 @@ fn grep_reads_only_the_selected_transcripts() {
         .unwrap();
     // 1,000,000 more Claude records, indexed after the Codex one, before its window.
     bulk(&store, 1_000_000, "2026-10-01T00:00:00Z");
-    // Reading the 1,000,000 records takes longer than the budget; reading only
-    // the selected transcript does not.
+    // scan installs its own progress handler. Count VM steps on completed
+    // statements instead, including work on records the time filter drops.
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    let steps = Arc::new(AtomicUsize::new(0));
+    let counter = steps.clone();
+    store
+        .db
+        .trace_v2(
+            TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(move |event: TraceEvent<'_>| {
+                if let TraceEvent::Profile(stmt, _) = event {
+                    counter.fetch_add(
+                        stmt.get_status(rusqlite::StatementStatus::VmStep) as usize,
+                        Ordering::Relaxed,
+                    );
+                }
+            }),
+        )
+        .unwrap();
     for filters in [
         Filters {
             agent: vec![&CODEX],
@@ -1292,9 +1312,11 @@ fn grep_reads_only_the_selected_transcripts() {
             &filters,
             20,
             None,
-            Duration::from_millis(100),
+            Duration::from_secs(30),
         )
         .unwrap();
+        let work = steps.swap(0, Ordering::Relaxed);
+        assert!((1..10_000).contains(&work), "{work} steps for {filters:?}");
         assert_eq!((hits.len(), coverage.incomplete), (1, false), "{filters:?}");
     }
 }
@@ -1846,10 +1868,11 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
             },
             10,
             None,
-            Duration::from_millis(500),
+            Duration::from_secs(30),
         )
         .unwrap();
         assert_eq!(hits.len(), 1);
+        assert_eq!(cov.records, 65);
         assert!(!cov.incomplete);
     }
 

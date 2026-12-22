@@ -16,7 +16,7 @@ use sessidx::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const DUMP: &str =
@@ -297,7 +297,7 @@ fn opencode_damaged_data_is_one_unreadable_record() {
 
 #[test]
 fn opencode_statements_read_by_index_and_list_many_sessions_quickly() {
-    let db = database();
+    let mut db = database();
     let plan = |sql: &str, params: &[i64]| -> Vec<String> {
         let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| r.get(3));
@@ -326,11 +326,9 @@ fn opencode_statements_read_by_index_and_list_many_sessions_quickly() {
            SELECT id,1 FROM session_v2 WHERE id LIKE 'ses_made%';",
     )
     .unwrap();
-    let started = Instant::now();
+    // A scan per session would visit four million rows.
+    db.progress_handler(1_000_000, Some(|| true)).unwrap();
     assert_eq!(sessions(&db).len(), 2010);
-    let took = started.elapsed();
-    println!("2,010 sessions listed in {took:?}");
-    assert!(took.as_millis() < 500, "{took:?}");
 }
 
 /// The records no session of the store holds, shaped as OpenCode's source
@@ -683,6 +681,65 @@ fn opencode_references_and_private_tables() {
 }
 
 #[test]
+fn opencode_reads_after_a_checkpoint() {
+    use std::io::{Read, Write};
+    let lock = serial();
+    let (_dir, db, mut store, roots) = home(DUMP);
+    store.refresh(&roots, false, None).unwrap();
+    let file = roots[0].path.join(DB.file);
+    let wal = file.with_extension("db-wal");
+    let mut header = [0; 32];
+    fs::File::open(&wal)
+        .unwrap()
+        .read_exact(&mut header)
+        .unwrap();
+    drop(db);
+    let path = format!("{}#{MAIN}", file.display());
+    let reference = format!("{path}:4");
+
+    // Give the first look the old WAL header but let the copy see the
+    // checkpointed database. Both readers must have time for a second look.
+    let checkpoint = || {
+        assert!(
+            crate::common::shell(&lock, r#"mkfifo "$1""#)
+                .arg("sh")
+                .arg(&wal)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let wal = wal.clone();
+        std::thread::spawn(move || {
+            let mut pipe = fs::OpenOptions::new().write(true).open(&wal).unwrap();
+            fs::remove_file(wal).unwrap();
+            pipe.write_all(&header).unwrap();
+        })
+    };
+    let writer = checkpoint();
+    let (shown, _) = query::show(&store.db, &reference, 0, 1, None).unwrap();
+    assert_eq!(shown[0].reference, reference);
+    writer.join().unwrap();
+
+    let writer = checkpoint();
+    let filters = Filters {
+        session: Some(path),
+        ..Default::default()
+    };
+    let (hits, coverage) = query::scan(
+        &mut store.db,
+        "kumquat",
+        &filters,
+        50,
+        None,
+        sessidx::BUDGET,
+    )
+    .unwrap();
+    assert_eq!(hits[0].reference, reference);
+    assert!(!coverage.incomplete);
+    writer.join().unwrap();
+}
+
+#[test]
 fn opencode_changes_keep_the_prefix_and_remove_undone_records() {
     let (_dir, db, mut store, roots) = home(DUMP);
     db.execute(
@@ -704,8 +761,6 @@ fn opencode_changes_keep_the_prefix_and_remove_undone_records() {
             .collect()
     };
     let before = prefix(&store);
-    // A just-checkpointed database can need a short wait before cloning.
-    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
     let (last, _) = query::show(&store.db, &reference, 0, 1, None).unwrap();
     assert_eq!(last[0].reference, reference);
     let (_, page) = query::show(&store.db, &path, 0, 1, None).unwrap();

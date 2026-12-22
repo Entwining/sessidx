@@ -31,6 +31,7 @@ hex = "=0.4.3"
 zstd = { version = "=0.14.5", default-features = false }
 
 [dev-dependencies]
+rusqlite = { version = "=0.44.0", features = ["trace"] }
 tempfile = "=3.27.0"
 
 [[example]]
