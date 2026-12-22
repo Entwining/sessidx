@@ -502,8 +502,8 @@ impl<'t> Reading<'t> {
             mark(tx, id, 0)?;
         }
         let (min, max) = state.times.unzip();
-        tx.prepare_cached("UPDATE transcripts SET session_id=?,parent_session_id=?,session_kind=?,cwd=?,started_at=?,min_ts=?,max_ts=?,parse_errors=? WHERE id=?")?
-            .execute(params![state.session_id, state.parent_id, name(state.session_kind), Some(&state.cwd).filter(|cwd| !cwd.is_empty()), state.first_ts, min.map(stored_time), max.map(stored_time), errors, id])?;
+        tx.prepare_cached("UPDATE transcripts SET session_id=?,parent_session_id=?,session_kind=?,cwd=coalesce(?,CASE WHEN ? THEN cwd END),started_at=?,min_ts=?,max_ts=?,parse_errors=? WHERE id=?")?
+            .execute(params![state.session_id, state.parent_id, name(state.session_kind), Some(&state.cwd).filter(|cwd| !cwd.is_empty()), self.transcript.adapter.directories.is_some(), state.first_ts, min.map(stored_time), max.map(stored_time), errors, id])?;
         if renamed {
             mark(tx, id, 0)?;
         } else if let Some(line) = self.first_line {

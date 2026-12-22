@@ -2,7 +2,7 @@
 //! how it finds conversations; the store its program wrote is read by `stores`.
 
 use serde_json::{Value, json};
-use sessidx::adapters::{AGY, Transcript};
+use sessidx::adapters::{AGY, CLAUDE, Transcript};
 use sessidx::discovery::{Root, RootKind};
 use sessidx::model::{Item, State, name};
 use sessidx::query::Role;
@@ -353,4 +353,192 @@ fn agy_says_that_its_newest_conversations_have_no_log() {
         let named = sources::changed(&store.db, &report.observed, &[]).unwrap();
         assert_eq!(!named.is_empty(), changed, "{case}: {named:?}");
     }
+}
+
+/// The database of directories as agy keeps it, with `rows` of conversation ID
+/// and `workspace_uris`.
+fn summaries(root: &Path, rows: &[(&str, &str)]) {
+    let db = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS conversation_summaries(conversation_id text, workspace_uris text)",
+    )
+    .unwrap();
+    for row in rows {
+        db.execute("INSERT INTO conversation_summaries VALUES(?1,?2)", *row)
+            .unwrap();
+    }
+}
+
+fn grow(root: &Path, id: &str) {
+    let log = root.join(format!(
+        "brain/{id}/.system_generated/logs/transcript_full.jsonl"
+    ));
+    let step = step(
+        9,
+        "PLANNER_RESPONSE",
+        json!({"created_at": "2026-12-22T09:00:00Z", "content": "More."}),
+    );
+    let text = fs::read_to_string(&log).unwrap() + &format!("{step}\n");
+    fs::write(log, text).unwrap();
+}
+
+fn directories(store: &Store) -> Vec<(String, Option<String>)> {
+    let mut stmt = (store.db)
+        .prepare("SELECT session_id, cwd FROM sessions ORDER BY session_id")
+        .unwrap();
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    rows.map(Result::unwrap).collect()
+}
+
+#[test]
+fn agy_takes_each_directory_from_its_summary_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, other) = (dir.path().join("agy"), dir.path().join("other"));
+    let secret = concat!("ghp_", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+    for (at, id) in [
+        (&root, "one"),
+        (&root, "two"),
+        (&root, "three"),
+        (&other, "four"),
+    ] {
+        conversation(at, id, true, 1);
+    }
+    summaries(
+        &root,
+        &[
+            // Only a `file://` URI is a directory, the first one counts, and
+            // the text is redacted like any other.
+            (
+                "one",
+                r#"["vscode-remote://host/a","file:///w/two%20words/caf%C3%A9/100%","file:///later"]"#,
+            ),
+            ("two", &format!(r#"["file:///w/{secret}"]"#)),
+            // Of no conversation here.
+            ("four", r#"["file:///w/four"]"#),
+        ],
+    );
+    let mut store = Store::open(&dir.path().join("index.db")).unwrap();
+    let both = [root.clone(), other.clone()].map(|path| Root {
+        source: RootKind::Agent(&AGY),
+        path,
+    });
+    let report = store.refresh(&both, false, None).unwrap();
+    assert!(
+        !report.incomplete() && report.sources.is_empty(),
+        "{report:?}"
+    );
+    let read = directories(&store);
+    let of = |id: &str| read.iter().find(|(s, _)| s == id).unwrap().1.clone();
+    assert_eq!(of("one").as_deref(), Some("/w/two words/caf\u{e9}/100%"));
+    let two = of("two").unwrap();
+    assert!(two.starts_with("/w/") && !two.contains(secret), "{two}");
+    assert_eq!(of("three"), None);
+    // A conversation is looked up in the database of its own root.
+    assert_eq!(of("four"), None);
+
+    // A log that grows keeps the directory, also without the database.
+    let database = root.join("conversation_summaries.db");
+    fs::rename(&database, dir.path().join("aside.db")).unwrap();
+    grow(&root, "one");
+    assert_eq!(refresh(&mut store, &root).records, 1);
+    assert_eq!(directories(&store), read);
+
+    // Restoring the database supplies the missing directory.
+    fs::rename(dir.path().join("aside.db"), &database).unwrap();
+    summaries(&root, &[("three", r#"["file:///w/three"]"#)]);
+    refresh(&mut store, &root);
+    let third = directories(&store).into_iter().find(|(s, _)| s == "three");
+    assert_eq!(third.unwrap().1.as_deref(), Some("/w/three"));
+}
+
+#[test]
+fn a_log_that_no_longer_states_a_directory_loses_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("claude/session.jsonl");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let record = json!({"type": "user", "sessionId": "session", "cwd": "/w",
+        "timestamp": "2026-12-22T09:00:00Z", "message": {"role": "user", "content": "hello"}});
+    let mut store = Store::open(&dir.path().join("index.db")).unwrap();
+    let roots = [Root {
+        source: RootKind::Agent(&CLAUDE),
+        path: log.parent().unwrap().to_owned(),
+    }];
+    let mut read = |record: &Value| {
+        fs::write(&log, format!("{record}\n")).unwrap();
+        store.refresh(&roots, false, None).unwrap();
+        directories(&store)[0].1.clone()
+    };
+    assert_eq!(read(&record).as_deref(), Some("/w"));
+    let mut without = record.clone();
+    without.as_object_mut().unwrap().remove("cwd");
+    assert_eq!(read(&without), None);
+}
+
+#[test]
+fn agy_leaves_the_directory_unknown_when_its_database_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("agy");
+    conversation(&root, "one", true, 1);
+    fs::write(
+        root.join("conversation_summaries.db"),
+        "no database ".repeat(100),
+    )
+    .unwrap();
+    let mut store = Store::open(&dir.path().join("index.db")).unwrap();
+    let report = refresh(&mut store, &root);
+    assert!(
+        !report.incomplete() && report.sources.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(directories(&store), [("one".to_owned(), None)]);
+}
+
+#[test]
+fn agy_sweeps_a_leftover_clone_even_without_a_summary_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("agy");
+    fs::create_dir(&root).unwrap();
+    let mut store = Store::open(&dir.path().join("index.db")).unwrap();
+    let orphan = dir.path().join("index.db.clone-1-0");
+    fs::create_dir(&orphan).unwrap();
+    fs::write(orphan.join("copy.db"), "old").unwrap();
+    refresh(&mut store, &root);
+    assert!(!orphan.exists());
+}
+
+#[test]
+fn agy_finds_a_late_directory_without_copying_unchanged_summaries() {
+    use crate::common::{serial, sessidx, stream};
+    let lock = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("agy");
+    for id in ["late", "absent"] {
+        conversation(&root, id, true, 1);
+    }
+    summaries(&root, &[]);
+    let mut store = Store::open(&dir.path().join("index.db")).unwrap();
+    refresh(&mut store, &root);
+    assert!(directories(&store).iter().all(|(_, cwd)| cwd.is_none()));
+
+    summaries(&root, &[("late", r#"["file:///w/late"]"#)]);
+    let roots = [Root {
+        source: RootKind::Agent(&AGY),
+        path: root,
+    }];
+    let search = || {
+        let args = ["search", "synthetic", "--cwd", "/w/late"];
+        let rows = stream(
+            &sessidx(&lock, &store.path, &roots, &args).output().unwrap(),
+            0,
+        );
+        assert_eq!(rows[0]["session_id"], "late", "{rows:?}");
+        assert_eq!(rows.last().unwrap()["complete"], true);
+    };
+    search();
+    // A clone creates a directory beside the open index, even though it
+    // removes it before the query reads any rows.
+    let modified = || fs::metadata(dir.path()).unwrap().modified().unwrap();
+    let before = modified();
+    search();
+    assert_eq!(modified(), before);
 }

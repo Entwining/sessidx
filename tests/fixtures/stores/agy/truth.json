@@ -1,6 +1,6 @@
 {
  "sessions": [
-  {"label": "main", "how": "agy -p, continued twice with agy --conversation <id> -p", "id": "a4dd0d2f-35b8-49b3-be50-5c7491c09156", "kind": "main", "first": "2026-12-22T08:51:12.000Z", "last": "2026-12-22T08:51:19.000Z",
+  {"label": "main", "how": "agy -p, continued twice with agy --conversation <id> -p", "id": "a4dd0d2f-35b8-49b3-be50-5c7491c09156", "kind": "main", "cwd": "/Users/dev/demo", "first": "2026-12-22T08:51:12.000Z", "last": "2026-12-22T08:51:19.000Z",
    "facts": [
     {"role": "user", "text": "Check the kumquat pantry list."},
     {"request": "gemini-3.1-pro-low", "cache_read_tokens": 200, "output_tokens": 127, "uncached_input_tokens": 870},
@@ -32,14 +32,14 @@
     {"request": "gemini-3.1-pro-low", "cache_read_tokens": 200, "output_tokens": 135, "uncached_input_tokens": 878},
     {"request": true, "compaction": "unknown", "model": "gemini-3.1-pro-low"}
    ]},
-  {"label": "declined", "how": "agy -p without --dangerously-skip-permissions (no one can answer the prompt, so it is denied and the run ends)", "id": "1332821e-4585-4d88-bdff-e016c3a70cbf", "kind": "main", "first": "2026-12-22T08:51:23.000Z", "last": "2026-12-22T08:51:23.000Z",
+  {"label": "declined", "how": "agy -p without --dangerously-skip-permissions (no one can answer the prompt, so it is denied and the run ends)", "id": "1332821e-4585-4d88-bdff-e016c3a70cbf", "kind": "main", "cwd": "/Users/dev/demo", "first": "2026-12-22T08:51:23.000Z", "last": "2026-12-22T08:51:23.000Z",
    "facts": [
     {"role": "user", "text": "Empty the obsidian drawer."},
     {"request": "gemini-3.1-pro-low", "cache_read_tokens": 200, "output_tokens": 136, "uncached_input_tokens": 879},
     {"role": "assistant", "text": "Clearing the drawer.", "model": "gemini-3.1-pro-low"},
     {"tool": "run_command", "input": {"CommandLine": "rm -r obsidian-drawer", "WaitMsBeforeAsync": 100000, "toolSummary": "invented summary"}, "model": "gemini-3.1-pro-low", "ok": false, "results": [{"denied": ["user_rejected"], "ok": false, "ok_source": "flag"}]}
    ]},
-  {"label": "killed", "how": "agy -p, SIGKILL to the process group during the command; then agy --conversation <id> -p", "id": "c2dee1e1-beed-44ed-9d5c-688fc8046f0f", "kind": "main", "first": "2026-12-22T08:51:27.000Z", "last": "2026-12-22T08:51:32.000Z",
+  {"label": "killed", "how": "agy -p, SIGKILL to the process group during the command; then agy --conversation <id> -p", "id": "c2dee1e1-beed-44ed-9d5c-688fc8046f0f", "kind": "main", "cwd": "/Users/dev/demo", "first": "2026-12-22T08:51:27.000Z", "last": "2026-12-22T08:51:32.000Z",
    "facts": [
     {"role": "user", "text": "Start the tamarind timer."},
     {"request": "gemini-3.1-pro-low", "cache_read_tokens": 200, "output_tokens": 137, "uncached_input_tokens": 880},
@@ -50,7 +50,7 @@
     {"request": "gemini-3.1-pro-low", "cache_read_tokens": 200, "output_tokens": 138, "uncached_input_tokens": 881},
     {"role": "assistant", "text": "The tamarind timer did not finish.", "model": "gemini-3.1-pro-low"}
    ]},
-  {"label": "error", "how": "agy -p (exit 3 on the 400); then agy --conversation <id> -p (503 once, retried by agy)", "id": "ff86e48a-b073-43a6-b244-cc39eef07459", "kind": "main", "first": "2026-12-22T08:51:34.000Z", "last": "2026-12-22T08:51:41.000Z",
+  {"label": "error", "how": "agy -p (exit 3 on the 400); then agy --conversation <id> -p (503 once, retried by agy)", "id": "ff86e48a-b073-43a6-b244-cc39eef07459", "kind": "main", "cwd": "/Users/dev/demo", "first": "2026-12-22T08:51:34.000Z", "last": "2026-12-22T08:51:41.000Z",
    "facts": [
     {"role": "user", "text": "Send the zeppelin report."},
     {"role": "user", "text": "File the saffron note."},
@@ -60,7 +60,7 @@
     {"request": "gemini-3.1-pro-low", "cache_read_tokens": 200, "output_tokens": 141, "uncached_input_tokens": 884},
     {"role": "assistant", "text": "Saffron noted after a retry.", "model": "gemini-3.1-pro-low"}
    ]},
-  {"label": "subagent-parent", "how": "agy -p, invoke_subagent", "id": "02d92176-239b-485c-9cb1-202353374301", "kind": "main", "first": "2026-12-22T08:51:43.000Z", "last": "2026-12-22T08:51:44.000Z",
+  {"label": "subagent-parent", "how": "agy -p, invoke_subagent", "id": "02d92176-239b-485c-9cb1-202353374301", "kind": "main", "cwd": "/Users/dev/demo", "first": "2026-12-22T08:51:43.000Z", "last": "2026-12-22T08:51:44.000Z",
    "facts": [
     {"role": "user", "text": "Ask a helper about the persimmon stock."},
     {"request": "gemini-3.1-pro-low", "cache_read_tokens": 200, "output_tokens": 142, "uncached_input_tokens": 885},
@@ -72,7 +72,7 @@
     {"request": "gemini-3.1-pro-low", "cache_read_tokens": 200, "output_tokens": 146, "uncached_input_tokens": 889},
     {"role": "assistant", "text": "The helper counted twelve.", "model": "gemini-3.1-pro-low"}
    ]},
-  {"label": "subagent-child", "how": "started by invoke_subagent of subagent-parent", "id": "9f98fd0a-a599-4a49-af4b-b9d2dbc22c0b", "parent": "02d92176-239b-485c-9cb1-202353374301", "kind": "subagent", "first": "2026-12-22T08:51:44.000Z", "last": "2026-12-22T08:51:44.000Z",
+  {"label": "subagent-child", "how": "started by invoke_subagent of subagent-parent", "id": "9f98fd0a-a599-4a49-af4b-b9d2dbc22c0b", "kind": "subagent", "parent": "02d92176-239b-485c-9cb1-202353374301", "cwd": "/Users/dev/demo", "first": "2026-12-22T08:51:44.000Z", "last": "2026-12-22T08:51:44.000Z",
    "facts": [
     {"role": "user", "text": "helper errand: tally the persimmon crates with one command"},
     {"request": "gemini-3.1-pro-low", "cache_read_tokens": 200, "output_tokens": 144, "uncached_input_tokens": 887},
@@ -81,7 +81,7 @@
     {"request": "gemini-3.1-pro-low", "cache_read_tokens": 200, "output_tokens": 145, "uncached_input_tokens": 888},
     {"role": "assistant", "text": "Twelve crates.", "model": "gemini-3.1-pro-low"}
    ]},
-  {"label": "acp", "how": "agy acp: session/new and two session/prompt; the client allowed the first permission request and rejected the second", "id": "648b7c83-03ae-4a0c-87ce-df3ba481c14c", "kind": "main", "first": "2026-12-22T08:51:47.000Z", "last": "2026-12-22T08:51:47.000Z",
+  {"label": "acp", "how": "agy acp: session/new and two session/prompt; the client allowed the first permission request and rejected the second", "id": "648b7c83-03ae-4a0c-87ce-df3ba481c14c", "kind": "main", "cwd": "/Users/dev/demo", "first": "2026-12-22T08:51:47.000Z", "last": "2026-12-22T08:51:47.000Z",
    "facts": [
     {"role": "user", "text": "Over the wire: sort the lychee crates."},
     {"request": "gemini-3.1-pro-low", "cache_read_tokens": 200, "output_tokens": 148, "uncached_input_tokens": 891},
@@ -94,13 +94,13 @@
     {"role": "assistant", "text": "Removing the old crate.", "model": "gemini-3.1-pro-low"},
     {"tool": "run_command", "input": {"CommandLine": "rm -r rambutan-crate", "WaitMsBeforeAsync": 100000, "toolSummary": "invented summary"}, "model": "gemini-3.1-pro-low", "ok": false, "results": [{"denied": ["user_rejected"], "ok": false, "ok_source": "flag"}]}
    ]},
-  {"label": "fork", "how": "agy acp session/fork of main, session/resume, one prompt", "id": "300fb553-f74b-4121-bc62-256de89d3770", "kind": "main", "first": "2026-12-22T08:51:50.000Z", "last": "2026-12-22T08:51:50.000Z",
+  {"label": "fork", "how": "agy acp session/fork of main, session/resume, one prompt", "id": "300fb553-f74b-4121-bc62-256de89d3770", "kind": "main", "cwd": "/Users/dev/demo", "first": "2026-12-22T08:51:50.000Z", "last": "2026-12-22T08:51:50.000Z",
    "facts": [
     {"role": "user", "text": "In this branch, note the durian."},
     {"request": "gemini-3.1-pro-low", "cache_read_tokens": 200, "output_tokens": 151, "uncached_input_tokens": 894},
     {"role": "assistant", "text": "Durian noted in the fork.", "model": "gemini-3.1-pro-low"}
    ]},
-  {"label": "rewound", "how": "agy -p; then the TUI with --conversation <id>: one prompt, /rewind to before it, another prompt", "id": "19f36c86-a482-4295-99e1-12c5c8a8cc43", "kind": "main", "first": "2026-12-22T08:51:51.000Z", "last": "2026-12-22T08:52:26.000Z",
+  {"label": "rewound", "how": "agy -p; then the TUI with --conversation <id>: one prompt, /rewind to before it, another prompt", "id": "19f36c86-a482-4295-99e1-12c5c8a8cc43", "kind": "main", "cwd": "/Users/dev/demo", "first": "2026-12-22T08:51:51.000Z", "last": "2026-12-22T08:52:26.000Z",
    "facts": [
     {"role": "user", "text": "Count the guava baskets."},
     {"request": "gemini-3.1-pro-low", "cache_read_tokens": 200, "output_tokens": 152, "uncached_input_tokens": 895},
@@ -116,7 +116,7 @@
     {"request": "gemini-3.1-pro-low", "cache_read_tokens": 200, "output_tokens": 155, "uncached_input_tokens": 898},
     {"role": "assistant", "text": "Mango recorded.", "model": "gemini-3.1-pro-low"}
    ]},
-  {"label": "deny-rule", "how": "agy -p with `permissions.deny` `command(echo)` in settings.json and every other command allowed", "id": "af6d3134-45d3-43c9-8f2e-127750157344", "kind": "main", "first": "2026-12-22T12:52:26.000Z", "last": "2026-12-22T12:52:26.000Z",
+  {"label": "deny-rule", "how": "agy -p with `permissions.deny` `command(echo)` in settings.json and every other command allowed", "id": "af6d3134-45d3-43c9-8f2e-127750157344", "kind": "main", "cwd": "/Users/dev/demo", "first": "2026-12-22T12:52:26.000Z", "last": "2026-12-22T12:52:26.000Z",
    "facts": [
     {"role": "user", "text": "SCEN-GROW id=31 calls=1 answer=40"},
     {"request": "gemini-3.1-pro-low", "cache_read_tokens": 200, "output_tokens": 102, "uncached_input_tokens": 845},
@@ -125,7 +125,7 @@
     {"request": "gemini-3.1-pro-low", "cache_read_tokens": 200, "output_tokens": 103, "uncached_input_tokens": 846},
     {"role": "assistant", "text": "ANS 长 abcdefghij klmnopqrst uvwxyz 01234 END-ANS", "model": "gemini-3.1-pro-low"}
    ]},
-  {"label": "deny-hook", "how": "agy -p --dangerously-skip-permissions with a PreToolUse hook on run_command that answers deny with a reason", "id": "054b9e4d-b410-4c48-b946-daa137e00551", "kind": "main", "first": "2026-12-22T12:52:28.000Z", "last": "2026-12-22T12:52:28.000Z",
+  {"label": "deny-hook", "how": "agy -p --dangerously-skip-permissions with a PreToolUse hook on run_command that answers deny with a reason", "id": "054b9e4d-b410-4c48-b946-daa137e00551", "kind": "main", "cwd": "/Users/dev/demo", "first": "2026-12-22T12:52:28.000Z", "last": "2026-12-22T12:52:28.000Z",
    "facts": [
     {"role": "user", "text": "SCEN-GROW id=32 calls=1 answer=40"},
     {"request": "gemini-3.1-pro-low", "cache_read_tokens": 200, "output_tokens": 105, "uncached_input_tokens": 848},
@@ -134,7 +134,7 @@
     {"request": "gemini-3.1-pro-low", "cache_read_tokens": 200, "output_tokens": 106, "uncached_input_tokens": 849},
     {"role": "assistant", "text": "ANS 长 abcdefghij klmnopqrst uvwxyz 01234 END-ANS", "model": "gemini-3.1-pro-low"}
    ]},
-  {"label": "deny-file", "how": "agy -p with nobody to ask: a read and a write of files outside the workspace; the read is refused and the write canceled", "id": "338f9283-d327-4088-a5ff-6b6569ca788e", "kind": "main", "first": "2026-12-22T13:05:04.000Z", "last": "2026-12-22T13:05:04.000Z",
+  {"label": "deny-file", "how": "agy -p with nobody to ask: a read and a write of files outside the workspace; the read is refused and the write canceled", "id": "338f9283-d327-4088-a5ff-6b6569ca788e", "kind": "main", "cwd": "/Users/dev/demo", "first": "2026-12-22T13:05:04.000Z", "last": "2026-12-22T13:05:04.000Z",
    "facts": [
     {"role": "user", "text": "SCEN-OUTSIDE id=33"},
     {"request": "gemini-3.1-pro-low", "cache_read_tokens": 200, "output_tokens": 60, "uncached_input_tokens": 803},

@@ -39,6 +39,7 @@ pub const COPILOT: Adapter = Adapter {
         "denials.producer",
         "denials.reason_id",
     ],
+    directories: None,
 };
 
 #[derive(Default, Serialize, Deserialize)]

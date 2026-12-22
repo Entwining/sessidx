@@ -31,6 +31,7 @@ pub const CLAUDE: Adapter = Adapter {
     ],
     links: &[],
     not_recorded: &["events.exit_code", "compactions.request_id"],
+    directories: None,
 };
 
 pub const WORDING: Wording = Wording {

@@ -1,7 +1,7 @@
 //! Antigravity CLI. One conversation is one `transcript_full.jsonl`, a line per
-//! step. The log states no directory.
+//! step. The log states no directory; a database of the root does.
 
-use super::{Adapter, CommandField, Find, Listing, Records};
+use super::{Adapter, CommandField, Directories, Find, Listing, Records};
 use crate::{
     model::{Denial, Item, Outcome, SessionKind, State, Trigger, Usage},
     normalize::{Digest, hash, label},
@@ -31,26 +31,28 @@ pub const AGY: Adapter = Adapter {
     shells: &[("run_command", CommandField::Line("CommandLine"))],
     links: &[],
     not_recorded: &[
-        "sessions.cwd",
-        "events.cwd",
         "events.synthetic",
-        "commands.cwd",
-        "denials.cwd",
         "denials.class",
         "denials.producer",
         "denials.reason_id",
-        "requests.cwd",
         "requests.route*",
         "requests.cache_write_*",
         "requests.reasoning_tokens",
         "request_passes.kind",
-        "request_errors.cwd",
         "request_errors.code",
         "request_errors.route*",
-        "compactions.cwd",
         "compactions.trigger",
         "compactions.tokens_*",
     ],
+    directories: Some(&Directories {
+        file: "conversation_summaries.db",
+        tables: &[(
+            "conversation_summaries",
+            &["conversation_id", "workspace_uris"],
+        )],
+        statement: "SELECT conversation_id, workspace_uris FROM conversation_summaries",
+        directory,
+    }),
 };
 
 /// Rule: docs/formats.md `agy_conversation`.
@@ -123,6 +125,31 @@ fn present<T>(path: &Path, looked: io::Result<T>) -> io::Result<Option<T>> {
 
 fn at(path: &Path, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
+/// The path of the first `file://` URI of a list, percent-decoded. Rule:
+/// docs/formats.md `agy_directory`.
+fn directory(uris: &str) -> Option<String> {
+    let uris: Vec<String> = serde_json::from_str(uris).ok()?;
+    let path = uris.iter().find_map(|uri| uri.strip_prefix("file://"))?;
+    let mut bytes = path.as_bytes();
+    let mut decoded = Vec::new();
+    while let Some((&byte, rest)) = bytes.split_first() {
+        let escaped = (byte == b'%')
+            .then(|| rest.get(..2).and_then(|two| hex::decode(two).ok()))
+            .flatten();
+        match escaped {
+            Some(escaped) => {
+                decoded.extend(escaped);
+                bytes = &rest[2..];
+            }
+            None => {
+                decoded.push(byte);
+                bytes = rest;
+            }
+        }
+    }
+    String::from_utf8(decoded).ok()
 }
 
 /// A record states its time as `created_at`. Rule: docs/formats.md

@@ -76,6 +76,7 @@ pub const OPENCODE: Adapter = Adapter {
         "compactions.tokens_*",
         "compactions.request_id",
     ],
+    directories: None,
 };
 
 /// Each session's ID, change number and header. The change number is NULL

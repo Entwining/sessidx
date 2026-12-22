@@ -40,6 +40,7 @@ pub const PI: Adapter = Adapter {
         "compactions.tokens_after",
         "compactions.request_id",
     ],
+    directories: None,
 };
 
 pub const WORDING: Wording = Wording {

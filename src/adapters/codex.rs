@@ -38,6 +38,7 @@ pub const CODEX: Adapter = Adapter {
         "compactions.trigger",
         "compactions.tokens_*",
     ],
+    directories: None,
 };
 
 /// How the content items start that Codex writes into the user's role
