@@ -72,20 +72,14 @@ fn session_meta(p: &Value, s: &mut State) {
             s.cwd = cwd;
         }
         s.codex_provider = label(p, "model_provider");
+        // Rule: docs/formats.md `codex_parent`.
         s.parent_id = label(p, "parent_thread_id")
             .or_else(|| label(p, "forked_from_id"))
             .or_else(|| {
                 p.pointer("/source/subagent/thread_spawn/parent_thread_id")
                     .and_then(Value::as_str)
                     .map(Label::new)
-            })
-            .or_else(|| {
-                p.pointer("/history_base/thread_id")
-                    .and_then(Value::as_str)
-                    .map(Label::new)
-            })
-            // A thread resumed from its own history names itself.
-            .filter(|parent| *parent != s.session_id);
+            });
         // A client name (cli, exec, vscode) starts a thread; a
         // subagent object spawns one from another thread.
         s.session_kind = match p.get("source") {

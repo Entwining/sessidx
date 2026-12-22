@@ -309,20 +309,20 @@ fn tool_denial(e: &mut Event, v: &Value) {
         // outcome, not a denial; is_error still marks the result failed.
         if !matches!(kind, "interrupted" | "cancelled") {
             e.denials.retain(|d| d.source != "native_denial");
-            let hook = v.get("permissionDecision").is_some_and(|d| {
-                d.get("decision").and_then(Value::as_str) == Some("reject")
-                    && d.get("source").and_then(Value::as_str) == Some("hook")
-            });
-            let source = if hook {
-                "hook"
-            } else {
-                match kind {
-                    "automode-blocked" => "classifier",
-                    "automode-unavailable" | "automode-parsing-error" => "classifier_unavailable",
-                    "permission-rule" => "permission_rule",
-                    "user-rejected" => "user_rejected",
-                    _ => "native_denial",
+            let decision = &v["permissionDecision"];
+            let answered_by = (decision["decision"] == "reject")
+                .then(|| decision["source"].as_str())
+                .flatten();
+            let source = match (answered_by, kind) {
+                (Some("hook"), _) => "hook",
+                (Some("user_reject"), "permission-rule") if decision["reasonType"] != "rule" => {
+                    "user_rejected"
                 }
+                (_, "automode-blocked") => "classifier",
+                (_, "automode-unavailable" | "automode-parsing-error") => "classifier_unavailable",
+                (_, "permission-rule") => "permission_rule",
+                (_, "user-rejected") => "user_rejected",
+                _ => "native_denial",
             };
             if e.denials.is_empty() {
                 e.denials.push(Denial::channel(source));
