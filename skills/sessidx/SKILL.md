@@ -24,7 +24,7 @@ Every command this skill uses writes JSON Lines to stdout, ending with exactly o
 
 Run an explicit index once, then retry, when:
 
-- The error says the schema changed: run `sessidx index --full`.
+- The error says an earlier Sessidx wrote this index: run `sessidx index`.
 - `end.refresh` has a `continuation`, meaning the two-second refresh stopped before indexing everything, as on first use or after an upgrade: run `sessidx index`.
 - A search error says the index needs compacting: run `sessidx index`.
 

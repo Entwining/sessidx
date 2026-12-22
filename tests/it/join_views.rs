@@ -805,9 +805,8 @@ fn a_busy_upgrade_swaps_over_this_binarys_definitions() {
     }
     let lock = store.lock(None).unwrap().unwrap();
     let mut reader = Store::open(&store.path).unwrap();
-    let busy = reader.refresh(&roots, false, Some(Duration::ZERO)).unwrap();
+    let busy = reader.refresh_and_snapshot(&roots, Duration::ZERO).unwrap();
     assert!(busy.writer_busy);
-    reader.begin_snapshot(&busy).unwrap();
     let installed = |db: &Connection| -> String {
         db.query_row(
             "SELECT sql FROM sqlite_temp_master WHERE name='events'",
