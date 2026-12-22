@@ -583,3 +583,12 @@ pub(super) fn match_window(text: &str, found: Range<usize>) -> Range<usize> {
         start..text.floor_char_boundary(start + EXCERPT_BYTES)
     }
 }
+
+#[test]
+fn dense_hits_keep_each_highlight_small() {
+    // FTS5 highlight work is quadratic in the number of matches per piece.
+    let text = "rep ".repeat(100_000);
+    let ranges = pieces(&text);
+    assert!(ranges.iter().all(|r| r.len() <= 4096 + EXCERPT_BYTES));
+    assert_eq!(ranges.last().unwrap().end, text.len());
+}

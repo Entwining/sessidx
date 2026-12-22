@@ -620,35 +620,26 @@ mod tests {
 
     #[test]
     fn a_binary_that_rejects_a_source_leaves_its_roots_out_for_every_binary() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let binary = |name: &'static str, script: &str| {
-            let path = dir.path().join(name);
-            fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-            Binary {
-                name,
-                path,
-                db: "unused.db".into(),
-            }
+        // A concurrent fork can inherit a newly written script's writable
+        // descriptor and make exec fail with ETXTBSY on Linux.
+        let binary = |name, path: &str| Binary {
+            name,
+            path: path.into(),
+            db: "unused.db".into(),
         };
-        // Older binaries reject an unknown source while parsing arguments.
-        let old = binary("baseline", r#"case "$2" in shell=*) exit 2;; esac"#);
-        let new = binary("candidate", "exit 0");
+        let old = binary("baseline", "tests/fixtures/claude-only.sh");
+        let new = binary("candidate", "/usr/bin/true");
         let roots = || vec!["claude=/c".to_owned(), "shell=/s".to_owned()];
         assert_eq!(
             shared_roots(&[new, old], roots()).unwrap(),
             (vec!["claude=/c".to_owned()], vec!["shell".to_owned()])
         );
-        let new = binary("candidate", "exit 0");
+        let new = binary("candidate", "/usr/bin/true");
         assert_eq!(shared_roots(&[new], roots()).unwrap(), (roots(), vec![]));
         // A root the candidate rejects is malformed, not a source to leave out.
         for malformed in ["/s", "bogus=/s"] {
-            let new = binary(
-                "candidate",
-                r#"case "$2" in shell=*) exit 0;; esac; exit 2"#,
-            );
-            let old = binary("baseline", "exit 2");
+            let new = binary("candidate", "tests/fixtures/claude-only.sh");
+            let old = binary("baseline", "/usr/bin/false");
             assert!(shared_roots(&[new, old], vec![malformed.to_owned()]).is_err());
         }
     }
