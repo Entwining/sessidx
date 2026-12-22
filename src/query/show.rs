@@ -4,7 +4,7 @@ use super::{
         Body, COLUMNS, Coverage, Hit, PAGE_BYTES, Position, RECORD_COLUMNS, RECORDS, Window, hit,
         line_len, record,
     },
-    ranges::{display_range, read_verified_into},
+    ranges::{Databases, display_range, read_verified_into},
     resume::{Continuation, Reach},
     session_transcripts, unmatched,
 };
@@ -25,6 +25,13 @@ struct Target {
     window: Option<Window>,
 }
 
+pub(super) fn reference(target: &str) -> Option<(&str, i64)> {
+    target.rsplit_once(':').and_then(|(path, line)| {
+        let line = line.parse::<u64>().ok()?;
+        Some((path, i64::try_from(line).ok()?))
+    })
+}
+
 impl Target {
     fn resolve(
         db: &Connection,
@@ -32,10 +39,7 @@ impl Target {
         around: usize,
         from: Option<&Continuation>,
     ) -> Result<Self> {
-        let named = target.rsplit_once(':').and_then(|(path, line)| {
-            let line = line.parse::<u64>().ok()?;
-            Some((path, i64::try_from(line).ok()?))
-        });
+        let named = reference(target);
         let selected = match named {
             Some((path, _)) => vec![
                 db.prepare_cached("SELECT id FROM transcripts WHERE path=?")?
@@ -84,7 +88,7 @@ impl Target {
 /// The `around` records on each side of a named one, up to the line `until`. A
 /// number that no record has is an error, because an empty page would read as
 /// an empty record. Rule: docs/formats.md `named_record`.
-fn window(
+pub(super) fn window(
     db: &Connection,
     (transcript, path, line): (i64, &str, i64),
     around: usize,
@@ -223,6 +227,7 @@ pub fn show(
          WHERE r.transcript_id=? AND r.line_no>=? AND r.line_no<=? AND r.byte_len<={MAX_RECORD}
          ORDER BY r.line_no"
     ))?;
+    let mut databases = Databases::new(db, std::time::Instant::now() + crate::BUDGET);
     let mut source = None;
     let mut bytes = Vec::new();
     for (transcript, (line, _), last) in target.ranges() {
@@ -233,15 +238,27 @@ pub fn show(
             let mut item = record(row)?;
             let needed = page.offset.is_some() || target.named == Some(item.position.1);
             let mut read = 0;
-            let shown = read_verified_into(
-                &item.path,
-                (row.get(11)?, row.get(12)?),
-                row.get(13)?,
-                row.get(14)?,
-                row.get(15)?,
-                &mut source,
-                &mut bytes,
-            )
+            let shown = if let Some(offset) = row.get(14)? {
+                read_verified_into(
+                    &item.path,
+                    (row.get(11)?, row.get(12)?),
+                    row.get(13)?,
+                    offset,
+                    row.get(15)?,
+                    &mut source,
+                    &mut bytes,
+                )
+            } else {
+                databases
+                    .read(
+                        &item.agent,
+                        &item.path,
+                        item.position.1,
+                        row.get(15)?,
+                        row.get(13)?,
+                    )
+                    .map(|data| bytes = data)
+            }
             .and_then(|()| {
                 read = bytes.len() as u64;
                 display_range(&item.agent, &bytes)
@@ -263,6 +280,7 @@ pub fn show(
             page.add(item, Some(read))?;
         }
     }
+    page.coverage.unreadable = databases.unreadable;
     page.finish(db, target)
 }
 

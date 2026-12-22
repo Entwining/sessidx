@@ -125,6 +125,9 @@ pub struct Coverage {
     pub incomplete: bool,
     pub continuation: Option<Continuation>,
     pub unavailable_ranges: usize,
+    /// Source errors found by a page after its refresh.
+    #[serde(skip)]
+    pub unreadable: std::collections::BTreeMap<std::path::PathBuf, String>,
     pub records: usize,
     pub bytes: u64,
     /// search: what the filters of a page without sessions hid.

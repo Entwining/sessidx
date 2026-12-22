@@ -47,6 +47,19 @@ pub(super) fn delete_file(tx: &Transaction<'_>, id: i64) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn delete_transcript(tx: &Transaction<'_>, id: i64) -> Result<()> {
+    release(tx, id, 0)?;
+    tx.prepare_cached(
+        "UPDATE files SET records_indexed=records_indexed-
+         (SELECT count(*) FROM records WHERE transcript_id=?1)
+         WHERE id=(SELECT file_id FROM transcripts WHERE id=?1)",
+    )?
+    .execute([id])?;
+    tx.prepare_cached("DELETE FROM transcripts WHERE id=?")?
+        .execute([id])?;
+    settle(tx, None)
+}
+
 /// Deletes what a transcript's records from `line` on gave. Events go last:
 /// SQLite writes out the full-text index's pending changes whenever a
 /// statement that can fail halfway starts, and the single-row inserts that

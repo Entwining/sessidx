@@ -2,6 +2,7 @@ mod agy;
 mod claude;
 mod codex;
 mod copilot;
+mod opencode;
 mod pi;
 pub(crate) mod typed;
 
@@ -26,6 +27,7 @@ pub use agy::AGY;
 pub use claude::{CLAUDE, WORDING as CLAUDE_WORDING};
 pub use codex::CODEX;
 pub(crate) use codex::{reject, rejection};
+pub use opencode::OPENCODE;
 pub use pi::{PI, WORDING as PI_WORDING};
 
 /// Every agent Sessidx reads, in the order that help, errors and default
@@ -39,6 +41,7 @@ pub const ADAPTERS: &[&Adapter] = &[
     &pi::PI,
     &agy::AGY,
     &copilot::COPILOT,
+    &opencode::OPENCODE,
 ];
 
 /// What the core knows about one agent.
@@ -78,9 +81,24 @@ pub struct Adapter {
 #[derive(Debug)]
 pub enum Find {
     /// Every log below the root but those named here.
-    Walk { not_session: fn(&Path) -> bool },
+    Walk {
+        not_session: fn(&Path) -> bool,
+    },
     /// The sessions the agent itself lists. An error leaves the root unchecked.
     List(fn(&Path) -> io::Result<Listing>),
+    Database(&'static Database),
+}
+
+/// One database below a root. The statements list sessions (ID, revision,
+/// header) and one session's records (number, text) from a given number on.
+#[derive(Debug)]
+pub struct Database {
+    pub file: &'static str,
+    /// The first table identifies the current generation of the store.
+    pub tables: crate::clone::Tables,
+    pub sessions: &'static str,
+    pub records: &'static str,
+    pub older: (&'static str, &'static str),
 }
 
 /// What a [`Find::List`] saw of one root.

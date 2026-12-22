@@ -26,6 +26,16 @@ impl RootKind {
         }
     }
 
+    pub(crate) fn database(self) -> Option<(&'static Adapter, &'static crate::adapters::Database)> {
+        if let Self::Agent(a) = self
+            && let Find::Database(db) = a.find
+        {
+            Some((a, db))
+        } else {
+            None
+        }
+    }
+
     /// The names [`Self::named`] accepts, in the order errors list them.
     pub fn names() -> impl Iterator<Item = &'static str> {
         ADAPTERS.iter().map(|a| a.name).chain([SHELL])
@@ -144,8 +154,8 @@ pub fn files(roots: &[Root]) -> Result<Discovered> {
             });
             continue;
         };
-        if let Find::List(list) = agent.find {
-            match listed(root_order, root.source, list(&root.path), &mut files) {
+        if !matches!(agent.find, Find::Walk { .. }) {
+            match listed(root_order, agent, &root.path, &mut files) {
                 Ok(sign) => signs[root_order] = sign,
                 Err(e) => failed.push((root_order, e.to_string())),
             }
@@ -233,11 +243,24 @@ pub fn files(roots: &[Root]) -> Result<Discovered> {
 /// its sign.
 fn listed(
     root_order: usize,
-    source: RootKind,
-    listing: io::Result<Listing>,
+    agent: &'static Adapter,
+    root: &Path,
     files: &mut Vec<DiscoveredFile>,
 ) -> io::Result<Option<&'static str>> {
-    let Listing { logs, sign } = listing?;
+    let Listing { logs, sign } = match agent.find {
+        Find::List(list) => list(root)?,
+        Find::Database(db) => {
+            let file = root.join(db.file);
+            let logs = match fs::metadata(&file) {
+                Ok(meta) => vec![(file, meta)],
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", file.display()))),
+            };
+            Listing { logs, sign: None }
+        }
+        Find::Walk { .. } => unreachable!(),
+    };
+    let source = RootKind::Agent(agent);
     files.extend(logs.into_iter().map(|(path, meta)| DiscoveredFile {
         source,
         path,

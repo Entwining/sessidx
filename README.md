@@ -1,6 +1,6 @@
 # Sessidx
 
-Search, query, and count your Claude Code, Codex, Pi, Antigravity CLI, and GitHub Copilot CLI history in one local SQLite index. Use it from your shell or let your agent look up earlier work.
+Search, query, and count your Claude Code, Codex, Pi, Antigravity CLI, GitHub Copilot CLI, and OpenCode 2 history in one local SQLite index. Use it from your shell or let your agent look up earlier work.
 
 ## Find the discussion behind a commit
 
@@ -13,7 +13,7 @@ $ sessidx search 'Redis SQLite' | jq -c 'if .type == "session" then {type, hits:
 {"type":"end","complete":true,"stale":false,"returned":1,"matched_sessions":1}
 ```
 
-`sessidx show REF` opens the records around a hit's `path:line`. For exhaustive matching, [`grep` scans original logs within a scope you choose](docs/cli.md#grep-and-show).
+`sessidx show REF` opens the records around a hit's `path:line`. For exhaustive matching, [`grep` scans original records within a scope you choose](docs/cli.md#grep-and-show).
 
 ## Ask anything else in SQL
 
@@ -67,11 +67,11 @@ Queries refresh the index within a two-second budget. Nothing runs in the backgr
 
 ## What it covers
 
-Sessidx reads the logs on the machine it runs on, and the commands you type in a shell when a shell hook writes them to a [log of words without arguments](docs/cli.md#typed-commands). Work done on another machine is in that machine's index, so an empty result here does not show that something never happened there. It matches words and phrases, not meaning. `sessidx memory 'TERMS'` searches the memory files Claude Code and Codex keep now, read on request rather than indexed, so you can check what an agent remembers against what was said.
+Sessidx reads sessions on the machine it runs on, and the commands you type in a shell when a shell hook writes them to a [log of words without arguments](docs/cli.md#typed-commands). Work done on another machine is in that machine's index, so an empty result here does not show that something never happened there. It matches words and phrases, not meaning. `sessidx memory 'TERMS'` searches the memory files Claude Code and Codex keep now, read on request rather than indexed, so you can check what an agent remembers against what was said.
 
 ## Your logs stay local
 
-Sessidx makes no network connections and never writes to the source logs. The index can be rebuilt from them.
+Sessidx makes no network connections and never writes to its sources. It reads OpenCode 2 through a private APFS clone of `~/.local/share/opencode/opencode.db` on the same volume as the index. Start OpenCode 2 once to copy sessions from OpenCode 1.
 
 Redaction is heuristic. Keep the database as private as the logs themselves; the [privacy limits](docs/design.md#privacy-and-limits) describe what it stores and what redaction can miss.
 

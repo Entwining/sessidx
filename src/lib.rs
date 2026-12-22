@@ -4,6 +4,7 @@
 pub const BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub mod adapters;
+pub mod clone;
 mod code_mode;
 pub mod counting;
 pub mod discovery;

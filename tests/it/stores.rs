@@ -25,7 +25,7 @@
 
 use crate::common::search_hits;
 use serde_json::{Value, json};
-use sessidx::adapters::{ADAPTERS, Adapter};
+use sessidx::adapters::{ADAPTERS, Adapter, Find};
 use sessidx::counting::RELATIONS;
 use sessidx::discovery::{self, Root, RootKind};
 use sessidx::query::{self, Filters};
@@ -60,13 +60,25 @@ fn read_store(adapter: &'static Adapter, made: &Path) {
     let roots: Vec<Root> = (discovery::defaults(home.path()).into_iter())
         .filter(|root| root.source == RootKind::Agent(adapter))
         .collect();
-    let transcripts: Vec<(PathBuf, String)> = (discovery::files(&roots).unwrap().files.iter())
+    let database = build_database(adapter, &roots);
+    let files = discovery::files(&roots).unwrap().files;
+    assert!(!files.is_empty(), "{name}");
+    let logs: Vec<(PathBuf, String)> = files
+        .iter()
+        .filter(|_| database.is_none())
         .map(|f| (f.path.clone(), fs::read_to_string(&f.path).unwrap()))
         .collect();
-    assert!(!transcripts.is_empty(), "{name}");
+    if let Some(db) = &database {
+        db.execute_batch(
+            "CREATE TEMP TABLE later AS SELECT * FROM session_message m WHERE seq>
+            (SELECT max(seq)/2 FROM session_message WHERE session_id=m.session_id);
+            DELETE FROM session_message WHERE id IN (SELECT id FROM later);",
+        )
+        .unwrap();
+    }
 
     // The first half of every transcript, then the rest.
-    for (path, whole) in &transcripts {
+    for (path, whole) in &logs {
         let lines: Vec<&str> = whole.split_inclusive('\n').collect();
         fs::write(path, lines[..lines.len() / 2].concat()).unwrap();
     }
@@ -74,13 +86,23 @@ fn read_store(adapter: &'static Adapter, made: &Path) {
     let mut store = Store::open(&db.path().join("index.db")).unwrap();
     store.refresh(&roots, false, None).unwrap();
     let first_half = rows(&store);
-    for (path, whole) in &transcripts {
+    for (path, whole) in &logs {
         fs::write(path, whole).unwrap();
     }
+    let new_lines: usize = if let Some(db) = &database {
+        let added = db
+            .execute("INSERT INTO session_message SELECT * FROM later", [])
+            .unwrap();
+        db.execute("UPDATE event_sequence SET seq=seq+1", [])
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        added
+    } else {
+        (logs.iter())
+            .map(|(_, whole)| whole.lines().count() - whole.lines().count() / 2)
+            .sum()
+    };
     let appended = store.refresh(&roots, false, None).unwrap();
-    let new_lines: usize = (transcripts.iter())
-        .map(|(_, whole)| whole.lines().count() - whole.lines().count() / 2)
-        .sum();
     assert_eq!(appended.records, new_lines, "{name}");
     // The first half's rows stay as they were, under the same IDs.
     assert!(first_half.is_subset(&rows(&store)), "{name}");
@@ -119,15 +141,15 @@ fn read_store(adapter: &'static Adapter, made: &Path) {
     let (shown, _) = query::show(&store.db, &hit.reference, 0, 20, None).unwrap();
     assert!(shown.iter().any(|h| h.session_id == main), "{name}");
 
-    let (deleted, _) = &transcripts[0];
-    fs::remove_file(deleted).unwrap();
+    drop(database);
+    fs::remove_file(&files[0].path).unwrap();
     store.refresh(&roots, false, None).unwrap();
     let left: i64 = store
         .db
         .query_row("SELECT count(*) FROM files", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(left as usize, transcripts.len() - 1, "{name}");
-    assert_eq!(sessions(&store).len(), transcripts.len() - 1, "{name}");
+    assert_eq!(left as usize, files.len() - 1, "{name}");
+    assert_eq!(sessions(&store).len(), files.len() - 1, "{name}");
     let remaining = events(&store);
     assert!(remaining.len() < all.len(), "{name}");
 }
@@ -250,6 +272,19 @@ fn stated_columns(mut row: Value) -> Value {
     row
 }
 
+fn build_database(adapter: &Adapter, roots: &[Root]) -> Option<rusqlite::Connection> {
+    let Find::Database(source) = adapter.find else {
+        return None;
+    };
+    let path = roots[0].path.join(source.file);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=OFF")
+        .unwrap();
+    db.execute_batch(&fs::read_to_string(path.with_extension("db.sql")).unwrap())
+        .unwrap();
+    Some(db)
+}
+
 fn copy(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {
@@ -304,10 +339,19 @@ fn every_public_fact_is_filled_or_listed_never_both() {
         let name = adapter.name;
         let home = tempfile::tempdir().unwrap();
         copy(&stores.join(name).join("store"), home.path());
-        copy(&stores.join(name).join("synthetic"), home.path());
         let roots: Vec<Root> = (discovery::defaults(home.path()).into_iter())
             .filter(|root| root.source == RootKind::Agent(adapter))
             .collect();
+        if let Some(db) = build_database(adapter, &roots) {
+            db.execute(
+                "UPDATE session_part SET data=json_set(data,'$.state.content',printf('%04096d',1))
+                 WHERE type='tool'",
+                [],
+            )
+            .unwrap();
+        } else {
+            copy(&stores.join(name).join("synthetic"), home.path());
+        }
         let db = tempfile::tempdir().unwrap();
         let mut store = Store::open(&db.path().join("index.db")).unwrap();
         store.refresh(&roots, false, None).unwrap();

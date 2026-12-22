@@ -43,12 +43,14 @@ pub struct Refresh {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<Trouble>,
     pub writer_busy: bool,
+    #[serde(skip)]
+    unsupported_requested: bool,
     /// What was seen of each root, and the files that could not be read, from
     /// which [`Self::answer`] names the sources.
     #[serde(skip)]
     pub observed: Vec<Observed>,
     #[serde(skip)]
-    pub unreadable: Vec<(PathBuf, String)>,
+    pub problems: Vec<(PathBuf, Status, String)>,
     /// The agents whose form changed, as [`crate::sources::changed`] found
     /// them in this snapshot.
     #[serde(skip)]
@@ -59,7 +61,7 @@ impl Refresh {
     /// Names the sources in trouble for a caller who asked `asked`, and says
     /// whether the answer is stale.
     pub fn answer(&mut self, asked: &Asked) {
-        let (mut sources, counted) = troubles(&self.observed, &self.unreadable, asked);
+        let (mut sources, counted) = troubles(&self.observed, &self.problems, asked);
         // A root has one entry, and what was not read says more than what
         // its rows lack.
         for changed in &self.changed {
@@ -67,6 +69,8 @@ impl Refresh {
                 sources.push(changed.clone());
             }
         }
+        self.unsupported_requested =
+            !asked.agents.is_empty() && sources.iter().any(|s| s.status == Status::Unsupported);
         self.sources = sources;
         self.stale = self.writer_busy || self.continuation.is_some() || counted;
     }
@@ -74,7 +78,9 @@ impl Refresh {
     /// A stale answer is incomplete, and so is one about an agent whose newest
     /// sessions lost something, however current its rows.
     pub fn incomplete(&self) -> bool {
-        self.stale || self.sources.iter().any(|s| s.status == Status::Changed)
+        self.stale
+            || self.unsupported_requested
+            || self.sources.iter().any(|s| s.status == Status::Changed)
     }
 }
 
@@ -205,7 +211,7 @@ impl Store {
         // A missing session directory that never held indexed files is one this
         // user does not have; one that did (moved, unmounted) leaves its rows
         // unverified. A root that could not be checked may hold anything.
-        let observed = observe(roots, presence, signs, held);
+        let observed = observe(&self.path, roots, presence, signs, held);
         let unverified = observed.iter().find(|seen| match seen.presence {
             Presence::Present => false,
             Presence::Missing => seen.held,
@@ -275,7 +281,7 @@ impl Store {
         // first, and within the same budget, because each deletion is a
         // transaction that cannot be interrupted. Rule: docs/formats.md
         // `refresh_budget`.
-        self.delete_files(vanished, deadline, &mut report)?;
+        self.delete_files(vanished, &existing, deadline, &mut report)?;
         self.index_files(stale_files, &existing, deadline, &mut report)?;
         if budget.is_none() {
             self.maintenance(reconciled.changed_indexes)?;
@@ -299,7 +305,13 @@ impl Store {
         let mut report = Refresh {
             writer_busy: true,
             parse_errors,
-            observed: observe(roots, discovery::presence(roots), Vec::new(), held),
+            observed: observe(
+                &self.path,
+                roots,
+                discovery::presence(roots),
+                Vec::new(),
+                held,
+            ),
             ..Refresh::default()
         };
         report.answer(&Asked::default());
@@ -359,11 +371,20 @@ impl Store {
     fn delete_files(
         &mut self,
         files: Vec<(i64, String)>,
+        existing: &HashMap<String, FileMeta>,
         deadline: Option<Instant>,
         report: &mut Refresh,
     ) -> Result<()> {
         for (id, path) in files {
             if deadline.is_some_and(|d| Instant::now() >= d) {
+                report.leave(Path::new(&path));
+                break;
+            }
+            if RootKind::named(&existing[&path].source)
+                .and_then(RootKind::database)
+                .is_some()
+                && !self.empty_database(id, deadline)?
+            {
                 report.leave(Path::new(&path));
                 break;
             }
@@ -403,8 +424,13 @@ impl Store {
                 report.leave(&file.path);
                 continue;
             };
-            if let Some(error) = result.unreadable {
-                report.unreadable.push((file.path.clone(), error));
+            if let Some(error) = result.reason {
+                let status = if result.coverage == FileCoverage::Unsupported {
+                    Status::Unsupported
+                } else {
+                    Status::Unreadable
+                };
+                report.problems.push((file.path.clone(), status, error));
             }
             report.files_changed += usize::from(result.changed);
             report.records += result.records;
@@ -425,12 +451,13 @@ impl Store {
 /// verify, whatever rows it had. Rules: docs/formats.md `typed_commands`,
 /// `root_unchecked`.
 fn observe(
+    index: &Path,
     roots: &[Root],
     presence: Vec<Presence>,
     signs: Vec<Option<&'static str>>,
     held: impl Fn(&Path) -> bool,
 ) -> Vec<Observed> {
-    roots
+    let observed: Vec<_> = roots
         .iter()
         .zip(presence)
         .enumerate()
@@ -442,7 +469,15 @@ fn observe(
             root: root.clone(),
             presence,
         })
-        .collect()
+        .collect();
+    // A killed reader can leave a clone even when the source never changes again.
+    if observed.iter().any(|seen| {
+        seen.root.source.database().is_some()
+            && (seen.held || !matches!(seen.presence, Presence::Missing))
+    }) {
+        crate::clone::sweep(index);
+    }
+    observed
 }
 
 /// Splits out files indexed by an older parser version so they reindex after

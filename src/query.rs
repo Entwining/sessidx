@@ -214,6 +214,16 @@ struct Named {
 
 /// The transcripts a session selector names, in the order they began.
 fn named(db: &Connection, selector: &str) -> Result<Vec<Named>> {
+    let reference = show::reference(selector).filter(|(path, _)| {
+        let Some((file, _)) = path.rsplit_once('#') else {
+            return false;
+        };
+        let file = std::path::Path::new(file);
+        adapters::ADAPTERS
+            .iter()
+            .any(|a| matches!(a.find, adapters::Find::Database(db) if file.ends_with(db.file)))
+    });
+    let selector = reference.map_or(selector, |(path, _)| path);
     let id = adapters::ADAPTERS
         .iter()
         .flat_map(|a| a.links)
@@ -234,6 +244,9 @@ fn named(db: &Connection, selector: &str) -> Result<Vec<Named>> {
         .collect::<rusqlite::Result<_>>()?;
     if named.is_empty() {
         return Err(unmatched(selector));
+    }
+    if let Some((path, line)) = reference {
+        show::window(db, (named[0].id, path, line), 0, i64::MAX)?;
     }
     Ok(named)
 }

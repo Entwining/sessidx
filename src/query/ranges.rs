@@ -1,7 +1,97 @@
-use crate::{adapters, normalize::sha256, redaction::redact_value};
+use crate::{
+    adapters::{self, Find},
+    clone::{self, Refused},
+    normalize::sha256,
+    redaction::redact_value,
+};
 use anyhow::{Context, Result};
+use rusqlite::Connection;
 use serde_json::Value as Json;
-use std::{fs::Metadata, os::unix::fs::MetadataExt, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::Metadata,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+/// One private snapshot per database for this page, including a failed
+/// attempt so an unavailable source is not opened once per record.
+pub(super) struct Databases {
+    index: String,
+    deadline: Instant,
+    opened: HashMap<String, Result<Connection, String>>,
+    pub unreadable: BTreeMap<PathBuf, String>,
+}
+
+impl Databases {
+    pub fn new(index: &Connection, deadline: Instant) -> Self {
+        Self {
+            index: index.path().unwrap_or_default().to_owned(),
+            deadline,
+            opened: HashMap::new(),
+            unreadable: BTreeMap::new(),
+        }
+    }
+
+    pub fn read(
+        &mut self,
+        agent: &str,
+        path: &str,
+        line: i64,
+        length: u64,
+        digest: [u8; 8],
+    ) -> Result<Vec<u8>> {
+        let (file, session) = path
+            .rsplit_once('#')
+            .context("expected a database and session ID")?;
+        let Find::Database(source) = adapters::named(agent).context("unknown agent")?.find else {
+            anyhow::bail!("expected a database")
+        };
+        let opened = self.opened.entry(file.to_owned()).or_insert_with(|| {
+            clone::open(
+                Path::new(file),
+                Path::new(&self.index),
+                source.tables,
+                Some(self.deadline),
+            )
+            .map(|(db, _)| db)
+            .map_err(|error| match error {
+                Refused::Gone => "source removed".into(),
+                Refused::Busy(e) | Refused::Unreadable(e) | Refused::Lacks { what: e, .. } => e,
+            })
+        });
+        let read = || -> Result<Vec<u8>> {
+            let db = opened.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut stmt = db.prepare_cached(source.records)?;
+            let mut rows = stmt.query((session, line))?;
+            let row = rows.next()?.context("record removed; run sessidx index")?;
+            anyhow::ensure!(
+                row.get::<_, i64>(0)? == line,
+                "record removed; run sessidx index"
+            );
+            let bytes = row.get_ref(1)?.as_bytes_or_null()?.unwrap_or_default();
+            anyhow::ensure!(
+                bytes.len() as u64 == length,
+                "record changed; run sessidx index"
+            );
+            verify(bytes, digest)?;
+            Ok(bytes.to_vec())
+        };
+        match read() {
+            Err(e) if opened.is_err() || e.is::<rusqlite::Error>() => {
+                let reason = self
+                    .unreadable
+                    .entry(PathBuf::from(file))
+                    .or_insert_with(|| format!("{e:#}"));
+                anyhow::bail!(
+                    "unreadable database {file}: {reason}. Make it readable and run sessidx index"
+                )
+            }
+            result => result,
+        }
+    }
+}
 
 /// Keeps the last opened file with its device, inode, and modification stamp:
 /// consecutive rows usually share it. Verified against current path metadata on
@@ -71,6 +161,10 @@ pub(super) fn read_verified_into(
         .ranges
         .read_exact_at(buf, byte_off)
         .context("source truncated; run sessidx index")?;
+    verify(buf, digest)
+}
+
+fn verify(buf: &[u8], digest: [u8; 8]) -> Result<()> {
     anyhow::ensure!(
         sha256(buf) == digest,
         "source range changed; run sessidx index"
