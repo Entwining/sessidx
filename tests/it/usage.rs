@@ -53,7 +53,7 @@ fn claude_requests_take_their_final_record_and_list_passes() {
     assert_eq!(
         rows(
             &store,
-            "SELECT line_no,model,input,cache_read,cache_write,cache_write_5m,cache_write_1h,output,reasoning,route,route_source FROM requests ORDER BY line_no"
+            "SELECT line_no,model,uncached_input_tokens,cache_read_tokens,cache_write_tokens,cache_write_5m_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,route,route_source FROM requests ORDER BY line_no"
         ),
         [
             "3 claude-model 3 100 50 30 10 40 12 msg message.id",
@@ -75,7 +75,7 @@ fn claude_requests_take_their_final_record_and_list_passes() {
     assert_eq!(
         rows(
             &store,
-            "SELECT r.line_no,p.pass,p.kind,p.model,p.input,p.cache_read,p.cache_write,p.cache_write_5m,p.cache_write_1h,p.output,p.reasoning,p.route FROM request_passes p JOIN requests r ON r.id=p.request_id ORDER BY 1,2"
+            "SELECT r.line_no,p.pass,p.kind,p.model,p.uncached_input_tokens,p.cache_read_tokens,p.cache_write_tokens,p.cache_write_5m_tokens,p.cache_write_1h_tokens,p.output_tokens,p.reasoning_tokens,p.route FROM request_passes p JOIN requests r ON r.request_id=p.request_id ORDER BY 1,2"
         ),
         [
             "3 0 - claude-model 3 100 50 30 10 40 12 msg",
@@ -104,7 +104,7 @@ fn codex_requests_come_from_records_or_moved_totals() {
     assert_eq!(
         rows(
             &store,
-            "SELECT line_no,model,input,cache_read,cache_write,output,reasoning,route,route_source FROM requests ORDER BY line_no"
+            "SELECT line_no,model,uncached_input_tokens,cache_read_tokens,cache_write_tokens,output_tokens,reasoning_tokens,route,route_source FROM requests ORDER BY line_no"
         ),
         [
             "4 gpt-model 60 20 - 20 5 synthetic-provider session_meta.model_provider",
@@ -138,7 +138,7 @@ fn codex_requests_come_from_records_or_moved_totals() {
     assert_eq!(
         rows(
             &store,
-            "SELECT line_no,input,cache_read,output,route FROM requests ORDER BY line_no"
+            "SELECT line_no,uncached_input_tokens,cache_read_tokens,output_tokens,route FROM requests ORDER BY line_no"
         ),
         [
             "2 30 10 4 synthetic-provider",
@@ -160,7 +160,7 @@ fn pi_entries_are_requests_and_cache_warm_is_not() {
     assert_eq!(
         rows(
             &store,
-            "SELECT line_no,model,input,cache_read,cache_write,cache_write_5m,cache_write_1h,output,reasoning,route,route_source FROM requests ORDER BY line_no"
+            "SELECT line_no,model,uncached_input_tokens,cache_read_tokens,cache_write_tokens,cache_write_5m_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,route,route_source FROM requests ORDER BY line_no"
         ),
         [
             "3 pi-model 10 100 20 - 20 4 3 synthetic-provider message.provider",
@@ -193,7 +193,7 @@ fn compactions_count_once_with_their_trigger_and_sizes() {
     assert_eq!(
         rows(
             &store,
-            "SELECT trigger,pre_tokens,post_tokens,model FROM compactions ORDER BY line_no"
+            "SELECT trigger,tokens_before,tokens_after,model FROM compactions ORDER BY line_no"
         ),
         [
             "auto 150000 20000 gateway/other-model",
@@ -222,7 +222,7 @@ fn compactions_count_once_with_their_trigger_and_sizes() {
     assert_eq!(
         rows(
             &store,
-            "SELECT c.path LIKE '%fork%',c.line_no,c.trigger,c.pre_tokens,r.path LIKE '%fork%',r.line_no FROM compactions c LEFT JOIN requests r ON r.id=c.request_id ORDER BY c.path,c.line_no"
+            "SELECT c.path LIKE '%fork%',c.line_no,c.trigger,c.tokens_before,r.path LIKE '%fork%',r.line_no FROM compactions c LEFT JOIN requests r ON r.request_id=c.request_id ORDER BY c.path,c.line_no"
         ),
         [
             "0 10 unknown - 0 10",
@@ -237,7 +237,7 @@ fn compactions_count_once_with_their_trigger_and_sizes() {
     assert_eq!(
         rows(
             &store,
-            "SELECT trigger,pre_tokens,post_tokens FROM compactions"
+            "SELECT trigger,tokens_before,tokens_after FROM compactions"
         ),
         ["unknown 120000 -"]
     );
@@ -312,16 +312,16 @@ fn usage_counts_equal_the_public_views() {
             count(Metric::Usage, &filters),
             grouped(
                 "'requests',sum(requests),'passes',sum(passes),
-                 'input',coalesce(sum(input),0),'cache_read',coalesce(sum(cache_read),0),'cache_write',coalesce(sum(cache_write),0),
-                 'cache_write_5m',coalesce(sum(cache_write_5m),0),'cache_write_1h',coalesce(sum(cache_write_1h),0),
-                 'output',coalesce(sum(output),0),'reasoning',coalesce(sum(reasoning),0),
-                 'cache_read_recorded',count(cache_read),'cache_write_recorded',count(cache_write),
-                 'cache_write_5m_recorded',count(cache_write_5m),'cache_write_1h_recorded',count(cache_write_1h),
-                 'reasoning_recorded',count(reasoning)",
+                 'uncached_input_tokens',coalesce(sum(uncached_input_tokens),0),'cache_read_tokens',coalesce(sum(cache_read_tokens),0),'cache_write_tokens',coalesce(sum(cache_write_tokens),0),
+                 'cache_write_5m_tokens',coalesce(sum(cache_write_5m_tokens),0),'cache_write_1h_tokens',coalesce(sum(cache_write_1h_tokens),0),
+                 'output_tokens',coalesce(sum(output_tokens),0),'reasoning_tokens',coalesce(sum(reasoning_tokens),0),
+                 'cache_read_tokens_recorded',count(cache_read_tokens),'cache_write_tokens_recorded',count(cache_write_tokens),
+                 'cache_write_5m_tokens_recorded',count(cache_write_5m_tokens),'cache_write_1h_tokens_recorded',count(cache_write_1h_tokens),
+                 'reasoning_tokens_recorded',count(reasoning_tokens)",
                 &format!(
-                    "SELECT agent,model,ts,1 AS requests,0 AS passes,NULL AS input,NULL AS cache_read,NULL AS cache_write,NULL AS cache_write_5m,
-                      NULL AS cache_write_1h,NULL AS output,NULL AS reasoning FROM requests WHERE {window}
-                     UNION ALL SELECT agent,model,ts,0,1,input,cache_read,cache_write,cache_write_5m,cache_write_1h,output,reasoning FROM request_passes WHERE {window}"
+                    "SELECT agent,model,ts,1 AS requests,0 AS passes,NULL AS uncached_input_tokens,NULL AS cache_read_tokens,NULL AS cache_write_tokens,NULL AS cache_write_5m_tokens,
+                      NULL AS cache_write_1h_tokens,NULL AS output_tokens,NULL AS reasoning_tokens FROM requests WHERE {window}
+                     UNION ALL SELECT agent,model,ts,0,1,uncached_input_tokens,cache_read_tokens,cache_write_tokens,cache_write_5m_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens FROM request_passes WHERE {window}"
                 )
             ),
             "{window}"
@@ -330,8 +330,8 @@ fn usage_counts_equal_the_public_views() {
             count(Metric::Compactions, &filters),
             grouped(
                 "'compactions',count(*),'auto',sum(trigger='auto'),'manual',sum(trigger='manual'),'trigger_unknown',sum(trigger='unknown'),
-                 'pre_tokens',coalesce(sum(pre_tokens),0),'pre_tokens_recorded',count(pre_tokens),
-                 'post_tokens',coalesce(sum(post_tokens),0),'post_tokens_recorded',count(post_tokens)",
+                 'tokens_before',coalesce(sum(tokens_before),0),'tokens_before_recorded',count(tokens_before),
+                 'tokens_after',coalesce(sum(tokens_after),0),'tokens_after_recorded',count(tokens_after)",
                 &format!("SELECT * FROM compactions WHERE {window}")
             ),
             "{window}"
@@ -436,7 +436,7 @@ fn request_errors_are_the_records_that_state_a_failure() {
     assert_eq!(
         rows(
             &store,
-            "SELECT path LIKE '%resumed%',line_no,source,model,status,code,retry_attempt,route,route_source FROM request_errors ORDER BY path,line_no"
+            "SELECT path LIKE '%resumed%',line_no,source,model,http_status,code,retry_attempt,route,route_source FROM request_errors ORDER BY path,line_no"
         ),
         [
             "0 14 api_error claude-model 429 - 1 req_vrtx error.requestId",
@@ -453,7 +453,7 @@ fn request_errors_are_the_records_that_state_a_failure() {
     assert_eq!(
         rows(
             &store,
-            "SELECT line_no,source,model,status,code,retry_attempt,route,route_source FROM request_errors"
+            "SELECT line_no,source,model,http_status,code,retry_attempt,route,route_source FROM request_errors"
         ),
         ["4 stop_reason pi-model - - - synthetic-provider message.provider"]
     );

@@ -99,16 +99,9 @@
 //!   refresh that stopped with a continuation. `recovery` then holds that
 //!   command's wall seconds and peak RSS, and `after` the same query once it
 //!   ran.
-//! - `user_lines`: on the candidate snapshot only, the first and last user-role
-//!   line and count of distinct such lines per transcript, through `events` and
-//!   through `user_lines`. Also time the single-row count across transcripts
-//!   under `total`. Checks exact equality and reports warm SQL time
-//!   including row retrieval, excluding CLI startup, refresh and JSON output.
-//!   A candidate without this view reports `skipped` instead.
 //! - `end`: the load average and the run's seconds.
 
 mod timing;
-mod user_lines;
 mod workload;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -234,7 +227,6 @@ fn main() -> Result<()> {
             emit(timing("append", verb, b.name, per_command));
         }
     }
-    emit(user_lines::inventory(&binaries[0].db, args.runs)?);
     if let [candidate, baseline] = &binaries[..] {
         emit(upgrade(candidate, baseline, &args.scratch, &roots)?);
     }

@@ -37,13 +37,12 @@ pub fn workload(
     };
     let db = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let mut stmt = db.prepare(
-        "SELECT v.file_id, c.argv_json FROM commands c JOIN event_rows e ON e.id = c.event_id
-         JOIN events v ON v.id = e.id
-         WHERE c.program = 'sessidx' AND e.kind = 'tool_call' AND e.canonical = 1
-           AND (?1 IS NULL OR e.ts >= ?1) AND (?2 IS NULL OR e.ts < ?2)
+        "SELECT c.transcript_id, c.argv_json FROM commands c JOIN event_rows e ON e.id = c.event_id
+         WHERE c.program = 'sessidx' AND c.canonical = 1
+           AND (?1 IS NULL OR c.ts >= ?1) AND (?2 IS NULL OR c.ts < ?2)
            AND EXISTS (SELECT 1 FROM event_rows r WHERE r.call_id = e.call_id AND r.kind = 'tool_result'
                        AND NOT EXISTS (SELECT 1 FROM denials d WHERE d.event_id = r.id))
-         ORDER BY e.ts DESC, e.id DESC, c.site DESC",
+         ORDER BY c.ts DESC, c.event_id DESC, c.site DESC",
     )?;
     let rows = stmt.query_map([window.since(), window.until()], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))

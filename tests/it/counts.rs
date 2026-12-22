@@ -156,13 +156,13 @@ fn doctor_reports_stored_coverage_gaps_and_sql_bounds() {
     let start = std::time::Instant::now();
     let err = counting::sql(
         &mut store.db,
-        "WITH RECURSIVE n(x) AS (VALUES(:file_id) UNION ALL SELECT x+1 FROM n WHERE x<100000000) SELECT sum(x) FROM n",
+        "WITH RECURSIVE n(x) AS (VALUES(:transcript_id) UNION ALL SELECT x+1 FROM n WHERE x<100000000) SELECT sum(x) FROM n",
         Some("session"),
     ).unwrap_err();
     let err = err.to_string();
     // SQLite counts no scan step for a recursion's queue, so nothing is named.
     let plan = err
-        .strip_prefix("SQL exceeded two seconds, and neither its plan nor SQLite's counters single out a step; narrow it by `ts`, `file_id`, or a session's transcripts, or aggregate fewer rows. Plan, outermost step first, where SCAN reads a whole table or index: ")
+        .strip_prefix("SQL exceeded two seconds, and neither its plan nor SQLite's counters single out a step; narrow it by `ts`, `transcript_id`, or `session_id`, or aggregate fewer rows. Plan, outermost step first, where SCAN reads a whole table or index: ")
         .unwrap_or_else(|| panic!("{err}"));
     assert!(plan.contains("RECURSIVE STEP; SCAN n"), "{plan}");
     let overflow =
@@ -303,15 +303,16 @@ fn counts_equal_the_public_views_over_copied_history() {
     let (_dir, store) = copied_history();
     let rows = |sql: &str| -> i64 { store.db.query_row(sql, [], |r| r.get(0)).unwrap() };
     assert!(
-        rows("SELECT count(*) FROM canonical_events WHERE kind IN ('tool_call','tool_result')")
-            < rows("SELECT count(*) FROM events WHERE kind IN ('tool_call','tool_result')")
+        rows(
+            "SELECT count(*) FROM events WHERE canonical=1 AND kind IN ('tool_call','tool_result')"
+        ) < rows("SELECT count(*) FROM events WHERE kind IN ('tool_call','tool_result')")
     );
     let by = [By::Agent, By::Model, By::Role, By::Week, By::SessionKind];
     let names = ["agent", "model", "role", "week", "session_kind"];
     let keys = "s.agent,coalesce(e.model,'unknown'),e.role,coalesce(strftime('%G-W%V',e.ts),'unknown'),s.session_kind";
-    let events = "FROM canonical_events e JOIN sessions s ON s.file_id=e.file_id";
-    let calls = "FROM call_outcomes e JOIN sessions s ON s.file_id=e.file_id WHERE 1";
-    let unresolved = "(cp.parsed=0 OR cp.program IS NULL)";
+    let events = "FROM (SELECT * FROM events WHERE canonical=1) e JOIN sessions s ON s.transcript_id=e.transcript_id";
+    let calls = "FROM (SELECT * FROM events WHERE kind='tool_call' AND canonical=1) e JOIN sessions s ON s.transcript_id=e.transcript_id WHERE 1";
+    let unresolved = "(cp.argv_json='[]' OR cp.program IS NULL)";
     // Windows of whole days and of parts of a day at either edge.
     let windows = [
         (None, None),
@@ -337,14 +338,12 @@ fn counts_equal_the_public_views_over_copied_history() {
                 t.map(|t| format!(" AND e.ts{op}'{}'", stored_time(t.parse().unwrap())))
             })
             .collect::<String>();
-        let call =
-            "EXISTS(SELECT 1 FROM command_rows cp WHERE cp.event_id=e.id AND cp.program='rg')";
+        let call = "EXISTS(SELECT 1 FROM commands cp WHERE cp.event_id=e.id AND cp.program='rg')";
         // A result's call is any copy of it in the result's session.
-        let calls_of_result = "SELECT 1 FROM command_rows cp JOIN events ce ON ce.id=cp.event_id JOIN event_rows cr ON cr.id=ce.id JOIN event_rows er ON er.id=e.id WHERE ce.agent=e.agent AND ce.session_id=e.session_id AND cr.call_id=er.call_id AND ce.kind IN ('tool_call','server_tool_call')";
+        let calls_of_result = "SELECT 1 FROM commands cp JOIN events ce ON ce.id=cp.event_id JOIN event_rows cr ON cr.id=ce.id JOIN event_rows er ON er.id=e.id WHERE ce.agent=e.agent AND ce.session_id=e.session_id AND cr.call_id=er.call_id AND ce.kind IN ('tool_call','server_tool_call')";
         let result = format!("EXISTS({calls_of_result} AND cp.program='rg')");
-        let unresolved_call = format!(
-            "EXISTS(SELECT 1 FROM command_rows cp WHERE cp.event_id=e.id AND {unresolved})"
-        );
+        let unresolved_call =
+            format!("EXISTS(SELECT 1 FROM commands cp WHERE cp.event_id=e.id AND {unresolved})");
         let unresolved_result = format!("EXISTS({calls_of_result} AND {unresolved})");
         let (call, result) = match program {
             None => ("1", "1"),
@@ -357,13 +356,13 @@ fn counts_equal_the_public_views_over_copied_history() {
             (
                 Metric::Commands,
                 vec![
-                    ("sites", "c.parsed=1".to_owned()),
+                    ("sites", "c.argv_json<>'[]'".to_owned()),
                     (
                         "sites_without_program",
-                        "c.parsed=1 AND c.program IS NULL".into(),
+                        "c.argv_json<>'[]' AND c.program IS NULL".into(),
                     ),
                 ],
-                format!("{events} JOIN command_rows c ON c.event_id=e.id WHERE e.kind='tool_call'"),
+                format!("{events} JOIN commands c ON c.event_id=e.id WHERE e.kind='tool_call'"),
             ),
             (
                 Metric::Failures,
@@ -389,9 +388,10 @@ fn counts_equal_the_public_views_over_copied_history() {
             ),
         ];
         if program.is_some() {
-            metrics[0]
-                .1
-                .push(("matching_sites", "c.parsed=1 AND c.program='rg'".into()));
+            metrics[0].1.push((
+                "matching_sites",
+                "c.argv_json<>'[]' AND c.program='rg'".into(),
+            ));
             metrics[1].1.push((
                 "calls_with_unresolved_program",
                 format!("NOT {call} AND {unresolved_call}"),
@@ -409,7 +409,7 @@ fn counts_equal_the_public_views_over_copied_history() {
             if let Metric::Commands = metric {
                 sums.insert(
                     2,
-                    "count(DISTINCT CASE WHEN c.parsed=0 THEN e.id END)".into(),
+                    "count(DISTINCT CASE WHEN c.argv_json='[]' THEN e.id END)".into(),
                 );
             }
             let mut fields: Vec<&str> = fields.iter().map(|(name, _)| *name).collect();
@@ -540,16 +540,16 @@ fn failure_count_work_follows_the_selected_calls() {
 }
 
 #[test]
-fn canonical_events_are_the_first_ranked_copy_of_each_native_event() {
+fn canonical_rows_are_the_first_ranked_copy_of_each_native_event() {
     let (_dir, store) = copied_history();
-    let ranked = "SELECT * FROM events WHERE id IN (SELECT id FROM (SELECT e.id, row_number() OVER (PARTITION BY s.agent, CASE WHEN r.native_id IS NULL THEN 'row:'||e.id ELSE 'native:'||hex(r.native_id) END, e.kind ORDER BY coalesce(s.started_at,'9999'),s.path,e.line_no,e.ordinal) AS copy_rank FROM events e JOIN event_rows r ON r.id=e.id JOIN sessions s ON s.file_id=e.file_id) WHERE copy_rank=1)";
+    let ranked = "SELECT * FROM events WHERE id IN (SELECT id FROM (SELECT e.id, row_number() OVER (PARTITION BY s.agent, CASE WHEN r.native_id IS NULL THEN 'row:'||e.id ELSE 'native:'||hex(r.native_id) END, e.kind ORDER BY coalesce(s.started_at,'9999'),s.path,e.line_no,e.ordinal) AS copy_rank FROM events e JOIN event_rows r ON r.id=e.id JOIN sessions s ON s.transcript_id=e.transcript_id) WHERE copy_rank=1)";
     let rows = |sql: &str| -> i64 { store.db.query_row(sql, [], |r| r.get(0)).unwrap() };
-    let canonical = rows("SELECT count(*) FROM canonical_events");
+    let canonical = rows("SELECT count(*) FROM events WHERE canonical=1");
     assert!(canonical < rows("SELECT count(*) FROM events"));
     assert_eq!(canonical, rows(&format!("SELECT count(*) FROM ({ranked})")));
     assert_eq!(
         rows(&format!(
-            "SELECT count(*) FROM (SELECT * FROM canonical_events EXCEPT {ranked})"
+            "SELECT count(*) FROM (SELECT * FROM events WHERE canonical=1 EXCEPT {ranked})"
         )),
         0
     );

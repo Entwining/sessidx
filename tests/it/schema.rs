@@ -59,7 +59,7 @@ fn changed_views_and_indexes_are_rebuilt_without_reindexing() {
     store
         .db
         .execute_batch(
-            "DROP VIEW call_outcomes; DROP VIEW canonical_events; CREATE VIEW canonical_events AS SELECT 1 AS id;
+            "DROP VIEW denials; DROP VIEW commands; CREATE VIEW commands AS SELECT 1 AS id;
              DROP INDEX events_call; CREATE INDEX events_extra ON event_rows(model);",
         )
         .unwrap();
@@ -519,7 +519,7 @@ fn a_busy_upgrade_reads_current_views_without_installing_them() {
     let (_dir, store, roots) = indexed(&CLAUDE, include_str!("../fixtures/claude.jsonl"));
     store
         .db
-        .execute_batch("DROP VIEW user_lines; DROP INDEX events_user_line;")
+        .execute_batch("DROP VIEW events; DROP INDEX events_user_line;")
         .unwrap();
     let lock = store.lock(None).unwrap().unwrap();
     let mut reader = Store::open(&store.path).unwrap();
@@ -529,13 +529,13 @@ fn a_busy_upgrade_reads_current_views_without_installing_them() {
     let (hits, coverage) = sessidx::query::show(&reader.db, &target, 0, 1, None).unwrap();
     assert_eq!(hits.len(), 1);
     assert!(coverage.window.unwrap().next_user.unwrap().ends_with(":4"));
-    let lines =
-        sessidx::counting::sql(&mut reader.db, "SELECT line_no FROM user_lines", None).unwrap();
+    let users = "SELECT DISTINCT line_no FROM events WHERE role='user' AND synthetic=0";
+    let lines = sessidx::counting::sql(&mut reader.db, users, None).unwrap();
     assert_eq!(lines, [serde_json::json!({"line_no":4})]);
     reader.db.execute_batch("ROLLBACK").unwrap();
-    assert!(reader.db.prepare("SELECT * FROM user_lines").is_err());
+    assert!(reader.db.prepare("SELECT * FROM events").is_err());
     drop(lock);
     let ready = reader.refresh(&roots, false, None).unwrap();
     assert!(!ready.writer_busy && !ready.stale);
-    assert!(store.db.prepare("SELECT * FROM user_lines").is_ok());
+    assert!(store.db.prepare("SELECT * FROM events").is_ok());
 }

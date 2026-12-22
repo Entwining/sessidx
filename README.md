@@ -20,7 +20,7 @@ $ sessidx search 'Redis SQLite' | jq -c 'if .type == "session" then {type, hits:
 `sql` runs one read-only query over the index's [relations](docs/cli.md#sql): sessions, events, tool-call outcomes, shell commands, denials, model requests, compactions, and the commands you typed. It is the command agents use most.
 
 ```console
-$ sessidx sql "SELECT s.agent, s.cwd, e.text FROM events e JOIN sessions s ON s.file_id = e.file_id WHERE e.kind = 'message' AND e.role = 'user' AND e.text <> '' ORDER BY e.ts LIMIT 5" | jq -c 'if .type == "row" then .data elif .complete then {type, complete, stale, returned: .searched.returned} else . end'
+$ sessidx sql "SELECT s.agent, s.cwd, e.text FROM events e JOIN sessions s ON s.transcript_id = e.transcript_id WHERE e.kind = 'message' AND e.role = 'user' AND e.text <> '' ORDER BY e.ts LIMIT 5" | jq -c 'if .type == "row" then .data elif .complete then {type, complete, stale, returned: .searched.returned} else . end'
 {"agent":"claude","cwd":"/Users/alex/webapp","text":"The cache layer keeps timing out under load. Should we keep Redis?"}
 {"agent":"pi","cwd":"/Users/alex/ops","text":"上线后错误率升高，我们决定执行部署回滚，回到上一个稳定版本。"}
 {"type":"end","complete":true,"stale":false,"returned":2}

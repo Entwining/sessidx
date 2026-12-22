@@ -196,129 +196,132 @@ CREATE TABLE IF NOT EXISTS typed_rows (
  PRIMARY KEY(file_id,line_no)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS typed_commands_day ON typed_rows(day);
--- The relations `sql` reads. The body columns are subqueries so that a query that does not name
--- them never reads them. `events`, `canonical_events`, `call_outcomes`, and `requests` take
--- every column but the session's from a `_base` view of one table, which `sql` reads with the
--- session's columns as subqueries where SQLite would materialize the join. Aliases inside views
--- start with the view's name, because plans quote them. Rule: docs/formats.md `sql_join_views`.
+-- The relations `sql` reads. A view takes the place of its rows, after their own ID, from
+-- `transcripts`: agent, session_id, session_kind, transcript_id, path, cwd, line_no, ts,
+-- model. The body columns are subqueries so that a query that does not name them never
+-- reads them. SQLite cannot flatten a join into the right side of a `LEFT JOIN`, so
+-- `events`, `requests`, `commands`, and `denials` each have a private `_base` view of one
+-- table, and `sql` reads that with the transcript's columns as subqueries where SQLite
+-- would materialize the join. Aliases inside views start with the view's name, because
+-- plans quote them. Rule: docs/formats.md `sql_join_views`.
 CREATE VIEW IF NOT EXISTS sessions AS
- SELECT sessions_row.id AS file_id,sessions_row.agent,sessions_row.session_id,sessions_row.parent_session_id AS parent_id,
- sessions_row.session_kind,sessions_row.path,sessions_row.cwd,sessions_row.started_at,sessions_row.min_ts,sessions_row.max_ts
+ SELECT sessions_row.agent,sessions_row.session_id,sessions_row.parent_session_id,sessions_row.session_kind,
+ sessions_row.id AS transcript_id,sessions_row.path,sessions_row.cwd,sessions_row.started_at,sessions_row.min_ts,sessions_row.max_ts
  FROM transcripts sessions_row;
 CREATE VIEW IF NOT EXISTS events_base AS
- SELECT events_row.id,events_row.line_no,events_row.ts,events_row.role,events_row.kind,events_row.model,events_row.tool,
- events_row.call_event_id,events_row.ok,events_row.exit_code,
+ SELECT events_row.id,events_row.transcript_id,events_row.line_no,events_row.ordinal,events_row.ts,events_row.model,
+ events_row.role,events_row.synthetic,events_row.kind,events_row.tool,events_row.ok,events_row.ok_source,
+ events_row.exit_code,events_row.call_event_id,
  (SELECT events_text.text FROM event_texts events_text WHERE events_text.event_id=events_row.id) AS text,
  coalesce((SELECT events_text.truncated FROM event_texts events_text WHERE events_text.event_id=events_row.id),0) AS text_truncated,
- events_row.ok_source,events_row.transcript_id AS file_id,events_row.ordinal,events_row.canonical
+ events_row.canonical
  FROM event_rows events_row;
 CREATE VIEW IF NOT EXISTS events AS
- SELECT events_row.id,events_session.agent,events_session.session_id,events_session.path,
- events_row.line_no,events_row.ts,events_row.role,events_row.kind,events_row.model,events_row.tool,
- events_row.call_event_id,events_row.ok,events_row.exit_code,events_row.text,events_row.text_truncated,
- events_row.ok_source,events_row.file_id,events_row.ordinal,events_row.canonical
- FROM events_base events_row JOIN transcripts events_session ON events_session.id=events_row.file_id;
--- Rule: docs/formats.md `user_lines`.
-CREATE VIEW IF NOT EXISTS user_lines AS
- SELECT user_lines_row.transcript_id AS file_id,user_lines_row.line_no,user_lines_row.id FROM event_rows user_lines_row
- WHERE user_lines_row.role='user' AND user_lines_row.synthetic=0;
+ SELECT events_row.id,events_session.agent,events_session.session_id,events_session.session_kind,
+ events_row.transcript_id,events_session.path,events_session.cwd,events_row.line_no,events_row.ordinal,events_row.ts,events_row.model,
+ events_row.role,events_row.synthetic,events_row.kind,events_row.tool,events_row.ok,events_row.ok_source,
+ events_row.exit_code,events_row.call_event_id,events_row.text,events_row.text_truncated,events_row.canonical
+ FROM events_base events_row JOIN transcripts events_session ON events_session.id=events_row.transcript_id;
+-- A command site and a denial carry their event's place, outcome, and first-copy flag. The
+-- event is joined with `JOIN`, so that a lookup by one transcript starts there.
+CREATE VIEW IF NOT EXISTS commands_base AS
+ SELECT commands_row.event_id,commands_row.site,
+ (SELECT commands_event.transcript_id FROM event_rows commands_event WHERE commands_event.id=commands_row.event_id) AS transcript_id,
+ (SELECT commands_event.line_no FROM event_rows commands_event WHERE commands_event.id=commands_row.event_id) AS line_no,
+ (SELECT commands_event.ts FROM event_rows commands_event WHERE commands_event.id=commands_row.event_id) AS ts,
+ (SELECT commands_event.model FROM event_rows commands_event WHERE commands_event.id=commands_row.event_id) AS model,
+ commands_row.program,commands_row.argv_json,
+ (SELECT commands_event.ok FROM event_rows commands_event WHERE commands_event.id=commands_row.event_id) AS ok,
+ (SELECT commands_event.canonical FROM event_rows commands_event WHERE commands_event.id=commands_row.event_id) AS canonical
+ FROM command_rows commands_row;
 CREATE VIEW IF NOT EXISTS commands AS
- SELECT commands_row.event_id,commands_row.site,commands_row.program,commands_row.argv_json FROM command_rows commands_row;
-CREATE VIEW IF NOT EXISTS denials AS
- SELECT denials_row.event_id,denials_row.source,denials_row.class,denials_row.producer,denials_row.reason_id
+ SELECT commands_row.event_id,commands_row.site,commands_session.agent,commands_session.session_id,commands_session.session_kind,
+ commands_event.transcript_id,commands_session.path,commands_session.cwd,commands_event.line_no,commands_event.ts,commands_event.model,
+ commands_row.program,commands_row.argv_json,commands_event.ok,commands_event.canonical
+ FROM command_rows commands_row JOIN event_rows commands_event ON commands_event.id=commands_row.event_id
+ LEFT JOIN transcripts commands_session ON commands_session.id=commands_event.transcript_id;
+CREATE VIEW IF NOT EXISTS denials_base AS
+ SELECT denials_row.event_id,
+ (SELECT denials_event.call_event_id FROM event_rows denials_event WHERE denials_event.id=denials_row.event_id) AS call_event_id,
+ (SELECT denials_event.transcript_id FROM event_rows denials_event WHERE denials_event.id=denials_row.event_id) AS transcript_id,
+ (SELECT denials_event.line_no FROM event_rows denials_event WHERE denials_event.id=denials_row.event_id) AS line_no,
+ (SELECT denials_event.ts FROM event_rows denials_event WHERE denials_event.id=denials_row.event_id) AS ts,
+ (SELECT denials_event.model FROM event_rows denials_event WHERE denials_event.id=denials_row.event_id) AS model,
+ denials_row.source,denials_row.class,denials_row.producer,denials_row.reason_id,
+ (SELECT denials_event.ok FROM event_rows denials_event WHERE denials_event.id=denials_row.event_id) AS ok,
+ (SELECT denials_event.canonical FROM event_rows denials_event WHERE denials_event.id=denials_row.event_id) AS canonical
  FROM denial_rows denials_row;
--- Native identity, never matching text, deduplicates inherited events for counts.
-CREATE VIEW IF NOT EXISTS canonical_events_base AS
- SELECT canonical_events_row.id,canonical_events_row.line_no,canonical_events_row.ts,canonical_events_row.role,
- canonical_events_row.kind,canonical_events_row.model,canonical_events_row.tool,
- canonical_events_row.call_event_id,canonical_events_row.ok,canonical_events_row.exit_code,
- (SELECT canonical_events_text.text FROM event_texts canonical_events_text
-  WHERE canonical_events_text.event_id=canonical_events_row.id) AS text,
- coalesce((SELECT canonical_events_text.truncated FROM event_texts canonical_events_text
-  WHERE canonical_events_text.event_id=canonical_events_row.id),0) AS text_truncated,
- canonical_events_row.ok_source,canonical_events_row.transcript_id AS file_id,canonical_events_row.ordinal,
- canonical_events_row.canonical
- FROM event_rows canonical_events_row WHERE canonical_events_row.canonical=1;
-CREATE VIEW IF NOT EXISTS canonical_events AS
- SELECT canonical_events_row.id,canonical_events_session.agent,canonical_events_session.session_id,canonical_events_session.path,
- canonical_events_row.line_no,canonical_events_row.ts,canonical_events_row.role,canonical_events_row.kind,canonical_events_row.model,
- canonical_events_row.tool,canonical_events_row.call_event_id,canonical_events_row.ok,
- canonical_events_row.exit_code,canonical_events_row.text,canonical_events_row.text_truncated,
- canonical_events_row.ok_source,canonical_events_row.file_id,canonical_events_row.ordinal,canonical_events_row.canonical
- FROM canonical_events_base canonical_events_row
- JOIN transcripts canonical_events_session ON canonical_events_session.id=canonical_events_row.file_id;
--- One row per canonical tool call, with the outcome of its results in its session, which
--- can span transcripts.
-CREATE VIEW IF NOT EXISTS call_outcomes_base AS
- SELECT call_outcomes_row.id,call_outcomes_row.line_no,call_outcomes_row.ts,call_outcomes_row.role,call_outcomes_row.model,
- call_outcomes_row.tool,call_outcomes_row.transcript_id AS file_id,call_outcomes_row.ok,call_outcomes_row.ok_source
- FROM event_rows call_outcomes_row WHERE call_outcomes_row.kind='tool_call' AND call_outcomes_row.canonical=1;
-CREATE VIEW IF NOT EXISTS call_outcomes AS
- SELECT call_outcomes_row.id,call_outcomes_session.agent,call_outcomes_session.session_id,call_outcomes_session.path,
- call_outcomes_row.line_no,call_outcomes_row.ts,call_outcomes_row.role,call_outcomes_row.model,call_outcomes_row.tool,
- call_outcomes_row.file_id,call_outcomes_row.ok,call_outcomes_row.ok_source
- FROM call_outcomes_base call_outcomes_row
- JOIN transcripts call_outcomes_session ON call_outcomes_session.id=call_outcomes_row.file_id;
+CREATE VIEW IF NOT EXISTS denials AS
+ SELECT denials_row.event_id,denials_event.call_event_id,denials_session.agent,denials_session.session_id,denials_session.session_kind,
+ denials_event.transcript_id,denials_session.path,denials_session.cwd,denials_event.line_no,denials_event.ts,denials_event.model,
+ denials_row.source,denials_row.class,denials_row.producer,denials_row.reason_id,denials_event.ok,denials_event.canonical
+ FROM denial_rows denials_row JOIN event_rows denials_event ON denials_event.id=denials_row.event_id
+ LEFT JOIN transcripts denials_session ON denials_session.id=denials_event.transcript_id;
 -- One row per model request.
 CREATE VIEW IF NOT EXISTS requests_base AS
- SELECT requests_row.id,requests_row.line_no,requests_row.ts,requests_row.model,requests_row.route,requests_row.route_source,
- requests_row.uncached_input_tokens AS input,requests_row.cache_read_tokens AS cache_read,requests_row.cache_write_tokens AS cache_write,
- requests_row.cache_write_5m_tokens AS cache_write_5m,requests_row.cache_write_1h_tokens AS cache_write_1h,
- requests_row.output_tokens AS output,requests_row.reasoning_tokens AS reasoning,requests_row.transcript_id AS file_id
+ SELECT requests_row.id AS request_id,requests_row.transcript_id,requests_row.line_no,requests_row.ts,requests_row.model,
+ requests_row.route,requests_row.route_source,requests_row.uncached_input_tokens,requests_row.cache_read_tokens,
+ requests_row.cache_write_tokens,requests_row.cache_write_5m_tokens,requests_row.cache_write_1h_tokens,
+ requests_row.output_tokens,requests_row.reasoning_tokens
  FROM request_rows requests_row WHERE requests_row.canonical=1;
 CREATE VIEW IF NOT EXISTS requests AS
- SELECT requests_row.id,requests_session.agent,requests_session.session_id,requests_session.path,requests_row.line_no,
- requests_row.ts,requests_row.model,requests_row.route,requests_row.route_source,
- requests_row.input,requests_row.cache_read,requests_row.cache_write,requests_row.cache_write_5m,requests_row.cache_write_1h,
- requests_row.output,requests_row.reasoning,requests_row.file_id
- FROM requests_base requests_row JOIN transcripts requests_session ON requests_session.id=requests_row.file_id;
+ SELECT requests_row.request_id,requests_session.agent,requests_session.session_id,requests_session.session_kind,
+ requests_row.transcript_id,requests_session.path,requests_session.cwd,requests_row.line_no,requests_row.ts,requests_row.model,
+ requests_row.route,requests_row.route_source,requests_row.uncached_input_tokens,requests_row.cache_read_tokens,
+ requests_row.cache_write_tokens,requests_row.cache_write_5m_tokens,requests_row.cache_write_1h_tokens,
+ requests_row.output_tokens,requests_row.reasoning_tokens
+ FROM requests_base requests_row JOIN transcripts requests_session ON requests_session.id=requests_row.transcript_id;
 -- One row per model pass of a request: the passes its record lists, or the request itself
 -- as pass 0 of no kind when it lists none. Rule: docs/formats.md `claude_usage_passes`.
 CREATE VIEW IF NOT EXISTS request_passes AS
- SELECT request_passes_request.id AS request_id,request_passes_pass.pass,request_passes_pass.kind,request_passes_pass.model,
+ SELECT request_passes_request.id AS request_id,request_passes_pass.pass,request_passes_pass.kind,
+ request_passes_session.agent,request_passes_session.session_id,request_passes_session.session_kind,
+ request_passes_request.transcript_id,request_passes_session.path,request_passes_session.cwd,
+ request_passes_request.line_no,request_passes_request.ts,request_passes_pass.model,
  request_passes_request.route,request_passes_request.route_source,
- request_passes_session.agent,request_passes_session.session_id,request_passes_session.path,request_passes_request.ts,
- request_passes_pass.uncached_input_tokens AS input,request_passes_pass.cache_read_tokens AS cache_read,
- request_passes_pass.cache_write_tokens AS cache_write,request_passes_pass.cache_write_5m_tokens AS cache_write_5m,
- request_passes_pass.cache_write_1h_tokens AS cache_write_1h,request_passes_pass.output_tokens AS output,NULL AS reasoning,
- request_passes_request.transcript_id AS file_id
+ request_passes_pass.uncached_input_tokens,request_passes_pass.cache_read_tokens,request_passes_pass.cache_write_tokens,
+ request_passes_pass.cache_write_5m_tokens,request_passes_pass.cache_write_1h_tokens,request_passes_pass.output_tokens,
+ NULL AS reasoning_tokens
  FROM request_rows request_passes_request
  JOIN pass_rows request_passes_pass ON request_passes_pass.request_id=request_passes_request.id
  JOIN transcripts request_passes_session ON request_passes_session.id=request_passes_request.transcript_id
  WHERE request_passes_request.canonical=1
  UNION ALL
- SELECT request_passes_request.id,0,NULL,request_passes_request.model,
+ SELECT request_passes_request.id,0,NULL,
+ request_passes_session.agent,request_passes_session.session_id,request_passes_session.session_kind,
+ request_passes_request.transcript_id,request_passes_session.path,request_passes_session.cwd,
+ request_passes_request.line_no,request_passes_request.ts,request_passes_request.model,
  request_passes_request.route,request_passes_request.route_source,
- request_passes_session.agent,request_passes_session.session_id,request_passes_session.path,request_passes_request.ts,
  request_passes_request.uncached_input_tokens,request_passes_request.cache_read_tokens,request_passes_request.cache_write_tokens,
  request_passes_request.cache_write_5m_tokens,request_passes_request.cache_write_1h_tokens,request_passes_request.output_tokens,
- request_passes_request.reasoning_tokens,request_passes_request.transcript_id
+ request_passes_request.reasoning_tokens
  FROM request_rows request_passes_request
  JOIN transcripts request_passes_session ON request_passes_session.id=request_passes_request.transcript_id
  WHERE request_passes_request.canonical=1
  AND NOT EXISTS (SELECT 1 FROM pass_rows request_passes_pass WHERE request_passes_pass.request_id=request_passes_request.id);
+-- One row per first copy of a record stating that a request failed, read from its rows
+-- outward. Rule: docs/formats.md `request_errors`.
+CREATE VIEW IF NOT EXISTS request_errors AS
+ SELECT request_errors_session.agent,request_errors_session.session_id,request_errors_session.session_kind,
+ request_errors_row.transcript_id,request_errors_session.path,request_errors_session.cwd,
+ request_errors_row.line_no,request_errors_row.ts,request_errors_row.model,
+ request_errors_row.source,request_errors_row.http_status,request_errors_row.code,request_errors_row.retry_attempt,
+ request_errors_row.route,request_errors_row.route_source
+ FROM error_rows request_errors_row
+ CROSS JOIN transcripts request_errors_session ON request_errors_session.id=request_errors_row.transcript_id
+ WHERE request_errors_row.canonical=1;
 -- One row per compaction, from its first copy, read from the compactions outward, with
 -- the `requests` row of the request that wrote it. Rules: docs/formats.md `usage_count_work`,
 -- `codex_compaction_request`.
 CREATE VIEW IF NOT EXISTS compactions AS
- SELECT compactions_session.agent,compactions_session.session_id,compactions_session.path,
+ SELECT compactions_session.agent,compactions_session.session_id,compactions_session.session_kind,
+ compactions_row.transcript_id,compactions_session.path,compactions_session.cwd,
  compactions_row.line_no,compactions_row.ts,compactions_row.model,compactions_row.trigger,
- compactions_row.tokens_before AS pre_tokens,compactions_row.tokens_after AS post_tokens,
+ compactions_row.tokens_before,compactions_row.tokens_after,
  (SELECT compactions_request.id FROM request_rows compactions_request
-  WHERE compactions_request.native_id=compactions_row.request_native_id AND compactions_request.canonical=1) AS request_id,
- compactions_row.transcript_id AS file_id
+  WHERE compactions_request.native_id=compactions_row.request_native_id AND compactions_request.canonical=1) AS request_id
  FROM compaction_rows compactions_row CROSS JOIN transcripts compactions_session ON compactions_session.id=compactions_row.transcript_id
  WHERE compactions_row.canonical=1;
--- One row per first copy of a record stating that a request failed, read from its rows
--- outward. Rule: docs/formats.md `request_errors`.
-CREATE VIEW IF NOT EXISTS request_errors AS
- SELECT request_errors_session.agent,request_errors_session.session_id,request_errors_session.path,
- request_errors_row.line_no,request_errors_row.ts,request_errors_row.model,
- request_errors_row.source,request_errors_row.http_status AS status,request_errors_row.code,request_errors_row.retry_attempt,
- request_errors_row.route,request_errors_row.route_source,request_errors_row.transcript_id AS file_id
- FROM error_rows request_errors_row
- CROSS JOIN transcripts request_errors_session ON request_errors_session.id=request_errors_row.transcript_id
- WHERE request_errors_row.canonical=1;
 CREATE VIEW IF NOT EXISTS typed_commands AS
  SELECT typed_commands_row.line_no,typed_commands_row.day,typed_commands_row.command,typed_commands_row.subcommand,
  typed_commands_row.exit_code,typed_commands_row.dir FROM typed_rows typed_commands_row;

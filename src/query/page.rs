@@ -109,7 +109,7 @@ impl Hit {
 
 /// The records around a named one, the transcript's last record, and the
 /// nearest user-role records outside the window, before any message or speaker
-/// filter. Rule: docs/formats.md `user_lines`.
+/// filter. Rule: docs/formats.md `user_neighbors`.
 #[derive(Debug, Serialize)]
 pub struct Window {
     pub first_line: i64,

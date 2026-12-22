@@ -86,6 +86,9 @@ impl Store {
         // Plans independent of bound values keep cached statements prepared.
         // Rule: docs/formats.md `statement_reuse`.
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
+        // An unknown name in double quotes is an error, not a string.
+        // Rule: docs/formats.md `sql_missing_name`.
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML, false)?;
         // Room for all the statements that write a record, which the default of
         // 16 would prepare again and again.
         db.set_prepared_statement_cache_capacity(64);

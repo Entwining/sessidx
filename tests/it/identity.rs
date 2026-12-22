@@ -23,14 +23,14 @@ fn store(dir: &Path, roots: &[Root]) -> Store {
     store
 }
 
-/// `(session_id, parent_id, session_kind)` of the transcript at `path`, and
+/// `(session_id, parent_session_id, session_kind)` of the transcript at `path`, and
 /// the session IDs its events report.
 fn session(store: &Store, path: &Path) -> ((String, Option<String>, String), Vec<String>) {
     let path = path.to_str().unwrap();
     let row = store
         .db
         .query_row(
-            "SELECT session_id,parent_id,session_kind FROM sessions WHERE path=?",
+            "SELECT session_id,parent_session_id,session_kind FROM sessions WHERE path=?",
             [path],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
