@@ -4,6 +4,7 @@
 )]
 
 mod adapters;
+mod agy;
 mod cli;
 mod commands;
 mod common;

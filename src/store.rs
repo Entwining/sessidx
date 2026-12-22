@@ -188,6 +188,7 @@ impl Store {
         let discovery::Discovered {
             mut files,
             presence,
+            signs,
         } = discovered?;
         let (existing, rebuild_paths) = metadata?;
         let held = |root: &Path| {
@@ -204,7 +205,7 @@ impl Store {
         // A missing session directory that never held indexed files is one this
         // user does not have; one that did (moved, unmounted) leaves its rows
         // unverified. A root that could not be checked may hold anything.
-        let observed = observe(roots, presence, held);
+        let observed = observe(roots, presence, signs, held);
         let unverified = observed.iter().find(|seen| match seen.presence {
             Presence::Present => false,
             Presence::Missing => seen.held,
@@ -298,7 +299,7 @@ impl Store {
         let mut report = Refresh {
             writer_busy: true,
             parse_errors,
-            observed: observe(roots, discovery::presence(roots), held),
+            observed: observe(roots, discovery::presence(roots), Vec::new(), held),
             ..Refresh::default()
         };
         report.answer(&Asked::default());
@@ -423,11 +424,18 @@ impl Store {
 /// owns, so one that is gone was deleted or moved and leaves nothing to
 /// verify, whatever rows it had. Rules: docs/formats.md `typed_commands`,
 /// `root_unchecked`.
-fn observe(roots: &[Root], presence: Vec<Presence>, held: impl Fn(&Path) -> bool) -> Vec<Observed> {
+fn observe(
+    roots: &[Root],
+    presence: Vec<Presence>,
+    signs: Vec<Option<&'static str>>,
+    held: impl Fn(&Path) -> bool,
+) -> Vec<Observed> {
     roots
         .iter()
         .zip(presence)
-        .map(|(root, presence)| Observed {
+        .enumerate()
+        .map(|(i, (root, presence))| Observed {
+            sign: signs.get(i).copied().flatten(),
             held: matches!(presence, Presence::Missing)
                 && root.source != RootKind::Shell
                 && held(&root.path),

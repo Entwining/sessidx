@@ -1,4 +1,4 @@
-use super::{Adapter, CommandField, Records};
+use super::{Adapter, CommandField, Find, Records};
 use crate::{
     model::{Denial, Item, Route, SessionKind, State, Trigger, Usage},
     normalize::{Digest, arguments, label, native_id, record_id, text},
@@ -18,7 +18,10 @@ pub const CODEX: Adapter = Adapter {
     level: "full",
     version: VERSION,
     roots: &[".codex/sessions", ".codex/archived_sessions"],
-    not_session: |_| false,
+    session: std::path::Path::file_stem,
+    find: Find::Walk {
+        not_session: |_| false,
+    },
     record: |line| serde_json::from_slice(line),
     reader: super::reader::<Memory>,
     shells: &[
