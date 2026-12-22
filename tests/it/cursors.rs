@@ -1,6 +1,6 @@
 use crate::common::{indexed_files, serial, sessidx, stream, three_agents};
 use serde_json::json;
-use sessidx::model::Agent;
+use sessidx::adapters::CLAUDE;
 use std::fs;
 
 #[test]
@@ -283,7 +283,7 @@ fn cursors_survive_changes_to_files_they_already_read() {
         )
     };
     let (_dir, store, roots) = indexed_files(
-        Agent::Claude,
+        &CLAUDE,
         &[("a", &line("a")), ("b", &line("b")), ("c", &line("c"))],
     );
     let root = roots[0].path.clone();

@@ -1,7 +1,10 @@
+use crate::common::three_agents;
 use crate::common::{indexed, indexed_files, serial, sessidx, snapshot, stream};
+use sessidx::adapters::Adapter;
+use sessidx::adapters::{CLAUDE, CODEX, PI};
+use sessidx::discovery::RootKind;
 use sessidx::{
     discovery::Root,
-    model::{Agent, Source},
     query::{self, Filters},
     store::Store,
 };
@@ -15,7 +18,7 @@ fn incremental_append_truncate_replace_equals_rebuild_and_exact_pointers() {
     let path = root.join("s.jsonl");
     let fixture = include_str!("../fixtures/codex.jsonl");
     let roots = [Root {
-        source: Source::Codex,
+        source: RootKind::Agent(&CODEX),
         path: root,
     }];
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
@@ -98,7 +101,7 @@ fn same_size_rewrite_with_preserved_mtime_equals_clean_rebuild() {
     );
     fs::write(&path, &data).unwrap();
     let roots = [Root {
-        source: Source::Pi,
+        source: RootKind::Agent(&PI),
         path: dir.path().into(),
     }];
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
@@ -129,7 +132,7 @@ fn partial_tail_is_deferred_without_staleness_and_resumes_once() {
     let tail = "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"second\"}}";
     fs::write(&path, format!("{first}{tail}")).unwrap();
     let roots = [Root {
-        source: Source::Pi,
+        source: RootKind::Agent(&PI),
         path: dir.path().into(),
     }];
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
@@ -182,16 +185,16 @@ fn partial_tail_is_deferred_without_staleness_and_resumes_once() {
 #[test]
 fn writer_lock_budget_missing_root_and_scan_cursor_are_visible() {
     let (_dir, mut store, roots) = indexed(
-        Agent::Codex,
+        &CODEX,
         &format!("{}{{unparsable\n", include_str!("../fixtures/codex.jsonl")),
     );
     let absent = Root {
-        source: Source::Pi,
+        source: RootKind::Agent(&PI),
         path: roots[0].path.join("absent"),
     };
     // A lookup through a file fails without finding nothing.
     let unchecked = Root {
-        source: Source::Claude,
+        source: RootKind::Agent(&CLAUDE),
         path: roots[0].path.join("session.jsonl/projects"),
     };
     let lock = store.lock(None).unwrap().unwrap();
@@ -222,7 +225,7 @@ fn writer_lock_budget_missing_root_and_scan_cursor_are_visible() {
     let missing = store
         .refresh(
             &[Root {
-                source: Source::Pi,
+                source: RootKind::Agent(&PI),
                 path: roots[0].path.join("absent"),
             }],
             false,
@@ -235,7 +238,7 @@ fn writer_lock_budget_missing_root_and_scan_cursor_are_visible() {
     );
     assert!(!missing.stale);
     let filters = Filters {
-        agent: vec![Agent::Codex],
+        agent: vec![&CODEX],
         ..Filters::default()
     };
     let (hits, c) = query::scan(
@@ -264,7 +267,7 @@ fn writer_lock_budget_missing_root_and_scan_cursor_are_visible() {
 
 #[test]
 fn a_missing_root_is_stale_only_when_it_held_indexed_files() {
-    let (dir, mut store, roots) = indexed(Agent::Codex, include_str!("../fixtures/codex.jsonl"));
+    let (dir, mut store, roots) = indexed(&CODEX, include_str!("../fixtures/codex.jsonl"));
     fs::rename(&roots[0].path, dir.path().join("moved")).unwrap();
     let missing = store.refresh(&roots, false, None).unwrap();
     assert_eq!(
@@ -333,9 +336,9 @@ fn an_archived_codex_thread_stays_findable_under_its_new_path() {
 
 #[test]
 fn a_path_reindexed_under_another_agent_is_parsed_again() {
-    let (_dir, mut store, roots) = indexed(Agent::Claude, include_str!("../fixtures/pi.jsonl"));
+    let (_dir, mut store, roots) = indexed(&CLAUDE, include_str!("../fixtures/pi.jsonl"));
     let pi = [Root {
-        source: Source::Pi,
+        source: RootKind::Agent(&PI),
         path: roots[0].path.clone(),
     }];
     assert_eq!(store.refresh(&pi, false, None).unwrap().files_changed, 1);
@@ -353,7 +356,7 @@ fn a_path_reindexed_under_another_agent_is_parsed_again() {
 #[test]
 fn vanished_files_are_deleted_within_the_refresh_budget() {
     let line = r#"{"type":"user","uuid":"u1","sessionId":"a","message":{"role":"user","content":"hello"}}"#;
-    let (_dir, mut store, roots) = indexed_files(Agent::Claude, &[("a", line), ("b", line)]);
+    let (_dir, mut store, roots) = indexed_files(&CLAUDE, &[("a", line), ("b", line)]);
     for session in ["a", "b"] {
         fs::remove_file(roots[0].path.join(format!("{session}.jsonl"))).unwrap();
     }
@@ -393,7 +396,7 @@ fn an_index_that_wrote_most_records_stores_each_table_contiguously() {
         }
     };
     let roots = [Root {
-        source: Source::Claude,
+        source: RootKind::Agent(&CLAUDE),
         path: root.clone(),
     }];
     // Each b-tree's root page is allocated when its schema is created, before
@@ -439,7 +442,7 @@ fn files_another_parser_indexed_are_reindexed_after_new_records() {
     // Unchanged and indexed by this parser, so never reindexed.
     fs::write(root.join("d.jsonl"), fixture).unwrap();
     let roots = [Root {
-        source: Source::Codex,
+        source: RootKind::Agent(&CODEX),
         path: root.clone(),
     }];
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
@@ -483,7 +486,7 @@ fn files_another_parser_indexed_are_reindexed_after_new_records() {
     assert_eq!(
         rows(&format!(
             "SELECT count(*) FROM files WHERE parser<>{}",
-            sessidx::store::PARSER_VERSION
+            RootKind::Agent(&CODEX).version()
         )),
         0
     );
@@ -543,17 +546,17 @@ fn overlapping_roots_preserve_first_root_agent_and_skip_non_sessions() {
     fs::write(inner.join("notes.txt"), "ignored\n").unwrap();
     let roots = [
         Root {
-            source: Source::Claude,
+            source: RootKind::Agent(&CLAUDE),
             path: outer,
         },
         Root {
-            source: Source::Codex,
+            source: RootKind::Agent(&CODEX),
             path: inner,
         },
     ];
     let discovered = sessidx::discovery::files(&roots).unwrap();
     assert_eq!(discovered.files.len(), 1);
-    assert_eq!(discovered.files[0].source, Source::Claude);
+    assert_eq!(discovered.files[0].source, RootKind::Agent(&CLAUDE));
 
     let db = dir.path().join("index.db");
     let mut store = Store::open(&db).unwrap();
@@ -571,7 +574,7 @@ fn overlapping_roots_preserve_first_root_agent_and_skip_non_sessions() {
     fs::write(unreadable.join("hidden.jsonl"), &session).unwrap();
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
     let err = sessidx::discovery::files(&[Root {
-        source: Source::Claude,
+        source: RootKind::Agent(&CLAUDE),
         path: unreadable.clone(),
     }]);
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o700)).unwrap();
@@ -579,4 +582,47 @@ fn overlapping_roots_preserve_first_root_agent_and_skip_non_sessions() {
         err.is_err(),
         "unreadable root should error during discovery"
     );
+}
+
+#[test]
+fn a_raised_adapter_version_reads_that_agents_transcripts_again() {
+    static RAISED: Adapter = Adapter {
+        version: CODEX.version + 1,
+        ..CODEX
+    };
+    let (_dir, mut store, mut roots) = three_agents();
+    let rows = |store: &Store| -> Vec<(String, i64, i64)> {
+        store.db.prepare("SELECT f.agent,f.parser,e.id FROM files f JOIN event_rows e ON e.file_id=f.id ORDER BY 1,3")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let before = rows(&store);
+    for (agent, parser, _) in &before {
+        let version = RootKind::named(agent).unwrap().version();
+        assert_eq!(*parser, version, "{agent}");
+    }
+    for root in &mut roots {
+        if root.source.name() == CODEX.name {
+            root.source = RootKind::Agent(&RAISED);
+        }
+    }
+    let report = store.refresh(&roots, false, None).unwrap();
+    assert_eq!(report.files_changed, 1);
+    let after = rows(&store);
+    let of = |rows: &[(String, i64, i64)], codex: bool| -> Vec<(String, i64, i64)> {
+        rows.iter()
+            .filter(|r| (r.0 == CODEX.name) == codex)
+            .cloned()
+            .collect()
+    };
+    assert_eq!(of(&after, false), of(&before, false));
+    let (old, new) = (of(&before, true), of(&after, true));
+    assert_eq!(new.len(), old.len());
+    for (old, new) in old.iter().zip(&new) {
+        assert_eq!(new.1, old.1 + 1);
+        assert_ne!(new.2, old.2);
+    }
 }

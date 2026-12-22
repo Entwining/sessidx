@@ -1,98 +1,148 @@
+use super::{Adapter, CommandField, Records};
 use crate::{
     model::{
-        Agent, Compaction, Denial, Event, EventKind, Pass, Request, RequestError, Route,
-        SessionKind, State, Usage,
+        Compaction, Denial, Event, EventKind, Pass, Request, RequestError, Route, SessionKind,
+        State, Usage,
     },
-    normalize::{arguments, label, message_text, native_id, shell, timestamp},
+    normalize::{arguments, label, message_text, native_id, timestamp},
+    outcomes::Wording,
     redaction::{Label, Redacted},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::path::Path;
 
-pub fn parse(v: &Value, s: &mut State) -> Vec<Event> {
-    identify(v, s);
-    let typ = v.get("type").and_then(Value::as_str).unwrap_or("");
-    // Claude diagnostic attachments: tests/fixtures/output-prefix.json.
-    if typ == "attachment"
-        && v.pointer("/attachment/type").and_then(Value::as_str) == Some("diagnostics")
-        && let Some(e) = diagnostics(v)
-    {
-        return vec![e];
-    }
-    if typ == "attachment"
-        && let Some(e) = queued_prompt(v)
-    {
-        return vec![e];
-    }
-    // Claude compaction boundaries: tests/fixtures/usage-claude.jsonl.
-    if typ == "system" && v["subtype"] == "compact_boundary" {
-        let metadata = &v["compactMetadata"];
-        let mut e = Event::context(v);
-        e.compaction = Some(Compaction {
-            trigger: match metadata["trigger"].as_str() {
-                Some("auto") => "auto",
-                Some("manual") => "manual",
-                _ => "unknown",
-            },
-            pre_tokens: metadata["preTokens"].as_i64(),
-            post_tokens: metadata["postTokens"].as_i64(),
-            summary: None,
-            request_id: None,
-        });
-        return vec![e];
-    }
-    // An attempt Claude Code retries: tests/fixtures/usage-claude.jsonl.
-    if typ == "system" && v["subtype"] == "api_error" {
-        let mut e = Event::context(v);
-        e.error = Some(RequestError {
-            source: "api_error",
-            status: v.pointer("/error/status").and_then(Value::as_i64),
-            code: v
-                .pointer("/error/cause/code")
-                .and_then(Value::as_str)
-                .map(Label::new),
-            retry_attempt: v["retryAttempt"].as_i64(),
-            route: id_route(v.pointer("/error/requestId"), "error.requestId"),
-        });
-        return vec![e];
-    }
-    if !matches!(typ, "user" | "assistant") {
-        return Vec::new();
-    }
-    let m = &v["message"];
-    // Claude model fields and synthetic errors: tests/fixtures/claude.jsonl.
-    let model = label(m, "model");
-    if let Some(model) = model.as_ref().filter(|m| &***m != "<synthetic>") {
-        s.model = Some(model.clone());
-        s.model_source = "message.model".into();
-    }
-    let content = &m["content"];
-    let mut events = Vec::new();
-    // Claude fragments, empty replies, and compaction: tests/fixtures/structure.jsonl.
-    let summary = v.get("isCompactSummary").and_then(Value::as_bool) == Some(true);
-    if summary {
-        return Vec::new();
-    }
-    let only_results = content
-        .as_array()
-        .is_some_and(|a| !a.is_empty() && a.iter().all(|b| b["type"] == "tool_result"));
-    if typ == "assistant" || !only_results {
-        events.push(message(v, typ, model.as_ref()));
-    }
-    if let Some(blocks) = content.as_array() {
-        for b in blocks {
-            let bt = b["type"].as_str().unwrap_or("");
-            let mut e = match bt {
-                "tool_use" | "server_tool_use" => tool_use(b, bt),
-                "tool_result" | "advisor_tool_result" => tool_result(v, b, bt),
-                _ => continue,
-            };
-            e.native_id = e.call_id.clone();
-            e.model = model.clone();
-            e.ts = timestamp(v);
-            events.push(e);
+pub const VERSION: i64 = 1;
+
+pub const CLAUDE: Adapter = Adapter {
+    name: "claude",
+    version: VERSION,
+    roots: &[".claude/projects"],
+    not_session: workflow_journal,
+    record: crate::normalize::record_without_opaque_blocks,
+    reader: super::reader::<Memory>,
+    shells: &[
+        ("Bash", CommandField::Line("command")),
+        ("bash", CommandField::Line("command")),
+    ],
+    links: &[],
+};
+
+pub const WORDING: Wording = Wording {
+    blocked: None,
+    line: |line, _| {
+        (line
+            .strip_prefix("Error: ")
+            .unwrap_or(line)
+            .starts_with("Permission to use ")
+            && line.contains("denied"))
+        .then_some("native_denial")
+    },
+};
+
+/// Claude Code writes a workflow run's journal of agent starts and results
+/// beside its agents' transcripts; it is not a session. Rule: docs/formats.md
+/// `claude_workflow_journal`.
+fn workflow_journal(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == "journal.jsonl")
+        && path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == "workflows")
+}
+
+/// A Claude Code record states by itself what it says.
+#[derive(Default, Serialize, Deserialize)]
+struct Memory;
+
+impl Records for Memory {
+    fn parse(&mut self, v: &Value, s: &mut State) -> Vec<Event> {
+        identify(v, s);
+        let typ = v.get("type").and_then(Value::as_str).unwrap_or("");
+        // Claude diagnostic attachments: tests/fixtures/output-prefix.json.
+        if typ == "attachment"
+            && v.pointer("/attachment/type").and_then(Value::as_str) == Some("diagnostics")
+            && let Some(e) = diagnostics(v)
+        {
+            return vec![e];
         }
+        if typ == "attachment"
+            && let Some(e) = queued_prompt(v)
+        {
+            return vec![e];
+        }
+        // Claude compaction boundaries: tests/fixtures/usage-claude.jsonl.
+        if typ == "system" && v["subtype"] == "compact_boundary" {
+            let metadata = &v["compactMetadata"];
+            let mut e = Event::context(v);
+            e.compaction = Some(Compaction {
+                trigger: match metadata["trigger"].as_str() {
+                    Some("auto") => "auto",
+                    Some("manual") => "manual",
+                    _ => "unknown",
+                },
+                pre_tokens: metadata["preTokens"].as_i64(),
+                post_tokens: metadata["postTokens"].as_i64(),
+                summary: None,
+                request_id: None,
+            });
+            return vec![e];
+        }
+        // An attempt Claude Code retries: tests/fixtures/usage-claude.jsonl.
+        if typ == "system" && v["subtype"] == "api_error" {
+            let mut e = Event::context(v);
+            e.error = Some(RequestError {
+                source: "api_error",
+                status: v.pointer("/error/status").and_then(Value::as_i64),
+                code: v
+                    .pointer("/error/cause/code")
+                    .and_then(Value::as_str)
+                    .map(Label::new),
+                retry_attempt: v["retryAttempt"].as_i64(),
+                route: id_route(v.pointer("/error/requestId"), "error.requestId"),
+            });
+            return vec![e];
+        }
+        if !matches!(typ, "user" | "assistant") {
+            return Vec::new();
+        }
+        let m = &v["message"];
+        // Claude model fields and synthetic errors: tests/fixtures/claude.jsonl.
+        let model = label(m, "model");
+        if let Some(model) = model.as_ref().filter(|m| &***m != "<synthetic>") {
+            s.model = Some(model.clone());
+            s.model_source = "message.model".into();
+        }
+        let content = &m["content"];
+        let mut events = Vec::new();
+        // Claude fragments, empty replies, and compaction: tests/fixtures/structure.jsonl.
+        let summary = v.get("isCompactSummary").and_then(Value::as_bool) == Some(true);
+        if summary {
+            return Vec::new();
+        }
+        let only_results = content
+            .as_array()
+            .is_some_and(|a| !a.is_empty() && a.iter().all(|b| b["type"] == "tool_result"));
+        if typ == "assistant" || !only_results {
+            events.push(message(v, typ, model.as_ref()));
+        }
+        if let Some(blocks) = content.as_array() {
+            for b in blocks {
+                let bt = b["type"].as_str().unwrap_or("");
+                let mut e = match bt {
+                    "tool_use" | "server_tool_use" => tool_use(b, bt),
+                    "tool_result" | "advisor_tool_result" => tool_result(v, b, bt),
+                    _ => continue,
+                };
+                e.native_id = e.call_id.clone();
+                e.model = model.clone();
+                e.ts = timestamp(v);
+                events.push(e);
+            }
+        }
+        events
     }
-    events
 }
 
 fn identify(v: &Value, s: &mut State) {
@@ -274,7 +324,7 @@ fn tool_use(b: &Value, bt: &str) -> Event {
     e.tool = label(b, "name");
     e.call_id = native_id(b, "id");
     let args = arguments(&b["input"]);
-    e.command = e.tool.as_deref().and_then(|t| shell(t, &args));
+    e.command = e.tool.as_deref().and_then(|t| CLAUDE.command(t, &args));
     e.text = Some(Redacted::new(&args.to_string()));
     e
 }
@@ -291,7 +341,7 @@ fn tool_result(v: &Value, b: &Value, bt: &str) -> Event {
     if e.ok.is_some() {
         e.ok_source = "flag";
     }
-    crate::outcomes::classify(&mut e, &b["content"], Agent::Claude);
+    crate::outcomes::flagged_result(&mut e, &b["content"], &WORDING);
     crate::normalize::output_prefix(&mut e, &b["content"]);
     tool_denial(&mut e, v);
     // Rule: docs/formats.md `claude_flag`.

@@ -1,9 +1,10 @@
 use crate::common::indexed_files;
 use rusqlite::types::Value;
+use sessidx::adapters::{CLAUDE, CODEX, PI};
+use sessidx::discovery::RootKind;
 use sessidx::{
     counting::{self, By, Metric},
     discovery::Root,
-    model::Agent,
     query::Filters,
     store::Store,
 };
@@ -34,7 +35,7 @@ fn rows(store: &Store, sql: &str) -> Vec<String> {
 
 fn claude() -> (tempfile::TempDir, Store, Vec<sessidx::discovery::Root>) {
     indexed_files(
-        Agent::Claude,
+        &CLAUDE,
         &[(
             "usage-claude",
             include_str!("../fixtures/usage-claude.jsonl"),
@@ -92,7 +93,7 @@ fn claude_requests_take_their_final_record_and_list_passes() {
 #[test]
 fn codex_requests_come_from_records_or_moved_totals() {
     let (_dir, store, _) = indexed_files(
-        Agent::Codex,
+        &CODEX,
         &[("usage-codex", include_str!("../fixtures/usage-codex.jsonl"))],
     );
     // Moved running totals before the first record, then one request per
@@ -117,7 +118,7 @@ fn codex_requests_come_from_records_or_moved_totals() {
     // compaction embeds, and its next moved total is still a request; a
     // header copied later names another rollout's provider.
     let (_dir, store, _) = indexed_files(
-        Agent::Codex,
+        &CODEX,
         &[(
             "usage-continued",
             concat!(
@@ -150,7 +151,7 @@ fn codex_requests_come_from_records_or_moved_totals() {
 #[test]
 fn pi_entries_are_requests_and_cache_warm_is_not() {
     let (_dir, store, _) = indexed_files(
-        Agent::Pi,
+        &PI,
         &[("usage-pi", include_str!("../fixtures/usage-pi.jsonl"))],
     );
     // Errored and aborted attempts record zeros; reasoning above output is
@@ -186,7 +187,7 @@ fn compactions_count_once_with_their_trigger_and_sizes() {
         })
         .collect();
     let (_dir, store, _) = indexed_files(
-        Agent::Claude,
+        &CLAUDE,
         &[("usage-claude", claude), ("usage-resumed", &copied)],
     );
     assert_eq!(
@@ -202,7 +203,7 @@ fn compactions_count_once_with_their_trigger_and_sizes() {
     let codex = include_str!("../fixtures/usage-codex.jsonl");
     let window = codex.lines().find(|l| l.contains("window-1")).unwrap();
     let (_dir, store, _) = indexed_files(
-        Agent::Codex,
+        &CODEX,
         &[
             ("usage-codex", codex),
             (
@@ -230,7 +231,7 @@ fn compactions_count_once_with_their_trigger_and_sizes() {
         ]
     );
     let (_dir, store, _) = indexed_files(
-        Agent::Pi,
+        &PI,
         &[("usage-pi", include_str!("../fixtures/usage-pi.jsonl"))],
     );
     assert_eq!(
@@ -248,20 +249,16 @@ fn usage_counts_equal_the_public_views() {
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
     let roots: Vec<Root> = [
         (
-            Agent::Claude,
+            &CLAUDE,
             "usage-claude",
             include_str!("../fixtures/usage-claude.jsonl"),
         ),
         (
-            Agent::Codex,
+            &CODEX,
             "usage-codex",
             include_str!("../fixtures/usage-codex.jsonl"),
         ),
-        (
-            Agent::Pi,
-            "usage-pi",
-            include_str!("../fixtures/usage-pi.jsonl"),
-        ),
+        (&PI, "usage-pi", include_str!("../fixtures/usage-pi.jsonl")),
     ]
     .into_iter()
     .map(|(agent, name, content)| {
@@ -269,7 +266,7 @@ fn usage_counts_equal_the_public_views() {
         std::fs::create_dir(&path).unwrap();
         std::fs::write(path.join(format!("{name}.jsonl")), content).unwrap();
         Root {
-            source: agent.into(),
+            source: RootKind::Agent(agent),
             path,
         }
     })
@@ -356,7 +353,7 @@ fn usage_counts_equal_the_public_views() {
 #[test]
 fn usage_count_work_follows_its_records() {
     let (_dir, mut store, _) = indexed_files(
-        Agent::Claude,
+        &CLAUDE,
         &[
             (
                 "usage-claude",
@@ -430,7 +427,7 @@ fn request_errors_are_the_records_that_state_a_failure() {
         )
         + "\n";
     let (_dir, store, _) = indexed_files(
-        Agent::Claude,
+        &CLAUDE,
         &[("usage-claude", claude), ("usage-resumed", &copied)],
     );
     // Attempts Claude Code retries and the failure it reports, under the
@@ -448,7 +445,7 @@ fn request_errors_are_the_records_that_state_a_failure() {
         ]
     );
     let (_dir, store, _) = indexed_files(
-        Agent::Pi,
+        &PI,
         &[("usage-pi", include_str!("../fixtures/usage-pi.jsonl"))],
     );
     // An entry that ended in an error, not one the user aborted; both

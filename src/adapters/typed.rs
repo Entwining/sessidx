@@ -3,6 +3,8 @@
 
 use crate::redaction::Label;
 
+pub const VERSION: i64 = 1;
+
 pub struct TypedCommand {
     pub day: String,
     pub command: Option<Label>,

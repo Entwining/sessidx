@@ -1,10 +1,8 @@
 use crate::common::indexed;
 use rusqlite::OptionalExtension;
-use sessidx::{
-    discovery::Root,
-    model::{Agent, Source},
-    store::Store,
-};
+use sessidx::adapters::{CLAUDE, CODEX, PI};
+use sessidx::discovery::RootKind;
+use sessidx::{discovery::Root, store::Store};
 use std::{
     fs,
     path::Path,
@@ -234,15 +232,15 @@ fn derived_columns_equal_their_definitions_after_every_commit() {
     );
     let roots = [
         Root {
-            source: Source::Claude,
+            source: RootKind::Agent(&CLAUDE),
             path: claude.clone(),
         },
         Root {
-            source: Source::Codex,
+            source: RootKind::Agent(&CODEX),
             path: codex.clone(),
         },
         Root {
-            source: Source::Pi,
+            source: RootKind::Agent(&PI),
             path: pi.clone(),
         },
     ];
@@ -454,7 +452,7 @@ fn deriving_a_new_file_reads_only_the_keys_it_touches() {
         &[ORIG_CALL, ORIG_FAILURE, PARTIAL_REQUEST],
     );
     let roots = [Root {
-        source: Source::Claude,
+        source: RootKind::Agent(&CLAUDE),
         path: root.clone(),
     }];
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
@@ -585,7 +583,7 @@ fn appended_rows_enter_the_rollups_once() {
         ],
     );
     let roots = [Root {
-        source: Source::Claude,
+        source: RootKind::Agent(&CLAUDE),
         path: root.clone(),
     }];
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
@@ -657,7 +655,7 @@ fn appended_rows_enter_the_rollups_once() {
 
 #[test]
 fn a_tool_result_joins_its_call_through_the_events_view_by_primary_key() {
-    let (_dir, store, _) = indexed(Agent::Codex, include_str!("../fixtures/codex.jsonl"));
+    let (_dir, store, _) = indexed(&CODEX, include_str!("../fixtures/codex.jsonl"));
     let join = "SELECT r.call_id, c.kind, c.call_id FROM events r JOIN events c ON c.id=r.call_event_id WHERE r.kind='tool_result'";
     let pairs: Vec<(String, String, String)> = store
         .db
@@ -701,7 +699,7 @@ fn a_tool_result_joins_its_call_through_the_events_view_by_primary_key() {
 
 #[test]
 fn call_event_id_and_sessidx_indexes_serve_joins_and_in_flight_lookup() {
-    let (_dir, store, _) = indexed(Agent::Claude, include_str!("../fixtures/claude.jsonl"));
+    let (_dir, store, _) = indexed(&CLAUDE, include_str!("../fixtures/claude.jsonl"));
     let call_id: i64 = store
         .db
         .query_row(
@@ -797,7 +795,7 @@ fn call_event_id_and_sessidx_indexes_serve_joins_and_in_flight_lookup() {
     .to_string()
         + "\n";
     let (_dir2, mut store2, _) = crate::common::indexed_files(
-        Agent::Claude,
+        &CLAUDE,
         &[("unfinished", &unfinished), ("ordinary", &ordinary)],
     );
     let found = sessidx::query::search(

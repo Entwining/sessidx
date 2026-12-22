@@ -1,9 +1,7 @@
 use crate::common::{body, indexed, search_hits, stored, truncated};
-use clap::ValueEnum;
-use sessidx::{
-    model::Agent,
-    query::{self, Filters},
-};
+use crate::common::{parse_one, transcript};
+use sessidx::adapters::CLAUDE;
+use sessidx::query::{self, Filters};
 use std::time::Duration;
 
 #[test]
@@ -13,12 +11,12 @@ fn tool_output_prefix_is_bounded_and_raw_tail_remains_reachable() {
     let prefix = format!("outputneedle {}", "x".repeat(2047 - "outputneedle ".len()));
     let text = format!("{prefix}太tailoutside");
     for f in fixture.as_array().unwrap().iter().take(3) {
-        let h = Agent::from_str(f["agent"].as_str().unwrap(), false).unwrap();
+        let h = sessidx::adapters::named(f["agent"].as_str().unwrap()).unwrap();
         let mut record = f["record"].clone();
-        let field = match h {
-            Agent::Claude => "/message/content/0/content",
-            Agent::Codex => "/payload/output/0/text",
-            Agent::Pi => "/message/content/0/text",
+        let field = match h.name {
+            "claude" => "/message/content/0/content",
+            "codex" => "/payload/output/0/text",
+            _ => "/message/content/0/text",
         };
         *record.pointer_mut(field).unwrap() = serde_json::json!(text);
         let (_dir, mut store, _) = indexed(h, &(record.to_string() + "\n"));
@@ -53,10 +51,10 @@ fn tool_output_prefix_is_bounded_and_raw_tail_remains_reachable() {
         assert!(!c.incomplete && !truncated(&shown[0]));
         assert!(body(&shown[0]).contains("tailoutside"));
     }
-    let mut s = sessidx::model::State::default();
+    let mut s = transcript(&CLAUDE);
     let mut record = fixture[0]["record"].clone();
     record["message"]["content"][0]["content"] = serde_json::json!("key=a ".repeat(341));
-    let event = sessidx::adapters::parse(Agent::Claude, &record, &mut s).remove(0);
+    let event = s.parse(&record).remove(0);
     assert!(event.text.as_ref().unwrap().len() <= 2048);
     assert!(event.text_truncated);
     record["message"]["content"][0]["content"] = serde_json::json!([
@@ -64,7 +62,7 @@ fn tool_output_prefix_is_bounded_and_raw_tail_remains_reachable() {
         {"type":"text","text":""},
         {"type":"text","text":"second"}
     ]);
-    let event = sessidx::adapters::parse(Agent::Claude, &record, &mut s).remove(0);
+    let event = s.parse(&record).remove(0);
     assert_eq!(event.text.as_deref(), Some("first\nsecond"));
     assert!(!event.text_truncated);
 }
@@ -74,7 +72,7 @@ fn diagnostic_attachments_are_tool_outputs_without_creating_results() {
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("../fixtures/output-prefix.json")).unwrap();
     let data = format!("{}\n{}\n", fixture[3]["record"], fixture[4]["record"]);
-    let (_dir, mut store, _) = indexed(Agent::Claude, &data);
+    let (_dir, mut store, _) = indexed(&CLAUDE, &data);
     let hits = search_hits(&mut store.db, "diagnosticneedle", &Filters::default(), 20).unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(
@@ -135,8 +133,7 @@ fn a_value_cut_by_the_prefix_limit_leaves_no_fragment() {
         let mut record = fixture[0]["record"].clone();
         record["message"]["content"][0]["content"] =
             serde_json::json!(format!("{pad} {head}{canary}\"}}"));
-        let event =
-            sessidx::adapters::parse(Agent::Claude, &record, &mut Default::default()).remove(0);
+        let event = parse_one(&CLAUDE, &record).remove(0);
         let text = event.text.unwrap();
         assert!(event.text_truncated);
         assert!(text.starts_with(&pad), "{into}");
@@ -155,7 +152,7 @@ fn a_value_cut_by_the_prefix_limit_leaves_no_fragment() {
 
 #[test]
 fn a_fully_withheld_prefix_is_still_truncated() {
-    let (_dir, store, _) = indexed(Agent::Claude, &crate::common::withheld_output());
+    let (_dir, store, _) = indexed(&CLAUDE, &crate::common::withheld_output());
     let (text,cut,docs,path): (String,bool,i64,String) = store.db.query_row(
         "SELECT text,text_truncated,(SELECT count(*) FROM fts),path FROM events WHERE kind='tool_result'",[],
         |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))

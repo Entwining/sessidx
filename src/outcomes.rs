@@ -1,5 +1,5 @@
 use crate::{
-    model::{Agent, Denial, Event},
+    model::{Denial, Event},
     normalize::text,
 };
 use regex::Regex;
@@ -21,11 +21,24 @@ static MARKER: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("static regex is valid")
 });
-pub fn classify(e: &mut Event, output: &Value, agent: Agent) {
-    if agent != Agent::Codex {
-        flag_denials(output, agent, e, &mut true);
-        return;
-    }
+/// What one agent words its own way in a failed result that it flags.
+pub struct Wording {
+    /// A whole leading block that says only that the call was blocked.
+    pub blocked: Option<&'static str>,
+    /// The channel that the first line of a block names where no shared
+    /// wording does, told whether the block leads the output.
+    pub line: fn(&str, bool) -> Option<&'static str>,
+}
+
+/// Reads the denials that the output of a result words, for a record that
+/// carries its own error flag.
+pub fn flagged_result(e: &mut Event, output: &Value, wording: &Wording) {
+    flag_blocks(output, wording, e, &mut true);
+}
+
+/// Reads the outcome and denials of a result that only its output states:
+/// script summaries, shell and MCP transports, and rejections.
+pub fn script_result(e: &mut Event, output: &Value) {
     let mut texts = Vec::new();
     structured(output, &mut texts, e, 0);
     let mut codes = Vec::new();
@@ -41,7 +54,7 @@ pub fn classify(e: &mut Event, output: &Value, agent: Agent) {
         {
             failed = true;
         }
-        denials(s, agent, e, true);
+        script_denials(s, e);
     }
     failed |= !e.denials.is_empty() || codes.iter().any(|n| *n != 0);
     // Mixed shell/MCP outcomes: tests/fixtures/outcomes.jsonl.
@@ -628,7 +641,7 @@ pub fn reason_id(s: &str) -> (&'static str, &'static str) {
         .map_or(("unknown", "unknown"), |(_, class, id, _)| (class, id))
 }
 
-fn starts_with_guard_reason(line: &str) -> bool {
+pub(crate) fn starts_with_guard_reason(line: &str) -> bool {
     let reason = line.strip_prefix("Blocked: ").unwrap_or(line);
     GUARD_REASONS
         .iter()
@@ -670,46 +683,47 @@ fn leading_marker(text: &str) -> Option<(&'static str, Marker)> {
     parse_marker(slot).map(|m| ("hook", m))
 }
 
-fn flag_denials(v: &Value, agent: Agent, e: &mut Event, leading: &mut bool) {
+fn flag_blocks(v: &Value, wording: &Wording, e: &mut Event, leading: &mut bool) {
     match v {
         Value::String(s) => {
-            denials(s, agent, e, *leading);
+            flag_denials(s, wording, e, *leading);
             if !s.trim().is_empty() {
                 *leading = false;
             }
         }
         Value::Array(a) => {
             for v in a {
-                flag_denials(v, agent, e, leading);
+                flag_blocks(v, wording, e, leading);
             }
         }
         Value::Object(m) => {
             if let Some(v) = m.get("text").or_else(|| m.get("content")) {
-                flag_denials(v, agent, e, leading);
+                flag_blocks(v, wording, e, leading);
             }
         }
         _ => {}
     }
 }
 
-fn denials(s: &str, agent: Agent, e: &mut Event, leading: bool) {
-    // Native success and hook-check errors: tests/fixtures/hook-check.jsonl.
-    if agent != Agent::Codex && e.ok == Some(true) {
+/// The denial a script error carries from a hook.
+fn script_denials(s: &str, e: &mut Event) {
+    let Some(payload) = s.trim_start().strip_prefix("Script error:") else {
         return;
-    }
-    if agent == Agent::Codex {
-        let Some(payload) = s.trim_start().strip_prefix("Script error:") else {
-            return;
-        };
-        if payload
-            .trim_start()
-            .starts_with("Command blocked by PreToolUse hook:")
-        {
-            let denial = codex_hook_denial("hook", payload.trim_start());
-            if !e.denials.contains(&denial) {
-                e.denials.push(denial);
-            }
+    };
+    if payload
+        .trim_start()
+        .starts_with("Command blocked by PreToolUse hook:")
+    {
+        let denial = codex_hook_denial("hook", payload.trim_start());
+        if !e.denials.contains(&denial) {
+            e.denials.push(denial);
         }
+    }
+}
+
+fn flag_denials(s: &str, wording: &Wording, e: &mut Event, leading: bool) {
+    // Native success and hook-check errors: tests/fixtures/hook-check.jsonl.
+    if e.ok == Some(true) {
         return;
     }
     // A marker replaces the frozen sentences for its block. Rules:
@@ -718,7 +732,7 @@ fn denials(s: &str, agent: Agent, e: &mut Event, leading: bool) {
         if let Some((source, marker)) = leading_marker(s.trim_start()) {
             e.denials.push(Denial::from_marker(source, marker));
             return;
-        } else if agent == Agent::Pi && s.trim() == "Tool execution was blocked" {
+        } else if Some(s.trim()) == wording.blocked {
             e.denials.push(Denial::channel("hook"));
         }
     }
@@ -733,24 +747,8 @@ fn denials(s: &str, agent: Agent, e: &mut Event, leading: bool) {
             && (line.starts_with("DENIED:") || line.starts_with("Blocked by agent-guard:"))
         {
             Some("guard")
-        } else if agent == Agent::Claude
-            && e.ok == Some(false)
-            && s.trim_start().starts_with(line)
-            && line
-                .strip_prefix("Error: ")
-                .unwrap_or(line)
-                .starts_with("Permission to use ")
-            && line.contains("denied")
-        {
-            Some("native_denial")
-        } else if agent == Agent::Pi
-            && leading
-            && e.ok == Some(false)
-            && s.trim_start().starts_with(line)
-            && starts_with_guard_reason(line)
-            && !line.contains("\"")
-        {
-            Some("guard")
+        } else if e.ok == Some(false) && s.trim_start().starts_with(line) {
+            (wording.line)(line, leading)
         } else {
             None
         };

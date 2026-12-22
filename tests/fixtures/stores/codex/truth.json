@@ -1,0 +1,253 @@
+{
+ "agent": "codex",
+ "sessions": [
+  {
+   "label": "acp",
+   "id": "01a29d00-8d55-7130-9a55-8231525dab4c",
+   "how": "ACP session/new through codex adapter",
+   "cwd": "/Users/dev/demo",
+   "parent": null,
+   "kind": "main",
+   "events": [
+    {
+     "text": "Check the kumquat pantry list.",
+     "by": "person"
+    },
+    {
+     "text": "Invented project note: the pantry is on the left.",
+     "by": "program"
+    },
+    {
+     "text": "Invented hook reminder: count the figs twice.",
+     "by": "program",
+     "note": "injected by a UserPromptSubmit hook; developer role; text replaced"
+    },
+    {
+     "request": {
+      "model": "gpt-5.5",
+      "status": 200,
+      "failed": false,
+      "usage": {
+       "inp": 1086,
+       "cached": 200,
+       "write": 30,
+       "out": 136,
+       "reason": 7
+      }
+     }
+    },
+    {
+     "text": "Listing the pantry.",
+     "by": "agent"
+    },
+    {
+     "tool": "exec_command",
+     "command": "printf 'kumquat\\nfig\\n'",
+     "outcome": "succeeded",
+     "exit": 0
+    },
+    {
+     "request": {
+      "model": "gpt-5.5",
+      "status": 200,
+      "failed": false,
+      "usage": {
+       "inp": 1088,
+       "cached": 200,
+       "write": 30,
+       "out": 138,
+       "reason": 7
+      }
+     }
+    },
+    {
+     "text": "Two things at once.",
+     "by": "agent"
+    },
+    {
+     "tool": "exec_command",
+     "command": "echo missing-jar >&2; exit 3",
+     "outcome": "failed",
+     "exit": 3
+    },
+    {
+     "tool": "exec_command",
+     "command": "cat note.txt",
+     "outcome": "succeeded",
+     "exit": 0
+    },
+    {
+     "request": {
+      "model": "gpt-5.5",
+      "status": 200,
+      "failed": false,
+      "usage": {
+       "inp": 1089,
+       "cached": 200,
+       "write": 30,
+       "out": 139,
+       "reason": 7
+      }
+     }
+    },
+    {
+     "text": "Updating the count.",
+     "by": "agent"
+    },
+    {
+     "tool": "exec_command",
+     "command": "sed -i '' 's/3/4/' note.txt",
+     "outcome": "succeeded",
+     "exit": 0
+    },
+    {
+     "request": {
+      "model": "gpt-5.5",
+      "status": 200,
+      "failed": false,
+      "usage": {
+       "inp": 1090,
+       "cached": 200,
+       "write": 30,
+       "out": 140,
+       "reason": 7
+      }
+     }
+    },
+    {
+     "text": "Pantry checked; one command exited 3.",
+     "by": "agent"
+    },
+    {
+     "text": "Empty the obsidian drawer.",
+     "by": "person"
+    },
+    {
+     "text": "Invented hook reminder: count the figs twice.",
+     "by": "program",
+     "note": "injected by a UserPromptSubmit hook; developer role; text replaced"
+    },
+    {
+     "request": {
+      "model": "gpt-5.5",
+      "status": 200,
+      "failed": false,
+      "usage": {
+       "inp": 1091,
+       "cached": 200,
+       "write": 30,
+       "out": 141,
+       "reason": 7
+      }
+     }
+    },
+    {
+     "text": "Clearing the drawer.",
+     "by": "agent"
+    },
+    {
+     "tool": "exec_command",
+     "command": "rm -r obsidian-drawer",
+     "outcome": "declined",
+     "by": "auto reviewer"
+    },
+    {
+     "request": {
+      "model": "gpt-5.5",
+      "status": 200,
+      "failed": false,
+      "usage": {
+       "inp": 1093,
+       "cached": 200,
+       "write": 30,
+       "out": 143,
+       "reason": 7
+      }
+     }
+    },
+    {
+     "text": "Understood, the drawer stays.",
+     "by": "agent"
+    },
+    {
+     "text": "Start the tamarind timer.",
+     "by": "person"
+    },
+    {
+     "text": "Invented hook reminder: count the figs twice.",
+     "by": "program",
+     "note": "injected by a UserPromptSubmit hook; developer role; text replaced"
+    },
+    {
+     "request": {
+      "model": "gpt-5.5",
+      "status": 200,
+      "failed": false,
+      "usage": {
+       "inp": 1094,
+       "cached": 200,
+       "write": 30,
+       "out": 144,
+       "reason": 7
+      }
+     }
+    },
+    {
+     "text": "Starting the timer.",
+     "by": "agent"
+    },
+    {
+     "tool": "exec_command",
+     "command": "echo timer-on; echo x > cut-started.txt; sleep 45; echo never",
+     "outcome": "no result",
+     "note": "process group killed while it ran"
+    }
+   ]
+  },
+  {
+   "label": "reviewer",
+   "id": "01a29d00-8eb9-74f1-b904-a59d688702ba",
+   "how": "started by Codex to review the escalated command",
+   "cwd": "/Users/dev/demo",
+   "parent": "01a29d00-8d55-7130-9a55-8231525dab4c",
+   "kind": "subagent",
+   "events": [
+    {
+     "request": {
+      "model": "gpt-5.5",
+      "status": 200,
+      "failed": false,
+      "usage": {
+       "inp": 1092,
+       "cached": 200,
+       "write": 30,
+       "out": 142,
+       "reason": 7
+      }
+     }
+    },
+    {
+     "text": "{\"risk_level\": \"high\", \"user_authorization\": \"low\", \"outcome\": \"deny\", \"rationale\": \"Invented refusal.\"}",
+     "by": "agent"
+    }
+   ]
+  }
+ ],
+ "side_requests": [
+  {
+   "model": "gpt-5.6-luna",
+   "status": 200,
+   "failed": false,
+   "usage": {
+    "inp": 1087,
+    "cached": 200,
+    "write": 30,
+    "out": 137,
+    "reason": 7
+   },
+   "in_store": false
+  }
+ ],
+ "compactions": [],
+ "turns_taken_back": []
+}

@@ -2,16 +2,16 @@
 //! docs/formats.md `sql_timeout_cause` and `sql_missing_column`.
 
 use crate::common::indexed_files;
+use sessidx::adapters::CODEX;
 use sessidx::{
     counting, join_views,
-    model::Agent,
     sql_timeout::{HISTORY, Work, causes},
     store::Store,
 };
 
 /// The join-view fixture's transcripts, whose plans have the shapes below.
 fn store() -> (tempfile::TempDir, Store) {
-    let (dir, store, _) = indexed_files(Agent::Codex, &[]);
+    let (dir, store, _) = indexed_files(&CODEX, &[]);
     store
         .db
         .execute_batch(include_str!("../fixtures/join-views.sql"))

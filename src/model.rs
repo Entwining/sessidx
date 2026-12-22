@@ -13,45 +13,6 @@ use crate::{
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
-#[serde(rename_all = "lowercase")]
-pub enum Agent {
-    Claude,
-    Codex,
-    Pi,
-}
-
-/// What a root holds: one agent's session logs, or the log of commands a
-/// person typed in an interactive shell. Rule: docs/formats.md `typed_commands`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum Source {
-    Claude,
-    Codex,
-    Pi,
-    Shell,
-}
-
-impl Source {
-    pub fn agent(self) -> Option<Agent> {
-        match self {
-            Self::Claude => Some(Agent::Claude),
-            Self::Codex => Some(Agent::Codex),
-            Self::Pi => Some(Agent::Pi),
-            Self::Shell => None,
-        }
-    }
-}
-
-impl From<Agent> for Source {
-    fn from(agent: Agent) -> Self {
-        match agent {
-            Agent::Claude => Self::Claude,
-            Agent::Codex => Self::Codex,
-            Agent::Pi => Self::Pi,
-        }
-    }
-}
-
 /// The command-line spelling of a value, which is also the text stored and reported for it.
 pub fn name(value: impl ValueEnum) -> String {
     value
@@ -117,18 +78,6 @@ pub struct State {
     pub cwd: Label,
     pub model: Option<Label>,
     pub model_source: String,
-    /// Whether this Codex rollout has written a `token_usage_record`, and the
-    /// running total of its last `token_count`. Rule: docs/formats.md
-    /// `codex_token_count_request`.
-    pub codex_usage_records: bool,
-    pub codex_total_tokens: Option<i64>,
-    /// The provider this Codex rollout's own header names. Rule:
-    /// docs/formats.md `request_route`.
-    pub codex_provider: Option<Label>,
-    /// The latest Pi entry that called tools, whose record ID scopes the call
-    /// IDs of the results after it. Rule: docs/formats.md
-    /// `native_call_identity`.
-    pub pi_tool_record: Option<Digest>,
 }
 
 /// The tokens one model request or pass used, as its record states them.

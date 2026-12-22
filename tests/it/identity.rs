@@ -1,7 +1,8 @@
 use serde_json::json;
+use sessidx::adapters::{CLAUDE, CODEX, PI};
+use sessidx::discovery::RootKind;
 use sessidx::{
     discovery::Root,
-    model::{Agent, Source},
     query::{self, Filters},
     store::Store,
 };
@@ -87,11 +88,11 @@ fn transcript_identity_comes_from_its_own_header_not_copied_history() {
         dir.path(),
         &[
             Root {
-                source: Source::Codex,
+                source: RootKind::Agent(&CODEX),
                 path: codex,
             },
             Root {
-                source: Source::Claude,
+                source: RootKind::Agent(&CLAUDE),
                 path: claude,
             },
         ],
@@ -136,7 +137,7 @@ fn session_kind_comes_only_from_native_evidence() {
     let mut expected = Vec::new();
     for (agent, file, records, kind) in [
         (
-            Agent::Claude,
+            &CLAUDE,
             "sidechain-false.jsonl",
             vec![
                 json!({"type":"user","sessionId":"sidechain-false","isSidechain":false,"message":{"role":"user","content":"a"}}),
@@ -144,7 +145,7 @@ fn session_kind_comes_only_from_native_evidence() {
             "main",
         ),
         (
-            Agent::Claude,
+            &CLAUDE,
             "no-evidence.jsonl",
             vec![
                 json!({"type":"user","sessionId":"no-evidence","message":{"role":"user","content":"a"}}),
@@ -152,13 +153,13 @@ fn session_kind_comes_only_from_native_evidence() {
             "unknown",
         ),
         (
-            Agent::Codex,
+            &CODEX,
             "exec.jsonl",
             vec![json!({"type":"session_meta","payload":{"id":"e","source":"exec"}})],
             "main",
         ),
         (
-            Agent::Codex,
+            &CODEX,
             "review.jsonl",
             vec![
                 json!({"type":"session_meta","payload":{"id":"r","source":{"subagent":"review"}}}),
@@ -166,25 +167,25 @@ fn session_kind_comes_only_from_native_evidence() {
             "subagent",
         ),
         (
-            Agent::Codex,
+            &CODEX,
             "other-source.jsonl",
             vec![json!({"type":"session_meta","payload":{"id":"o","source":{"synthetic":"x"}}})],
             "unknown",
         ),
         (
-            Agent::Codex,
+            &CODEX,
             "no-source.jsonl",
             vec![json!({"type":"session_meta","payload":{"id":"n"}})],
             "unknown",
         ),
         (
-            Agent::Pi,
+            &PI,
             "pi.jsonl",
             vec![json!({"type":"session","version":3,"id":"p","cwd":"/synthetic"})],
             "main",
         ),
         (
-            Agent::Pi,
+            &PI,
             "pi-fork.jsonl",
             vec![
                 json!({"type":"session","version":3,"id":"f","cwd":"/synthetic","parentSession":"p"}),
@@ -195,7 +196,7 @@ fn session_kind_comes_only_from_native_evidence() {
         let root = dir.path().join(format!("{file}.root"));
         write(&root.join(file), &records);
         roots.push(Root {
-            source: agent.into(),
+            source: RootKind::Agent(agent),
             path: root,
         });
         expected.push((file, kind));
@@ -232,7 +233,7 @@ fn claude_workflow_journal_is_not_a_session() {
     let store = store(
         dir.path(),
         &[Root {
-            source: Source::Claude,
+            source: RootKind::Agent(&CLAUDE),
             path: claude,
         }],
     );
@@ -266,7 +267,7 @@ fn a_session_id_shared_by_transcripts_is_refused_with_their_paths() {
     let store = store(
         dir.path(),
         &[Root {
-            source: Source::Claude,
+            source: RootKind::Agent(&CLAUDE),
             path: claude,
         }],
     );

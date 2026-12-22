@@ -1,15 +1,14 @@
 use crate::common::{indexed, indexed_files};
+use sessidx::adapters::{CLAUDE, CODEX, PI, Transcript};
 use sessidx::{
-    adapters,
-    model::{Agent, EventKind, SessionKind, State, name},
+    model::{EventKind, SessionKind, State},
     store::Store,
 };
 use std::fs;
 
 #[test]
 fn native_message_fragments_empty_replies_summary_and_history_dedup() {
-    let (_dir, mut store, roots) =
-        indexed(Agent::Claude, include_str!("../fixtures/structure.jsonl"));
+    let (_dir, mut store, roots) = indexed(&CLAUDE, include_str!("../fixtures/structure.jsonl"));
     let scalar =
         |store: &Store, sql: &str| store.db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
     assert_eq!(
@@ -57,7 +56,7 @@ fn native_message_fragments_empty_replies_summary_and_history_dedup() {
 
 #[test]
 fn full_text_rows_hold_each_fragment_text_not_the_joined_message() {
-    let (_dir, store, _) = indexed(Agent::Claude, include_str!("../fixtures/fragments.jsonl"));
+    let (_dir, store, _) = indexed(&CLAUDE, include_str!("../fixtures/fragments.jsonl"));
     let rows = |sql: &str| {
         store
             .db
@@ -94,10 +93,8 @@ fn canonical_message_text_joins_its_fragments_in_the_kept_transcript() {
         "{fragments}{}\n",
         r#"{"type":"assistant","uuid":"r1","sessionId":"fragments","timestamp":"2026-10-01T00:00:08Z","message":{"id":"msg-thinking-first","role":"assistant","model":"claude-x","content":[{"type":"text","text":"copy only"}]}}"#
     );
-    let (_dir, store, _) = indexed_files(
-        Agent::Claude,
-        &[("fragments", fragments), ("resumed", &resumed)],
-    );
+    let (_dir, store, _) =
+        indexed_files(&CLAUDE, &[("fragments", fragments), ("resumed", &resumed)]);
     let rows = store
         .db
         .prepare("SELECT path, line_no, text FROM canonical_events WHERE (kind='message' AND role='assistant') OR kind='tool_result' ORDER BY line_no")
@@ -157,7 +154,7 @@ fn pi_empty_response_and_explicit_message_model_override() {
         serde_json::json!({"type":"message","id":"retry-attempt","message":{"role":"assistant","content":[{"type":"text","text":"retry"}]}}),
     ];
     let (_, store, _) = indexed(
-        Agent::Pi,
+        &PI,
         &(records
             .iter()
             .map(|v| v.to_string())
@@ -180,21 +177,24 @@ fn pi_empty_response_and_explicit_message_model_override() {
 fn attribution_native_denials_children_and_retry_negative_control() {
     let fixtures: serde_json::Value =
         serde_json::from_str(include_str!("../fixtures/attribution.json")).unwrap();
-    for h in [Agent::Claude, Agent::Codex, Agent::Pi] {
+    for h in [&CLAUDE, &CODEX, &PI] {
         // The indexer seeds a Claude transcript's identity from its file name.
-        let mut s = State {
-            session_id: sessidx::redaction::Label::new("delegated"),
-            ..State::default()
-        };
-        let es: Vec<_> = fixtures[name(h)]
+        let mut s = Transcript::new(
+            h,
+            State {
+                session_id: sessidx::redaction::Label::new("delegated"),
+                ..State::default()
+            },
+        );
+        let es: Vec<_> = fixtures[h.name]
             .as_array()
             .unwrap()
             .iter()
-            .flat_map(|v| adapters::parse(h, v, &mut s))
+            .flat_map(|v| s.parse(v))
             .collect();
-        if h == Agent::Claude {
-            assert_eq!(s.session_kind, SessionKind::Subagent);
-            assert_eq!(s.session_kind_source, "isSidechain");
+        if h == &CLAUDE {
+            assert_eq!(s.state.session_kind, SessionKind::Subagent);
+            assert_eq!(s.state.session_kind_source, "isSidechain");
             assert_eq!(
                 es.iter()
                     .flat_map(|e| &e.denials)
@@ -214,12 +214,12 @@ fn attribution_native_denials_children_and_retry_negative_control() {
                     .filter(|e| &*e.role == "user")
                     .all(|e| e.denials.is_empty())
             );
-        } else if h == Agent::Codex {
-            assert_eq!(&*s.session_id, "child-thread");
-            assert_eq!(s.parent_id.as_deref(), Some("parent-thread"));
+        } else if h == &CODEX {
+            assert_eq!(&*s.state.session_id, "child-thread");
+            assert_eq!(s.state.parent_id.as_deref(), Some("parent-thread"));
             assert_eq!(es.iter().filter(|e| &*e.role == "assistant").count(), 2);
         } else {
-            assert_eq!(s.parent_id.as_deref(), Some("pi-parent"));
+            assert_eq!(s.state.parent_id.as_deref(), Some("pi-parent"));
             assert_eq!(
                 es.iter()
                     .flat_map(|e| &e.denials)
@@ -238,7 +238,7 @@ fn attribution_native_denials_children_and_retry_negative_control() {
 #[test]
 fn native_copy_ownership_uses_origin_time_before_filename() {
     let (_dir, mut store, roots) = indexed_files(
-        Agent::Claude,
+        &CLAUDE,
         &[(
             "origin",
             "{\"type\":\"user\",\"uuid\":\"shared-native\",\"sessionId\":\"origin\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"same\"}}\n",
@@ -263,21 +263,21 @@ fn native_copy_ownership_uses_origin_time_before_filename() {
 fn inherited_models_change_retrospective_group_counts() {
     for (agent, content, model, kind, role) in [
         (
-            Agent::Claude,
+            &CLAUDE,
             include_str!("../fixtures/claude.jsonl"),
             "claude-sonnet",
             "message",
             "user",
         ),
         (
-            Agent::Codex,
+            &CODEX,
             include_str!("../fixtures/codex.jsonl"),
             "gpt-fixture",
             "tool_call",
             "assistant",
         ),
         (
-            Agent::Pi,
+            &PI,
             include_str!("../fixtures/pi.jsonl"),
             "pi-model",
             "tool_result",
@@ -307,7 +307,7 @@ fn a_copied_codex_call_counts_once_and_distinct_pi_calls_sharing_a_short_id_do_n
         )
     };
     let (_dir, codex, _) = indexed_files(
-        Agent::Codex,
+        &CODEX,
         &[
             ("rollout-a", &rollout("thread-a")),
             ("rollout-b", &rollout("thread-b")),
@@ -327,7 +327,7 @@ fn a_copied_codex_call_counts_once_and_distinct_pi_calls_sharing_a_short_id_do_n
         serde_json::json!({"type":"message","id":record,"message":{"role":"toolResult","toolCallId":"abc123","toolName":"bash","isError":failed,"content":[]}}).to_string() + "\n"
     };
     let (_dir, pi, _) = indexed_files(
-        Agent::Pi,
+        &PI,
         &[
             ("pi-a", &pi_calls("rec00001", &["ls"])),
             ("pi-b", &pi_calls("rec00002", &["pwd", "date"])),

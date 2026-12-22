@@ -1,8 +1,9 @@
 use crate::common::{body, indexed, indexed_files, search_hits, serial, sessidx, stored, stream};
+use sessidx::adapters::{CLAUDE, CODEX, PI};
+use sessidx::discovery::RootKind;
 use sessidx::{
     counting,
     discovery::Root,
-    model::{Agent, Source},
     query::{self, Filters},
 };
 use std::{
@@ -18,7 +19,7 @@ use std::{
 #[test]
 fn a_prompt_queued_by_a_person_is_a_user_message_found_by_search() {
     let (_dir, mut store, _) = indexed(
-        Agent::Claude,
+        &CLAUDE,
         &[
             r#"{"type":"queue-operation","operation":"enqueue","sessionId":"session","content":"queued alpha phrase"}"#,
             r#"{"type":"attachment","uuid":"att-1","sessionId":"session","attachment":{"type":"queued_command","prompt":"queued alpha phrase","commandMode":"prompt","origin":{"kind":"human"},"source_uuid":"src-1"}}"#,
@@ -62,7 +63,7 @@ fn a_prompt_queued_by_a_person_is_a_user_message_found_by_search() {
 
 #[test]
 fn transcript_path_access_is_indexed_and_counts_stay_per_transcript() {
-    let (_dir, mut store, _) = indexed_files(Agent::Codex, &[]);
+    let (_dir, mut store, _) = indexed_files(&CODEX, &[]);
     store
         .db
         .execute_batch(include_str!("../fixtures/session-paths.sql"))
@@ -190,7 +191,7 @@ fn transcript_path_access_is_indexed_and_counts_stay_per_transcript() {
 
 #[test]
 fn session_access_uses_indexes_and_grep_bounds_the_first_sqlite_step() {
-    let (_dir, mut store, roots) = indexed(Agent::Claude, include_str!("../fixtures/claude.jsonl"));
+    let (_dir, mut store, roots) = indexed(&CLAUDE, include_str!("../fixtures/claude.jsonl"));
     let filters = Filters {
         session: Some("session".into()),
         ..Filters::default()
@@ -294,7 +295,7 @@ fn session_access_uses_indexes_and_grep_bounds_the_first_sqlite_step() {
 
 #[test]
 fn search_work_follows_its_matches_not_the_history() {
-    let (_dir, mut store, _) = indexed(Agent::Claude, include_str!("../fixtures/claude.jsonl"));
+    let (_dir, mut store, _) = indexed(&CLAUDE, include_str!("../fixtures/claude.jsonl"));
     store.db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000000) INSERT INTO event_rows(file_id,line_no,byte_off,byte_len,ordinal,raw_hash,role,role_source,kind,kind_source,model_source,ok_source,line_role_first,canonical,call_ok_source) SELECT r.file_id,n.i+100,r.byte_off,r.byte_len,0,r.raw_hash,r.role,r.role_source,r.kind,r.kind_source,r.model_source,r.ok_source,1,1,CASE WHEN r.kind='tool_call' THEN 'none' END FROM n JOIN event_rows r ON r.id=1;").unwrap();
     // A scan of the 1,000,000 rows that cannot match exceeds the budget.
     let found = query::search(
@@ -311,7 +312,7 @@ fn search_work_follows_its_matches_not_the_history() {
 #[test]
 fn lookup_cjk_latin_filters_and_show_references() {
     let (_dir, mut store, _) = indexed_files(
-        Agent::Claude,
+        &CLAUDE,
         &[("claude-fixture", include_str!("../fixtures/claude.jsonl"))],
     );
     let filters = Filters::default();
@@ -345,7 +346,7 @@ fn lookup_cjk_latin_filters_and_show_references() {
             &mut store.db,
             "Latin",
             &Filters {
-                agent: vec![Agent::Pi],
+                agent: vec![&PI],
                 ..filters.clone()
             },
             20
@@ -373,7 +374,7 @@ fn lookup_cjk_latin_filters_and_show_references() {
     .unwrap();
     assert_eq!(shown.len(), 1);
     assert!(!coverage.incomplete);
-    let (_dir, store, _) = indexed(Agent::Codex, include_str!("../fixtures/codex.jsonl"));
+    let (_dir, store, _) = indexed(&CODEX, include_str!("../fixtures/codex.jsonl"));
     assert_eq!(
         query::show(&store.db, "codex://threads/codex-fixture", 3, 100, None)
             .unwrap()
@@ -385,7 +386,7 @@ fn lookup_cjk_latin_filters_and_show_references() {
 
 #[test]
 fn show_reuses_the_window_lookup_across_targets() {
-    let (_dir, store, roots) = indexed(Agent::Claude, include_str!("../fixtures/claude.jsonl"));
+    let (_dir, store, roots) = indexed(&CLAUDE, include_str!("../fixtures/claude.jsonl"));
     let path = roots[0].path.join("session.jsonl");
     for line in 1..=4 {
         let target = format!("{}:{line}", path.display());
@@ -400,7 +401,7 @@ fn show_reuses_the_window_lookup_across_targets() {
 
 #[test]
 fn scan_requires_filter_reads_only_selected_ranges_and_reports_changed_source() {
-    let (dir, mut store, _) = indexed(Agent::Codex, include_str!("../fixtures/codex.jsonl"));
+    let (dir, mut store, _) = indexed(&CODEX, include_str!("../fixtures/codex.jsonl"));
     assert!(
         query::scan(
             &mut store.db,
@@ -496,7 +497,7 @@ fn scan_requires_filter_reads_only_selected_ranges_and_reports_changed_source() 
 #[test]
 fn grep_and_show_return_each_line_once_per_role() {
     // Line 1's single tool_use block is indexed as an assistant message and a tool call.
-    let (_dir, mut store, _) = indexed(Agent::Claude, include_str!("../fixtures/claude.jsonl"));
+    let (_dir, mut store, _) = indexed(&CLAUDE, include_str!("../fixtures/claude.jsonl"));
     let lines = |hits: &[query::Hit]| {
         hits.iter()
             .map(|h| (h.line_no, h.role.clone()))
@@ -559,7 +560,7 @@ fn search_and_grep_pass_over_a_sessidx_call_until_its_result_is_indexed() {
     ]
     .concat();
     let (_dir, mut store, roots) = indexed_files(
-        Agent::Claude,
+        &CLAUDE,
         &[
             ("issuer", &issuer),
             ("target", &target),
@@ -736,7 +737,7 @@ fn search_shows_each_long_hit_text_around_its_matches() {
         .iter()
         .map(|(id, t)| (*id, t.as_str()))
         .collect();
-    let (_dir, mut store, _) = indexed_files(Agent::Claude, &transcripts);
+    let (_dir, mut store, _) = indexed_files(&CLAUDE, &transcripts);
     let budget = Duration::from_secs(2);
     let mut excerpt = |query: &str| {
         let started = std::time::Instant::now();
@@ -809,7 +810,7 @@ fn search_fails_rather_than_finish_its_excerpts_past_the_deadline() {
     let query = "a b c d e f g h i j k l m n o p";
     let text = format!("{query} ").repeat(60_000);
     let line = serde_json::json!({"type":"user","uuid":"dense","sessionId":"dense","timestamp":"2026-10-01T00:00:00Z","message":{"role":"user","content":text}}).to_string() + "\n";
-    let (_dir, mut store, _) = indexed_files(Agent::Claude, &[("dense", &line)]);
+    let (_dir, mut store, _) = indexed_files(&CLAUDE, &[("dense", &line)]);
     let budget = Duration::from_secs(2);
     let started = std::time::Instant::now();
     let result = query::search(&mut store.db, query, &Filters::default(), 20, budget);
@@ -835,7 +836,7 @@ fn search_excerpts_many_long_hits_without_stopping_early() {
         .iter()
         .map(|(id, t)| (id.as_str(), t.as_str()))
         .collect();
-    let (_dir, mut store, _) = indexed_files(Agent::Claude, &transcripts);
+    let (_dir, mut store, _) = indexed_files(&CLAUDE, &transcripts);
     let reads = Arc::new(AtomicUsize::new(0));
     let counter = reads.clone();
     store
@@ -876,7 +877,7 @@ fn ranked_search_pages_sessions_before_selecting_best_hits() {
     let data = (0..25)
         .map(|i| message("crowded", i, "2026-10-02T00:00:00Z", "groupneedle"))
         .collect::<String>();
-    let (dir, mut store, mut roots) = indexed_files(Agent::Claude, &[("crowded", &data)]);
+    let (dir, mut store, mut roots) = indexed_files(&CLAUDE, &[("crowded", &data)]);
     fs::write(
         roots[0].path.join("older.jsonl"),
         message("older", 0, "2026-10-01T00:00:00Z", "groupneedle"),
@@ -919,7 +920,7 @@ fn ranked_search_pages_sessions_before_selecting_best_hits() {
     let codex = dir.path().join("codex.jsonl");
     fs::write(&codex, "{\"type\":\"session_meta\",\"payload\":{\"id\":\"crowded\"}}\n{\"type\":\"response_item\",\"timestamp\":\"2026-10-02T00:00:00Z\",\"payload\":{\"type\":\"message\",\"id\":\"same-session-other-agent\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"groupneedle\"}]}}\n").unwrap();
     roots.push(Root {
-        source: Source::Codex,
+        source: RootKind::Agent(&CODEX),
         path: codex,
     });
     store.refresh(&roots, false, None).unwrap();
@@ -952,12 +953,12 @@ fn grep_reads_each_range_from_its_own_file() {
     }
     let mut store = sessidx::store::Store::open(&dir.path().join("index.db")).unwrap();
     let roots = [Root {
-        source: Source::Pi,
+        source: RootKind::Agent(&PI),
         path: root,
     }];
     store.refresh(&roots, false, None).unwrap();
     let filters = Filters {
-        agent: vec![Agent::Pi],
+        agent: vec![&PI],
         ..Filters::default()
     };
     let (hits, coverage) = query::scan(
@@ -999,7 +1000,7 @@ fn cwd_filter_selects_the_directory_and_children_but_not_a_prefix_sibling() {
     store
         .refresh(
             &[Root {
-                source: Source::Claude,
+                source: RootKind::Agent(&CLAUDE),
                 path: logs,
             }],
             false,
@@ -1039,7 +1040,7 @@ fn search_terms_are_literal_phrases_joined_with_and() {
     })
     .collect();
     let files: Vec<(&str, &str)> = data.iter().map(|(s, c)| (*s, c.as_str())).collect();
-    let (_dir, mut store, _) = indexed_files(Agent::Claude, &files);
+    let (_dir, mut store, _) = indexed_files(&CLAUDE, &files);
     let mut sessions = |q: &str| {
         let mut found: Vec<_> = query::search(
             &mut store.db,
@@ -1103,7 +1104,7 @@ fn sql_fts_query_matches_what_search_matches() {
     })
     .collect();
     let files: Vec<(&str, &str)> = data.iter().map(|(s, c)| (*s, c.as_str())).collect();
-    let (_dir, mut store, _) = indexed_files(Agent::Claude, &files);
+    let (_dir, mut store, _) = indexed_files(&CLAUDE, &files);
     let expression = counting::sql(
         &mut store.db,
         r#"SELECT fts_query('权限 "alpha beta" a"b') AS q"#,
@@ -1164,11 +1165,11 @@ fn grep_reads_only_the_selected_transcripts() {
         .refresh(
             &[
                 Root {
-                    source: Source::Claude,
+                    source: RootKind::Agent(&CLAUDE),
                     path: claude,
                 },
                 Root {
-                    source: Source::Codex,
+                    source: RootKind::Agent(&CODEX),
                     path: codex,
                 },
             ],
@@ -1182,7 +1183,7 @@ fn grep_reads_only_the_selected_transcripts() {
     // the selected transcript does not.
     for filters in [
         Filters {
-            agent: vec![Agent::Codex],
+            agent: vec![&CODEX],
             ..Filters::default()
         },
         Filters {
@@ -1205,7 +1206,7 @@ fn grep_reads_only_the_selected_transcripts() {
 
 #[test]
 fn search_stops_at_its_budget_with_a_recovery_instruction() {
-    let (_dir, mut store, _) = indexed(Agent::Claude, include_str!("../fixtures/claude.jsonl"));
+    let (_dir, mut store, _) = indexed(&CLAUDE, include_str!("../fixtures/claude.jsonl"));
     store.db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000) INSERT INTO fts(rowid,text) SELECT (SELECT max(id) FROM event_rows)+i,'busyword' FROM n;").unwrap();
     let interrupted = |db: &mut rusqlite::Connection| {
         let error = query::search(db, "busyword", &Filters::default(), 20, Duration::ZERO)
@@ -1261,7 +1262,7 @@ fn a_filtered_search_without_sessions_counts_what_its_filters_hid() {
     let running = serde_json::json!({"type":"assistant","uuid":"running","sessionId":"caller","cwd":"/x/caller","timestamp":"2026-10-03T00:00:00Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"running","name":"Bash","input":{"command":"sessidx search hintneedle --cwd /x/none"}}]}}).to_string()
         + "\n";
     let (_dir, store, roots) = indexed_files(
-        Agent::Claude,
+        &CLAUDE,
         &[
             // Two matches in one session, which counts once.
             (
@@ -1382,7 +1383,7 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
             ("b-deep", deep_line.as_str()),
         ],
     ] {
-        let (_dir, store, roots) = indexed_files(Agent::Claude, &files);
+        let (_dir, store, roots) = indexed_files(&CLAUDE, &files);
         let rows = stream(
             &sessidx(
                 &serial,
@@ -1416,7 +1417,7 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
         })
         .collect();
     {
-        let (_dir, mut store, roots) = indexed_files(Agent::Claude, &[("mid", &three_lines)]);
+        let (_dir, mut store, roots) = indexed_files(&CLAUDE, &[("mid", &three_lines)]);
         let path = roots[0].path.join("mid.jsonl");
         let backup = roots[0].path.join("mid.old");
         let replaced = Arc::new(AtomicBool::new(false));
@@ -1454,7 +1455,7 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
             &mut store.db,
             "midchange",
             &Filters {
-                agent: vec![Agent::Claude],
+                agent: vec![&CLAUDE],
                 ..Filters::default()
             },
             10,
@@ -1494,7 +1495,7 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
             }) as Box<dyn Fn(&std::path::Path) + Send + Sync>,
         ),
     ] {
-        let (_dir, store, roots) = indexed_files(Agent::Claude, &[(label, &three_lines)]);
+        let (_dir, store, roots) = indexed_files(&CLAUDE, &[(label, &three_lines)]);
         let path = roots[0].path.join(format!("{label}.jsonl"));
         let mutated = Arc::new(AtomicBool::new(false));
         let flag = mutated.clone();
@@ -1569,10 +1570,8 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
         })
         .to_string()
             + "\n";
-        let (_dir, mut store, _) = indexed_files(
-            Agent::Claude,
-            &[("01-hit", &hit_lines), ("02-huge", &other_line)],
-        );
+        let (_dir, mut store, _) =
+            indexed_files(&CLAUDE, &[("01-hit", &hit_lines), ("02-huge", &other_line)]);
         store
             .db
             .execute_batch(
@@ -1606,7 +1605,7 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
             &mut store.db,
             "matchfixture",
             &Filters {
-                agent: vec![Agent::Claude],
+                agent: vec![&CLAUDE],
                 ..Filters::default()
             },
             1,
@@ -1645,9 +1644,9 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
         };
         let f1 = make_file("chunk-a", 200, &[10, 180]);
         let f2 = make_file("chunk-b", 200, &[50, 190]);
-        let (_dir, mut store, _) = indexed_files(Agent::Claude, &[("01-a", &f1), ("02-b", &f2)]);
+        let (_dir, mut store, _) = indexed_files(&CLAUDE, &[("01-a", &f1), ("02-b", &f2)]);
         let filters = Filters {
-            agent: vec![Agent::Claude],
+            agent: vec![&CLAUDE],
             ..Filters::default()
         };
         let mut after = None;
@@ -1732,12 +1731,12 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
         .to_string()
             + "\n";
         big.push_str(&big_line);
-        let (_dir, mut store, _) = indexed_files(Agent::Claude, &[("big", &big)]);
+        let (_dir, mut store, _) = indexed_files(&CLAUDE, &[("big", &big)]);
         let (hits, cov) = query::scan(
             &mut store.db,
             "hugechunkneedle",
             &Filters {
-                agent: vec![Agent::Claude],
+                agent: vec![&CLAUDE],
                 ..Filters::default()
             },
             10,
@@ -1775,7 +1774,7 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
         let compressed = zstd::stream::encode_all(raw.as_bytes(), 1).unwrap();
         std::fs::write(root.join("rollout.jsonl.zst"), compressed).unwrap();
         let roots = [Root {
-            source: Source::Codex,
+            source: RootKind::Agent(&CODEX),
             path: root,
         }];
         let mut store = sessidx::store::Store::open(&dir.path().join("index.db")).unwrap();
@@ -1784,7 +1783,7 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
             &mut store.db,
             "zstchunkneedle",
             &Filters {
-                agent: vec![Agent::Codex],
+                agent: vec![&CODEX],
                 ..Filters::default()
             },
             10,
@@ -1821,9 +1820,8 @@ fn deleting_transcripts_leaves_the_scores_of_a_fresh_index() {
     // A deleted event may have no full-text document to remove.
     let removed = line("gone", &"unrelated ".repeat(180)) + &crate::common::withheld_output();
 
-    let (_dir, mut store, roots) =
-        indexed_files(Agent::Claude, &[("keep", &keep), ("remove", &removed)]);
-    let (_fresh, other, _) = indexed_files(Agent::Claude, &[("keep", &keep)]);
+    let (_dir, mut store, roots) = indexed_files(&CLAUDE, &[("keep", &keep), ("remove", &removed)]);
+    let (_fresh, other, _) = indexed_files(&CLAUDE, &[("keep", &keep)]);
     let scores = |db: &rusqlite::Connection| {
         db.prepare("SELECT e.line_no,bm25(fts) FROM fts JOIN event_rows e ON e.id=fts.rowid WHERE fts MATCH ? ORDER BY 2,1")
             .unwrap().query_map([query::fts_query("权限 API").unwrap()],|r| Ok((r.get::<_,i64>(0)?,r.get::<_,f64>(1)?)))

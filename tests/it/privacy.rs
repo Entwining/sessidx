@@ -1,7 +1,7 @@
 use crate::common::{body, indexed, indexed_files, search_hits, serial, sessidx, stored, stream};
+use sessidx::adapters::{CLAUDE, CODEX, PI};
 use sessidx::{
     counting,
-    model::Agent,
     query::{self, Filters},
     redaction,
 };
@@ -152,7 +152,7 @@ fn synthetic_secret_canaries_absent_from_storage_and_lookup_outputs() {
         "user",
         serde_json::json!({"role":"user","content":format!("needle {}",fixture["identifiers"].as_array().unwrap().iter().map(|v|v.as_str().unwrap()).collect::<Vec<_>>().join(" "))}),
     );
-    let (dir, mut store, roots) = indexed_files(Agent::Claude, &[("canary-session", &data)]);
+    let (dir, mut store, roots) = indexed_files(&CLAUDE, &[("canary-session", &data)]);
     assert_canaries_absent_from_storage(
         dir.path(),
         &values.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -224,7 +224,7 @@ fn adversarial_hex_fragments_basic_and_passphrase_canaries_are_removed() {
         values["query_short"].as_str().unwrap()
     );
     let data=serde_json::json!({"type":"user","uuid":"privacy-user","sessionId":"privacy","message":{"role":"user","content":text}}).to_string()+"\n"+&serde_json::json!({"type":"assistant","uuid":"privacy-input","sessionId":"privacy","message":{"role":"assistant","content":[{"type":"tool_use","id":"privacy-call","name":"Bash","input":{"command":"printf needle","part_one":values["part_one"],"part_two":values["part_two"]}}]}}).to_string()+"\n";
-    let (dir, store, _) = indexed_files(Agent::Claude, &[("privacy", &data)]);
+    let (dir, store, _) = indexed_files(&CLAUDE, &[("privacy", &data)]);
     let output = query::show(&store.db, "privacy", 0, 20, None)
         .unwrap()
         .0
@@ -258,7 +258,7 @@ fn grep_keeps_a_hit_whose_match_redaction_removed_and_marks_it() {
     };
     let data = line("short", format!("needle {secret}"))
         + &line("long", format!("needle {secret} {}", "pad ".repeat(200)));
-    let (_dir, store, roots) = indexed_files(Agent::Claude, &[("redacted", &data)]);
+    let (_dir, store, roots) = indexed_files(&CLAUDE, &[("redacted", &data)]);
     let out = sessidx(
         &serial,
         &store.path,
@@ -293,7 +293,7 @@ fn grep_keeps_a_hit_whose_match_redaction_removed_and_marks_it() {
 #[test]
 fn body_identifiers_are_searchable_and_credential_context_stays_redacted() {
     let (_, mut store, _) = indexed_files(
-        Agent::Claude,
+        &CLAUDE,
         &[("identifiers", include_str!("../fixtures/identifiers.jsonl"))],
     );
     for value in [
@@ -477,7 +477,7 @@ fn path_and_version_structure_never_exempts_random_pieces() {
 
 #[test]
 fn pi_sections_share_the_native_message_and_are_redacted() {
-    let (dir, mut store, _) = indexed(Agent::Pi, include_str!("../fixtures/pi-sections.jsonl"));
+    let (dir, mut store, _) = indexed(&PI, include_str!("../fixtures/pi-sections.jsonl"));
     for term in ["contentneedle", "sectionneedle", "TypeSafe", "sectiontail"] {
         let hits = search_hits(&mut store.db, term, &Filters::default(), 20).unwrap();
         assert_eq!(hits.len(), 1, "{term}");
@@ -499,7 +499,7 @@ fn pi_sections_share_the_native_message_and_are_redacted() {
 fn scan_matches_original_ranges_before_redacting_display() {
     let token = "zQ8vN2rK7xP4mT9aF6wH3cS5uD1jL0eB_yGqR1";
     let data=serde_json::json!({"type":"user","uuid":"scan-before-redaction","sessionId":"scan-private","message":{"role":"user","content":format!("needle {token}")}}).to_string()+"\n";
-    let (_dir, mut store, _) = indexed_files(Agent::Claude, &[("scan-private", &data)]);
+    let (_dir, mut store, _) = indexed_files(&CLAUDE, &[("scan-private", &data)]);
     let (hits, c) = query::scan(
         &mut store.db,
         token,
@@ -628,7 +628,7 @@ fn names_decide_whether_a_value_is_a_credential_an_identifier_or_text() {
         "sk-SyntheticKeyTwo2": 2
     });
     let data = serde_json::json!({"type":"assistant","uuid":"names","sessionId":"session-q7Zx9Lm2Pw4Rt8Vb","message":{"role":"assistant","content":[{"type":"tool_use","id":"names-call","name":"Bash","input":input}]}}).to_string() + "\n";
-    let (_dir, store, roots) = indexed_files(Agent::Claude, &[("session-q7Zx9Lm2Pw4Rt8Vb", &data)]);
+    let (_dir, store, roots) = indexed_files(&CLAUDE, &[("session-q7Zx9Lm2Pw4Rt8Vb", &data)]);
     let expected = serde_json::json!({
         "command": "mysql --password [REDACTED] -u root",
         "ephemeral_1h_input_count": 1,
@@ -685,7 +685,7 @@ fn native_identifiers_and_cwd_remain_queryable_with_body_entropy_redaction() {
     let session = "rollout-2026-05-01T10-30-00-syntheticId7QwX9rTbM3k";
     let cwd = "/synthetic/Code/GitHub/project-with-native-identifiers";
     let data=serde_json::json!({"type":"session_meta","payload":{"id":session,"cwd":cwd}}).to_string()+"\n"+&serde_json::json!({"type":"turn_context","payload":{"model":"claude-haiku-4-5-20251001"}}).to_string()+"\n"+&serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"needle"}]}}).to_string()+"\n";
-    let (_, mut store, _) = indexed(Agent::Codex, &data);
+    let (_, mut store, _) = indexed(&CODEX, &data);
     let hits = search_hits(
         &mut store.db,
         "needle",

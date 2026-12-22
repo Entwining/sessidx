@@ -1,4 +1,4 @@
-use crate::model::{Agent, Source, name};
+use crate::adapters::{ADAPTERS, Adapter};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::{
@@ -8,9 +8,52 @@ use std::{
 };
 use walkdir::WalkDir;
 
+/// What a root holds: one agent's session logs, or the log of commands a
+/// person typed in an interactive shell. Rule: docs/formats.md `typed_commands`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RootKind {
+    Agent(&'static Adapter),
+    Shell,
+}
+
+const SHELL: &str = "shell";
+
+impl RootKind {
+    /// What `--root` and `files.agent` call it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Agent(adapter) => adapter.name,
+            Self::Shell => SHELL,
+        }
+    }
+
+    /// The names [`Self::named`] accepts, in the order errors list them.
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        ADAPTERS.iter().map(|a| a.name).chain([SHELL])
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        match name {
+            SHELL => Some(Self::Shell),
+            _ => crate::adapters::named(name).map(Self::Agent),
+        }
+    }
+
+    /// The version of the parsers that turn a file of this kind into rows: the
+    /// shared one and its own, which both only grow. Rule: docs/formats.md
+    /// `parser_version`.
+    pub fn version(self) -> i64 {
+        crate::store::PARSER_VERSION
+            + match self {
+                Self::Agent(adapter) => adapter.version,
+                Self::Shell => crate::adapters::typed::VERSION,
+            }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Root {
-    pub source: Source,
+    pub source: RootKind,
     pub path: PathBuf,
 }
 
@@ -18,26 +61,22 @@ pub struct Root {
 /// when `XDG_STATE_HOME` is unset; Sessidx reads no environment variables.
 /// Rule: docs/formats.md `typed_commands`.
 pub fn defaults(home: &Path) -> Vec<Root> {
-    [
-        (Source::Claude, ".claude/projects"),
-        (Source::Codex, ".codex/sessions"),
-        (Source::Codex, ".codex/archived_sessions"),
-        (Source::Pi, ".pi/agent/sessions"),
-        (Source::Shell, ".local/state/zsh/commands.tsv"),
-    ]
-    .into_iter()
-    .map(|(source, p)| Root {
-        source,
-        path: home.join(p),
-    })
-    .collect()
+    ADAPTERS
+        .iter()
+        .flat_map(|adapter| adapter.roots.iter().map(|p| (RootKind::Agent(adapter), *p)))
+        .chain([(RootKind::Shell, ".local/state/zsh/commands.tsv")])
+        .map(|(source, p)| Root {
+            source,
+            path: home.join(p),
+        })
+        .collect()
 }
 
 /// One discovered session transcript or shell log, carrying the metadata of
 /// the disk entry that discovery already visited so unchanged files avoid
 /// extra `stat` calls.
 pub struct DiscoveredFile {
-    pub source: Source,
+    pub source: RootKind,
     pub path: PathBuf,
     pub plain_on_disk: bool,
     pub meta: Option<fs::Metadata>,
@@ -85,7 +124,7 @@ pub fn absent(roots: &[Root], presence: &[Presence]) -> (Vec<String>, Vec<Unchec
     let mut missing = Vec::new();
     let mut unchecked = Vec::new();
     for (root, presence) in roots.iter().zip(presence) {
-        let spelled = format!("{}={}", name(root.source), root.path.display());
+        let spelled = format!("{}={}", root.source.name(), root.path.display());
         match presence {
             Presence::Present => {}
             Presence::Missing => missing.push(spelled),
@@ -115,7 +154,7 @@ pub fn files(roots: &[Root]) -> Result<Discovered> {
         .enumerate()
         .filter(|(_, (_, p))| matches!(p, Presence::Present));
     for (root_order, (root, _)) in present {
-        let Some(agent) = root.source.agent() else {
+        let RootKind::Agent(agent) = root.source else {
             // A shell root names its log file.
             files.push(DiscoveredFile {
                 source: root.source,
@@ -152,10 +191,10 @@ pub fn files(roots: &[Root]) -> Result<Discovered> {
                         let mut local = Vec::new();
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed);
-                            let Some((order, agent, dir)) = subdirs.get(i) else {
+                            let Some(&(order, agent, ref dir)) = subdirs.get(i) else {
                                 break;
                             };
-                            walk_subtree(*order, *agent, dir, &mut local)?;
+                            walk_subtree(order, agent, dir, &mut local)?;
                         }
                         Ok(local)
                     })
@@ -189,10 +228,10 @@ pub fn files(roots: &[Root]) -> Result<Discovered> {
 
 fn seed_dir(
     root_order: usize,
-    agent: Agent,
+    agent: &'static Adapter,
     dir: &Path,
     files: &mut Vec<DiscoveredFile>,
-    subdirs: &mut Vec<(usize, Agent, PathBuf)>,
+    subdirs: &mut Vec<(usize, &'static Adapter, PathBuf)>,
 ) -> Result<()> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -220,7 +259,7 @@ fn seed_dir(
 
 fn walk_subtree(
     root_order: usize,
-    agent: Agent,
+    agent: &'static Adapter,
     dir: &Path,
     files: &mut Vec<DiscoveredFile>,
 ) -> Result<()> {
@@ -241,33 +280,21 @@ fn walk_subtree(
 
 fn push_if_session(
     root_order: usize,
-    agent: Agent,
+    agent: &'static Adapter,
     disk_path: &Path,
     metadata: impl FnOnce() -> Option<fs::Metadata>,
     files: &mut Vec<DiscoveredFile>,
 ) {
-    if !(agent == Agent::Claude && workflow_journal(disk_path))
+    if !(agent.not_session)(disk_path)
         && let Some(plain) = crate::source::plain_path(disk_path)
     {
         let plain_on_disk = plain == disk_path;
         files.push(DiscoveredFile {
-            source: agent.into(),
+            source: RootKind::Agent(agent),
             path: plain,
             plain_on_disk,
             meta: metadata(),
             root_order,
         });
     }
-}
-
-/// Claude writes a workflow run's journal of agent starts and results beside
-/// its agents' transcripts; it is not a session. Rule: docs/formats.md
-/// `claude_workflow_journal`.
-fn workflow_journal(path: &Path) -> bool {
-    path.file_name().is_some_and(|n| n == "journal.jsonl")
-        && path
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::file_name)
-            .is_some_and(|n| n == "workflows")
 }

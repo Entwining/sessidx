@@ -31,24 +31,50 @@ jobs:
         with:
           fetch-depth: 0
       # git ignores every changed line when the -I pattern can match an empty
-      # string, so the pattern ends in the line's newline.
+      # string, so the pattern ends in the line's newline. It passes over
+      # comments, blank lines, and the two lines that register an adapter.
       # Rule: docs/formats.md `parser_version`.
       - name: Check the parser version
         run: |
           release=$(git describe --tags --abbrev=0 --match 'v*' HEAD)
-          parser() { git show "$1:src/store.rs" | sed -n 's/^pub const PARSER_VERSION: i64 = \(.*\);$/\1/p'; }
+          version() { git show "$1:$2" 2>/dev/null | sed -n "s/^pub const $3: i64 = \([0-9][0-9]*\);$/\1/p"; }
+          changed() { ! git diff --quiet -I$'^[[:blank:]]*(//.*|mod [a-z0-9_]+;|&[a-z0-9_]+::[A-Z0-9_]+,)?\n' "$release" HEAD -- "$@"; }
           brush() { git show "$1:Cargo.lock" | sed -n '/^name = "brush-parser"$/{n;p;}'; }
-          old_parser=$(parser "$release") new_parser=$(parser HEAD) old_brush=$(brush "$release") new_brush=$(brush HEAD)
+          old_parser=$(version "$release" src/store.rs PARSER_VERSION) new_parser=$(version HEAD src/store.rs PARSER_VERSION)
+          old_brush=$(brush "$release") new_brush=$(brush HEAD)
           if test -z "$old_parser" || test -z "$new_parser" || test -z "$old_brush" || test -z "$new_brush"; then
             echo "Cannot read PARSER_VERSION or the brush-parser version at $release or HEAD" >&2
             exit 1
           fi
-          if { ! git diff --quiet -I$'^[[:blank:]]*(//.*)?\n' "$release" HEAD -- src/adapters src/code_mode.rs src/model.rs src/normalize.rs src/outcomes.rs src/redaction.rs src/shell.rs src/source.rs \
-            || test "$old_brush" != "$new_brush"; } \
-            && test "$old_parser" = "$new_parser"; then
-            echo "Parser sources or Brush changed since $release; raise PARSER_VERSION in src/store.rs" >&2
+          # A file stores the sum of the two, so no number may go down.
+          if test "$new_parser" -lt "$old_parser"; then
+            echo "PARSER_VERSION in src/store.rs is lower than at $release" >&2
             exit 1
           fi
+          if { changed src/adapters/mod.rs src/code_mode.rs src/model.rs src/normalize.rs src/outcomes.rs src/redaction.rs src/shell.rs src/source.rs \
+            || test "$old_brush" != "$new_brush"; } \
+            && test "$new_parser" -le "$old_parser"; then
+            echo "Shared parser sources or Brush changed since $release; raise PARSER_VERSION in src/store.rs" >&2
+            exit 1
+          fi
+          for adapter in src/adapters/*.rs; do
+            test "$adapter" = src/adapters/mod.rs && continue
+            new=$(version HEAD "$adapter" VERSION)
+            if test -z "$new"; then
+              echo "Cannot read VERSION in $adapter" >&2
+              exit 1
+            fi
+            # A release without the file, or without a number in it, has nothing to raise.
+            old=$(version "$release" "$adapter" VERSION)
+            if test -n "$old" && test "$new" -lt "$old"; then
+              echo "VERSION in $adapter is lower than at $release" >&2
+              exit 1
+            fi
+            if test -n "$old" && changed "$adapter" && test "$new" -le "$old"; then
+              echo "$adapter changed since $release; raise its VERSION" >&2
+              exit 1
+            fi
+          done
       - name: Install the pinned Rust toolchain
         run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
