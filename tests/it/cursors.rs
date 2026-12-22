@@ -1,7 +1,11 @@
-use crate::common::{indexed_files, serial, sessidx, stream, three_agents};
+use crate::common::{body, indexed_files, serial, sessidx, stream, three_agents};
 use serde_json::json;
-use sessidx::adapters::CLAUDE;
-use std::fs;
+use sessidx::{
+    adapters::{CLAUDE, CODEX},
+    query::{self, Continuation, Coverage, Filters, Hit},
+    store::Store,
+};
+use std::{fs, path::Path, time::Duration};
 
 #[test]
 fn cli_streams_end_coverage_and_query_bound_cursors() {
@@ -250,18 +254,18 @@ fn garbage_and_edited_cursor_fields_are_rejected() {
     );
     let original: serde_json::Value = serde_json::from_str(cursor).unwrap();
     resume(&original.to_string(), 0);
-    let revision = original["revision"].as_i64().unwrap();
-    for (field, value) in [
-        ("version", json!(3)),
-        ("after", json!([-1, 0, 0])),
-        ("position", json!(0)),
-        ("high_water", json!(-1)),
-        ("revision", json!(-1)),
-        ("revision", json!(revision + 1)),
+    let changes = original["from"]["changes"].as_i64().unwrap();
+    for (object, field, value) in [
+        ("", "version", json!(3)),
+        ("", "position", json!(0)),
+        ("/from", "at", json!([-1, 0, 0])),
+        ("/from", "events", json!(-1)),
+        ("/from", "changes", json!(-1)),
+        ("/from", "changes", json!(changes + 1)),
     ] {
-        let label = format!("{field}={value}");
+        let label = format!("{object}/{field}={value}");
         let mut edited = original.clone();
-        edited[field] = value;
+        edited.pointer_mut(object).unwrap()[field] = value;
         let rows = resume(&edited.to_string(), 2);
         assert!(
             rows[0]["error"]
@@ -301,7 +305,7 @@ fn cursors_survive_changes_to_files_they_already_read() {
             .unwrap()
             .contains("restart without --cursor")
     };
-    // grep reads transcripts in file ID order, here a, b, then c.
+    // grep reads transcripts in ID order, here a, b, then c.
     let grep = ["grep", "pageneedle", "--agent", "claude", "--limit"];
     let first = run(&[&grep[..], &["2"]].concat(), 0);
     let cursor = first.last().unwrap()["next"].as_str().unwrap().to_owned();
@@ -317,4 +321,200 @@ fn cursors_survive_changes_to_files_they_already_read() {
         &[&grep[..], &["1", "--cursor", &cursor]].concat(),
         2
     )));
+}
+
+/// One page of a lookup in the session `session`, two records long.
+type Page = fn(&mut Store, Option<&Continuation>) -> anyhow::Result<(Vec<Hit>, Coverage)>;
+
+const PAGES: [(&str, Page); 4] = [
+    ("show", |store, from| {
+        query::show(&store.db, "session", 0, 2, from)
+    }),
+    ("show --messages", |store, from| {
+        query::show_messages(&store.db, "session", 0, None, 2, from)
+    }),
+    ("grep --session", |store, from| {
+        let session = Some("session".into());
+        grep(
+            store,
+            Filters {
+                session,
+                ..Filters::default()
+            },
+            from,
+        )
+    }),
+    ("grep --since", |store, from| {
+        let since = Some("2026-10-01T00:00:00Z".parse().unwrap());
+        grep(
+            store,
+            Filters {
+                since,
+                ..Filters::default()
+            },
+            from,
+        )
+    }),
+];
+
+fn grep(
+    store: &mut Store,
+    filters: Filters,
+    from: Option<&Continuation>,
+) -> anyhow::Result<(Vec<Hit>, Coverage)> {
+    let budget = Duration::from_secs(60);
+    query::scan(&mut store.db, "needle", &filters, 2, from, budget)
+}
+
+/// The word after `needle` in each record that has one, on every page from
+/// `from` on.
+fn words(
+    store: &mut Store,
+    page: Page,
+    mut from: Option<Continuation>,
+) -> anyhow::Result<Vec<String>> {
+    let mut words = Vec::new();
+    for _ in 0..20 {
+        let (hits, coverage) = page(store, from.as_ref())?;
+        words.extend(on_page(&hits));
+        from = coverage.continuation;
+        if from.is_none() {
+            return Ok(words);
+        }
+    }
+    panic!("paging does not advance: {words:?}");
+}
+
+fn on_page(hits: &[Hit]) -> Vec<String> {
+    hits.iter()
+        .filter_map(|hit| {
+            let text = body(hit);
+            let (_, rest) = text.split_once("needle ")?;
+            let end = rest.find(|c: char| !c.is_alphanumeric());
+            Some(rest[..end.unwrap_or(rest.len())].to_owned())
+        })
+        .collect()
+}
+
+/// Puts a log in the place of the one at `path`, as agents rewrite theirs.
+fn replace(path: &Path, log: &str) {
+    let new = path.with_extension("new");
+    fs::write(&new, log).unwrap();
+    fs::rename(new, path).unwrap();
+}
+
+/// Later pages end where the first one would have, show a replaced record as
+/// it is now, and ask for a restart only when what they had yet to read is
+/// gone.
+#[test]
+fn a_page_goes_on_when_its_log_changed() {
+    let log = |words: &str| -> String {
+        words
+            .split(' ')
+            .map(|word| format!("{}\n", json!({"type":"user","uuid":word,"sessionId":"session","timestamp":"2026-10-01T00:00:00Z","message":{"role":"user","content":format!("needle {word}")}})))
+            .collect()
+    };
+    for (change, versions, rest) in [
+        ("appended to", &["a b c d e f"][..], Some("c d e")),
+        ("replaced behind the page", &["a b c D E F"], Some("c D E")),
+        ("replaced before the page", &["A b c d e f"], Some("c d e")),
+        (
+            "replaced twice",
+            &["A b c d e f g", "a B C D E F G"],
+            Some("C D E"),
+        ),
+        (
+            "cut and grown again",
+            &["a b", "a b C D E F"],
+            Some("C D E"),
+        ),
+        ("cut behind the page", &["a b c d"], None),
+        ("cut before the page", &["a"], None),
+        ("deleted", &[""], None),
+    ] {
+        for (lookup, page) in PAGES {
+            let (_dir, mut store, roots) =
+                indexed_files(&CLAUDE, &[("session", &log("a b c d e"))]);
+            let path = roots[0].path.join("session.jsonl");
+            let (_, coverage) = page(&mut store, None).unwrap();
+            for version in versions {
+                if version.is_empty() {
+                    fs::remove_file(&path).unwrap();
+                } else {
+                    replace(&path, &log(version));
+                }
+                store.refresh(&roots, false, None).unwrap();
+            }
+            let read = words(&mut store, page, coverage.continuation);
+            match (rest, read) {
+                (Some(rest), read) => {
+                    assert_eq!(read.unwrap().join(" "), rest, "{lookup}, {change}");
+                }
+                (None, Ok(read)) => panic!("{lookup}, {change}: {read:?}"),
+                (None, Err(e)) => {
+                    // A selector that names nothing any more says more.
+                    let expected = if change == "deleted" && lookup != "grep --since" {
+                        "names no indexed transcript"
+                    } else {
+                        query::CURSOR_MISMATCH
+                    };
+                    assert!(e.to_string().contains(expected), "{lookup}, {change}: {e}");
+                }
+            }
+        }
+    }
+}
+
+/// Codex goes on with a thread in another file, and moves a file it archives.
+#[test]
+fn an_id_opens_every_transcript_of_a_thread_in_the_order_they_began() {
+    let log = |id: &str, day: u8, words: &str| -> String {
+        let time = format!("2026-10-{day:02}T00:00:00Z");
+        let meta =
+            json!({"type":"session_meta","timestamp":time,"payload":{"id":id,"source":"cli"}});
+        words
+            .split(' ')
+            .map(|word| json!({"type":"response_item","timestamp":time,"payload":{"type":"message","id":format!("{id}-{word}"),"role":"user","content":[{"type":"input_text","text":format!("needle {word}")}]}}))
+            .fold(format!("{meta}\n"), |log, record| format!("{log}{record}\n"))
+    };
+    let (first, second) = (log("session", 1, "a b c"), log("session", 2, "d e"));
+    let other = log("other", 3, "x");
+    let build = || {
+        indexed_files(
+            &CODEX,
+            &[("later", &first), ("earlier", &second), ("other", &other)],
+        )
+    };
+    let read = |change: &dyn Fn(&Path)| {
+        PAGES[..3]
+            .iter()
+            .map(move |(_, page)| {
+                let (_dir, mut store, roots) = build();
+                let (hits, coverage) = page(&mut store, None).unwrap();
+                change(&roots[0].path);
+                store.refresh(&roots, false, None).unwrap();
+                let rest = words(&mut store, *page, coverage.continuation);
+                Ok([on_page(&hits), rest?].concat().join(" "))
+            })
+            .collect::<Vec<anyhow::Result<String>>>()
+    };
+    for read in read(&|_| ()) {
+        assert_eq!(read.unwrap(), "a b c d e");
+    }
+    // What the thread gains after the first page stays out of the later ones,
+    // and what happens to other sessions does not concern them.
+    let elsewhere = |root: &Path| {
+        fs::write(root.join("earlier.jsonl"), log("session", 2, "d e f")).unwrap();
+        fs::write(root.join("third.jsonl"), log("session", 4, "g")).unwrap();
+        fs::remove_file(root.join("other.jsonl")).unwrap();
+    };
+    for read in read(&elsewhere) {
+        assert_eq!(read.unwrap(), "a b c d e");
+    }
+    let archive = |root: &Path| {
+        fs::rename(root.join("earlier.jsonl"), root.join("moved.jsonl")).unwrap();
+    };
+    for read in read(&archive) {
+        assert_eq!(read.unwrap_err().to_string(), query::CURSOR_MISMATCH);
+    }
 }

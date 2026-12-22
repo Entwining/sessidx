@@ -1,101 +1,124 @@
-use crate::common::events;
-use crate::common::{parse_one, transcript};
+use crate::common::{indexed, items, parse_one, results, transcript};
+use serde_json::{Value, json};
 use sessidx::adapters;
-use sessidx::adapters::{CLAUDE, CODEX, PI};
+use sessidx::adapters::{Adapter, CLAUDE, CODEX, PI, Reader};
 use sessidx::discovery::RootKind;
-use sessidx::{discovery::Root, model::EventKind, store::Store};
+use sessidx::normalize::output_prefix;
+use sessidx::redaction::Redacted;
+use sessidx::{
+    discovery::Root,
+    model::{Item, State},
+    query::{self, Filters, Role},
+    store::Store,
+};
 use std::fs;
+
+/// Which variant an item is, and whose.
+fn kind(item: &Item) -> &'static str {
+    match item {
+        Item::Message { .. } => "message",
+        Item::Call { server: false, .. } => "call",
+        Item::Call { server: true, .. } => "server_call",
+        Item::Result {
+            outcome: Some(_), ..
+        } => "result",
+        Item::Result { outcome: None, .. } => "server_result",
+        Item::Output { .. } => "output",
+        Item::Communication { .. } => "communication",
+        Item::Request { .. } => "request",
+        Item::RequestError { .. } => "request_error",
+        Item::Compaction { .. } => "compaction",
+    }
+}
+
+fn count(items: &[Item], wanted: &str) -> usize {
+    items.iter().filter(|item| kind(item) == wanted).count()
+}
+
+fn flagged_failures(items: &[Item]) -> usize {
+    results(items)
+        .iter()
+        .filter(|(o, _)| o.ok == Some(false) && o.source == "flag")
+        .count()
+}
+
+fn outputs_kept(items: &[Item]) -> bool {
+    items.iter().all(|item| match item {
+        Item::Result { output, .. } => output_prefix(output).0.is_some(),
+        _ => true,
+    })
+}
 
 #[test]
 fn claude_blocks_flags_and_synthetic_model() {
-    let (s, es) = events(&CLAUDE, include_str!("../fixtures/claude.jsonl"));
-    assert_eq!(
-        es.iter().filter(|e| e.kind == EventKind::ToolCall).count(),
-        1
-    );
-    assert_eq!(
-        es.iter()
-            .filter(|e| e.ok == Some(false) && e.ok_source == "flag")
-            .count(),
-        1
-    );
+    let (s, items) = items(&CLAUDE, include_str!("../fixtures/claude.jsonl"));
+    assert_eq!(count(&items, "call"), 1);
+    assert_eq!(flagged_failures(&items), 1);
     assert_eq!(s.model.as_deref(), Some("claude-sonnet"));
-    assert_eq!(es.iter().filter(|e| &*e.role == "user").count(), 1);
-    assert!(
-        es.iter()
-            .filter(|e| e.kind == EventKind::ToolResult)
-            .all(|e| e.text.as_ref().is_some_and(|s| !s.is_empty()))
-    );
+    let users = items.iter().filter(|item| {
+        matches!(
+            item,
+            Item::Message {
+                role: Role::User,
+                ..
+            }
+        )
+    });
+    assert_eq!(users.count(), 1);
+    assert!(outputs_kept(&items));
 }
 
 #[test]
 fn codex_context_arguments_and_telemetry() {
-    let (s, es) = events(&CODEX, include_str!("../fixtures/codex.jsonl"));
+    let (s, items) = items(&CODEX, include_str!("../fixtures/codex.jsonl"));
     assert_eq!(s.model.as_deref(), Some("gpt-fixture"));
-    assert_eq!(
-        es.iter()
-            .filter(|e| e.command.as_deref() == Some("rg word src"))
-            .count(),
-        1
-    );
-    assert_eq!(
-        es.iter().filter(|e| e.kind == EventKind::Message).count(),
-        1
-    );
+    let commands = items.iter().filter_map(|item| match item {
+        Item::Call { tool, input, .. } => CODEX.command(tool, input),
+        _ => None,
+    });
+    assert_eq!(commands.filter(|c| c == "rg word src").count(), 1);
+    assert_eq!(count(&items, "message"), 1);
+    assert!(outputs_kept(&items));
     let mut state = transcript(&CODEX);
-    let search = state.parse(&serde_json::json!({"type":"response_item","payload":{"type":"tool_search_call","call_id":"search"}}));
-    assert_eq!(search[0].tool.as_deref(), Some("tool_search"));
-    let found = state.parse(&serde_json::json!({"type":"response_item","payload":{"type":"tool_search_output","call_id":"search","tools":[]}}));
-    assert_eq!(found[0].kind, EventKind::ToolResult);
-    let sent = state.parse(&serde_json::json!({"type":"response_item","payload":{"type":"agent_message","id":"synthetic-id","recipient":"synthetic-name","role":"assistant","content":[{"type":"input_text","text":"synthetic-text"}]}}));
+    let (_, search) = state.parse(&serde_json::json!({"type":"response_item","payload":{"type":"tool_search_call","call_id":"search"}}));
+    assert!(matches!(&search[..], [Item::Call { tool, .. }] if &**tool == "tool_search"));
+    let (_, found) = state.parse(&serde_json::json!({"type":"response_item","payload":{"type":"tool_search_output","call_id":"search","tools":[]}}));
+    assert!(matches!(&found[..], [Item::Result { .. }]));
+    let (_, sent) = state.parse(&serde_json::json!({"type":"response_item","payload":{"type":"agent_message","id":"synthetic-id","recipient":"synthetic-name","content":[{"type":"input_text","text":"synthetic-text"}]}}));
+    assert!(matches!(&sent[..], [Item::Communication { text, .. }] if &**text == "synthetic-text"));
+    let (_, array) = state.parse(&serde_json::json!({"type":"response_item","payload":{"type":"function_call","name":"shell","arguments":{"command":["printf", "literal quote's"]}}}));
+    let [Item::Call { tool, input, .. }] = &array[..] else {
+        panic!("{array:?}");
+    };
+    let sites = CODEX.sites(tool, input, None, false);
+    assert_eq!(sites[0].program.as_deref(), Some("printf"));
     assert_eq!(
-        (sent[0].kind, &*sent[0].role),
-        (EventKind::Communication, "assistant")
-    );
-    assert_eq!(sent[0].text.as_deref(), Some("synthetic-text"));
-    let array = state.parse(&serde_json::json!({"type":"response_item","payload":{"type":"function_call","name":"shell","arguments":{"command":["printf", "literal quote's"]}}}));
-    assert_eq!(array[0].sites[0].program.as_deref(), Some("printf"));
-    assert_eq!(
-        array[0].sites[0]
-            .argv
-            .iter()
-            .map(|a| &**a)
-            .collect::<Vec<_>>(),
+        sites[0].argv.iter().map(|a| &**a).collect::<Vec<_>>(),
         ["'printf'", "'literal quote'\\''s'"]
-    );
-    assert!(
-        es.iter()
-            .filter(|e| e.kind == EventKind::ToolResult)
-            .all(|e| e.text.as_ref().is_some_and(|s| !s.is_empty()))
     );
 }
 
 #[test]
 fn pi_model_tool_call_and_camel_case_flag() {
-    let (s, es) = events(&PI, include_str!("../fixtures/pi.jsonl"));
+    let (s, items) = items(&PI, include_str!("../fixtures/pi.jsonl"));
     assert_eq!(s.model.as_deref(), Some("pi-model"));
-    assert_eq!(
-        es.iter().filter(|e| e.kind == EventKind::ToolCall).count(),
-        1
-    );
-    assert_eq!(
-        es.iter()
-            .filter(|e| e.ok == Some(false) && e.ok_source == "flag")
-            .count(),
-        1
-    );
-    assert_eq!(es.iter().filter(|e| e.ok.is_none()).count(), 5);
+    assert_eq!(count(&items, "call"), 1);
+    assert_eq!(flagged_failures(&items), 1);
     let system = parse_one(
         &PI,
-        &serde_json::json!({"type":"message","id":"numeric-system","message":{"role":"system","timestamp":1234,"content":"synthetic system"}}),
+        &serde_json::json!({"type":"message","id":"pi-system","message":{"role":"system","content":"synthetic system"}}),
     );
-    assert_eq!(system[0].kind, EventKind::Message);
-    assert_eq!(&*system[0].role, "system");
-    assert_eq!(system[0].ts.as_deref(), Some("1970-01-01T00:00:01.234Z"));
+    assert!(matches!(
+        &system[..],
+        [Item::Message {
+            role: Role::System,
+            ..
+        }]
+    ));
 }
 
 #[test]
-fn records_no_rule_reads_keep_only_a_context_pointer() {
+fn records_no_rule_reads_have_a_row_and_no_event() {
     // A record type an agent added, Codex telemetry, and a command the user ran in Pi.
     for (agent, record) in [
         (
@@ -111,23 +134,70 @@ fn records_no_rule_reads_keep_only_a_context_pointer() {
             serde_json::json!({"type":"message","id":"synthetic-id","message":{"role":"bashExecution","command":"ls","output":"synthetic-text"}}),
         ),
     ] {
-        let events = parse_one(agent, &record);
-        assert_eq!(events.len(), 1, "{record}");
-        assert_eq!(events[0].kind, EventKind::Context, "{record}");
-        assert!(events[0].text.is_none(), "{record}");
-        assert!(events[0].request.is_none(), "{record}");
-        assert!(events[0].compaction.is_none(), "{record}");
-        assert_eq!(
-            events[0].native_id.is_some(),
-            record["id"].is_string(),
-            "{record}"
+        assert!(parse_one(agent, &record).is_empty(), "{record}");
+        let (_dir, store, _) = indexed(agent, &format!("{record}\n"));
+        let stored: (i64, i64) = store
+            .db
+            .query_row(
+                "SELECT (SELECT count(*) FROM records),(SELECT count(*) FROM event_rows)",
+                [],
+                |r| r.try_into(),
+            )
+            .unwrap();
+        assert_eq!(stored, (1, 0), "{record}");
+    }
+}
+
+/// What a record states of an event itself is in the event's row.
+#[test]
+fn an_event_keeps_what_its_own_record_states() {
+    // No agent's file marks a message as synthetic yet, so this one does.
+    struct Injected;
+    impl Reader for Injected {
+        fn read(&mut self, _: &Value, _: &mut State) -> Vec<Item> {
+            vec![Item::Message {
+                role: Role::User,
+                synthetic: true,
+                text: Redacted::new("word"),
+                truncated: false,
+                id: None,
+                model: None,
+            }]
+        }
+        fn save(&self) -> serde_json::Result<Value> {
+            Ok(Value::Null)
+        }
+    }
+    static INJECTS: Adapter = Adapter {
+        reader: |_| Ok(Box::new(Injected)),
+        ..CLAUDE
+    };
+    for (agent, record, column, stated) in [
+        (&INJECTS, json!({}), "synthetic", "1"),
+        (
+            &PI,
+            json!({"type":"message","id":"p","message":{"role":"toolResult","toolCallId":"call","toolName":"bash","content":[]}}),
+            "tool",
+            "bash",
+        ),
+        (
+            &CODEX,
+            json!({"type":"response_item","payload":{"type":"agent_message","id":"x","content":[{"type":"input_text","text":"word"}]}}),
+            "text",
+            "word",
+        ),
+    ] {
+        let (_dir, store, _) = indexed(agent, &format!("{record}\n"));
+        let row = format!(
+            "SELECT cast({column} AS TEXT) FROM event_rows LEFT JOIN event_texts ON event_id=id"
         );
+        let held: String = store.db.query_row(&row, [], |r| r.get(0)).unwrap();
+        assert_eq!(held, stated, "{column}");
     }
 }
 
 #[test]
-fn content_blocks_become_their_event_kinds() {
-    use EventKind::*;
+fn content_blocks_become_their_items() {
     let assistant = |block: serde_json::Value| serde_json::json!({"type":"assistant","message":{"role":"assistant","content":[block]}});
     let user = |block: serde_json::Value| serde_json::json!({"type":"user","message":{"role":"user","content":[block]}});
     let pi = |role: &str, block: serde_json::Value| serde_json::json!({"type":"message","message":{"role":role,"content":[block]}});
@@ -141,51 +211,51 @@ fn content_blocks_become_their_event_kinds() {
         (
             &CLAUDE,
             assistant(serde_json::json!({"type":"text","text":"synthetic-text"})),
-            vec![Message],
+            vec!["message"],
         ),
         (
             &CLAUDE,
             assistant(serde_json::json!({"type":"thinking","thinking":"synthetic-text"})),
-            vec![Message],
+            vec![],
         ),
         (
             &CLAUDE,
             assistant(serde_json::json!({"type":"fallback"})),
-            vec![Message],
+            vec![],
         ),
         (
             &CLAUDE,
             assistant(with_type("tool_use", call.clone())),
-            vec![Message, ToolCall],
+            vec!["call"],
         ),
         (
             &CLAUDE,
             assistant(with_type("server_tool_use", call.clone())),
-            vec![Message, ServerToolCall],
+            vec!["server_call"],
         ),
         (
             &CLAUDE,
             assistant(serde_json::json!({"type":"advisor_tool_result","content":"synthetic-text"})),
-            vec![Message, ServerToolResult],
+            vec!["server_result"],
         ),
         (
             &CLAUDE,
             user(serde_json::json!({"type":"text","text":"synthetic-text"})),
-            vec![Message],
+            vec!["message"],
         ),
         (
             &CLAUDE,
             user(
                 serde_json::json!({"type":"image","source":{"type":"synthetic-type","data":"synthetic-data"}}),
             ),
-            vec![Message],
+            vec![],
         ),
         (
             &CLAUDE,
             user(
                 serde_json::json!({"type":"tool_result","tool_use_id":"synthetic-id","content":"synthetic-text"}),
             ),
-            vec![ToolResult],
+            vec!["result"],
         ),
         (
             &PI,
@@ -193,7 +263,7 @@ fn content_blocks_become_their_event_kinds() {
                 "user",
                 serde_json::json!({"type":"text","text":"synthetic-text"}),
             ),
-            vec![Message],
+            vec!["message"],
         ),
         (
             &PI,
@@ -201,7 +271,7 @@ fn content_blocks_become_their_event_kinds() {
                 "user",
                 serde_json::json!({"type":"image","data":"synthetic-data"}),
             ),
-            vec![Message],
+            vec![],
         ),
         (
             &PI,
@@ -209,7 +279,7 @@ fn content_blocks_become_their_event_kinds() {
                 "assistant",
                 serde_json::json!({"type":"thinking","thinking":"synthetic-text"}),
             ),
-            vec![Message],
+            vec![],
         ),
         (
             &PI,
@@ -217,15 +287,15 @@ fn content_blocks_become_their_event_kinds() {
                 "assistant",
                 serde_json::json!({"type":"toolCall","id":"synthetic-call","name":"bash","arguments":{"command":"rg needle src"}}),
             ),
-            vec![Message, ToolCall],
+            vec!["call"],
         ),
     ] {
-        let events = parse_one(agent, &record);
-        let kinds: Vec<_> = events.iter().map(|e| e.kind).collect();
+        let items = parse_one(agent, &record);
+        let kinds: Vec<_> = items.iter().map(kind).collect();
         let text_kept = record.pointer("/message/content/0/type") != Some(&"text".into())
-            || events
-                .iter()
-                .any(|e| e.kind == Message && e.text.as_deref() == Some("synthetic-text"));
+            || items.iter().any(
+                |item| matches!(item, Item::Message { text, .. } if &**text == "synthetic-text"),
+            );
         if kinds != expected || !text_kept {
             failures.push(format!("{record} -> {kinds:?}"));
         }
@@ -248,13 +318,7 @@ fn opaque_blocks_are_not_materialized_and_normalized_counts_are_preserved() {
     assert_eq!(payload_fields, 0);
     let original = parse_one(&PI, &original);
     let filtered = parse_one(&PI, &filtered);
-    let snapshot = |events: Vec<sessidx::model::Event>| {
-        events
-            .into_iter()
-            .map(|e| (e.kind, e.role, e.text, e.command, e.sites.len()))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(snapshot(original), snapshot(filtered));
+    assert_eq!(format!("{original:?}"), format!("{filtered:?}"));
     let scalar = b"true";
     assert_eq!(
         sessidx::normalize::record_without_opaque_blocks(scalar).unwrap(),
@@ -280,17 +344,40 @@ fn opaque_blocks_are_not_materialized_and_normalized_counts_are_preserved() {
         format!("{head}{}{tail}", "a".repeat(len - head.len() - tail.len()))
     };
     let dir = tempfile::tempdir().unwrap();
-    let large = record("large", 2 << 20) + &record("oversized", sessidx::store::MAX_RECORD + 1);
-    fs::write(dir.path().join("large.jsonl"), large).unwrap();
+    let large = record("large", 2 << 20)
+        + &record("oversized", sessidx::store::MAX_RECORD + 1)
+        + &record("after", 300);
+    let path = dir.path().join("large.jsonl");
+    fs::write(&path, large).unwrap();
     let roots = [Root {
         source: RootKind::Agent(&PI),
         path: dir.path().into(),
     }];
-    let r = Store::open(&dir.path().join("index.db"))
-        .unwrap()
-        .refresh(&roots, false, None)
+    let mut store = Store::open(&dir.path().join("index.db")).unwrap();
+    let r = store.refresh(&roots, false, None).unwrap();
+    assert_eq!((r.records, r.parse_errors), (3, 1));
+    let filters = Filters {
+        agent: vec![&PI],
+        ..Filters::default()
+    };
+    let budget = std::time::Duration::from_secs(60);
+    let (hits, coverage) =
+        query::scan(&mut store.db, "assistant", &filters, 10, None, budget).unwrap();
+    assert_eq!((hits.len(), coverage.records), (2, 2));
+    let after = format!("{}:3", path.display());
+    let (shown, coverage) = query::show(&store.db, &after, 1, 10, None).unwrap();
+    let shown: Vec<_> = shown.iter().map(|hit| &hit.reference).collect();
+    assert_eq!((shown, coverage.unavailable_ranges), (vec![&after], 0));
+    let reference = format!("{}:2", path.display());
+    let refused = query::show(&store.db, &reference, 0, 10, None)
+        .err()
         .unwrap();
-    assert_eq!((r.records, r.parse_errors), (2, 1));
+    assert_eq!(
+        refused.to_string(),
+        format!(
+            "cannot show {reference}: the record has 16777217 bytes, more than the 16777216 that are read of one"
+        )
+    );
 }
 
 #[test]
@@ -389,20 +476,24 @@ fn a_shell_tool_and_its_command_field_are_each_agents_own() {
                         json!({"type":"message","id":"r","message":{"role":"assistant","content":[{"type":"toolCall","id":"c","name":tool,"arguments":input}]}})
                     }
                 };
-                let events = parse_one(agent, &record);
-                let call = events.iter().find(|e| e.kind == EventKind::ToolCall);
-                let call = call.unwrap();
+                let items = parse_one(agent, &record);
+                let Some(Item::Call {
+                    tool: called,
+                    input: read,
+                    ..
+                }) = items.iter().find(|item| kind(item) == "call")
+                else {
+                    panic!("{items:?}");
+                };
+                let command = agent.command(called, read);
+                let sites = agent.sites(called, read, None, false);
                 let shell = shells.iter().find(|(name, _)| *name == tool);
                 let states = shell.is_some_and(|(_, stated)| *stated == shape);
                 let at = format!("{} {tool} {input}", agent.name);
-                assert_eq!(call.command.is_some(), states, "{at}");
-                assert_eq!(call.sites.len(), usize::from(shell.is_some()), "{at}");
-                assert_eq!(
-                    call.sites.iter().any(|s| s.program.is_some()),
-                    states,
-                    "{at}"
-                );
-                assert!(call.sites.iter().all(|s| s.parsed == states), "{at}");
+                assert_eq!(command.is_some(), states, "{at}");
+                assert_eq!(sites.len(), usize::from(shell.is_some()), "{at}");
+                assert_eq!(sites.iter().any(|s| s.program.is_some()), states, "{at}");
+                assert!(sites.iter().all(|s| s.parsed == states), "{at}");
             }
         }
     }

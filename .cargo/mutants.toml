@@ -38,7 +38,8 @@ exclude_re = [
   'replace match guard position <= offset with false in Ranges::read_exact_at',
   # Telling a failing plain read from undecodable compressed content needs an
   # injected I/O fault that a test cannot raise.
-  'replace match guard compressed with true in read_records',
+  'replace match guard compressed && e\.raw_os_error\(\)\.is_none\(\) with true in read_lines',
+  'replace && with \|\| in read_lines',
   # Smaller pieces of a long search hit read the same matches in more rows.
   'src/query/search\.rs:\d+:\d+: replace \* with \+$',
   # Pieces that never advance, or one piece for the whole text, whose highlight
@@ -87,8 +88,12 @@ exclude_re = [
   # SQL timeout error: these only move where the error string truncates, never
   # changing any query answer, completeness, coverage, or cursor.
   'src/counting\.rs:\d+:\d+: replace > with (==|<|>=) in plan$',
+  # The stored digest of a record over 16 MiB then covers more than is read of
+  # it again, so a log that only grew is compared from its start: more work, the
+  # same rows.
+  'src/store/files\.rs:\d+:\d+: replace - with \+ in read_record',
   # A reader that never reports end of input hangs; the timeout is the detection.
-  'replace read_record -> (io::)?Result<\(u64, bool, bool\)> with Ok\(\(1, true, (true|false)\)\)',
+  'replace read_record -> io::Result<\(u64, bool\)> with Ok\(\([01], true\)\)',
   # Sessidx never spawns a process and opens the lock file close-on-exec, so
   # closing it releases the lock. The unlock matters only in a test process that
   # forks while holding it, a window only an unsafe pre_exec hook can hold open;

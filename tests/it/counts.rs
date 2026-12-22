@@ -95,7 +95,6 @@ fn counts_select_by_program_and_shared_filters_and_sql_is_read_only() {
                 since: Some("2026-10-01T00:00:00Z".parse().unwrap()),
                 until: Some("2026-10-02T00:00:00Z".parse().unwrap()),
                 cwd: Some("/synthetic".into()),
-                ..Filters::default()
             };
             assert_eq!(
                 counting::count(&store.db, metric, &[], Some("rg"), &filters).unwrap(),
@@ -133,8 +132,8 @@ fn doctor_reports_stored_coverage_gaps_and_sql_bounds() {
     for (key, expected) in [
         ("files", 1),
         ("sessions", 1),
-        ("events", 4),
-        ("canonical_events", 4),
+        ("events", 2),
+        ("canonical_events", 2),
         ("parse_errors", 1),
         ("incomplete_files", 1),
         ("sessions_with_unknown_kind", 1),
@@ -338,17 +337,18 @@ fn counts_equal_the_public_views_over_copied_history() {
                 t.map(|t| format!(" AND e.ts{op}'{}'", stored_time(t.parse().unwrap())))
             })
             .collect::<String>();
-        let call = "EXISTS(SELECT 1 FROM commands cp WHERE cp.event_id=e.id AND cp.program='rg')";
+        let call =
+            "EXISTS(SELECT 1 FROM command_rows cp WHERE cp.event_id=e.id AND cp.program='rg')";
         // A result's call is any copy of it in the result's session.
-        let result = "EXISTS(SELECT 1 FROM commands cp JOIN events ce ON ce.id=cp.event_id WHERE ce.agent=e.agent AND ce.session_id=e.session_id AND ce.call_id=e.call_id AND ce.kind IN ('tool_call','server_tool_call') AND cp.program='rg')";
-        let unresolved_call =
-            format!("EXISTS(SELECT 1 FROM commands cp WHERE cp.event_id=e.id AND {unresolved})");
-        let unresolved_result = format!(
-            "EXISTS(SELECT 1 FROM commands cp JOIN events ce ON ce.id=cp.event_id WHERE ce.agent=e.agent AND ce.session_id=e.session_id AND ce.call_id=e.call_id AND ce.kind IN ('tool_call','server_tool_call') AND {unresolved})"
+        let calls_of_result = "SELECT 1 FROM command_rows cp JOIN events ce ON ce.id=cp.event_id JOIN event_rows cr ON cr.id=ce.id JOIN event_rows er ON er.id=e.id WHERE ce.agent=e.agent AND ce.session_id=e.session_id AND cr.call_id=er.call_id AND ce.kind IN ('tool_call','server_tool_call')";
+        let result = format!("EXISTS({calls_of_result} AND cp.program='rg')");
+        let unresolved_call = format!(
+            "EXISTS(SELECT 1 FROM command_rows cp WHERE cp.event_id=e.id AND {unresolved})"
         );
+        let unresolved_result = format!("EXISTS({calls_of_result} AND {unresolved})");
         let (call, result) = match program {
             None => ("1", "1"),
-            Some(_) => (call, result),
+            Some(_) => (call, result.as_str()),
         };
         let denied = "EXISTS(SELECT 1 FROM denials d WHERE d.event_id=e.id)";
         let unknown_reason =
@@ -363,7 +363,7 @@ fn counts_equal_the_public_views_over_copied_history() {
                         "c.parsed=1 AND c.program IS NULL".into(),
                     ),
                 ],
-                format!("{events} JOIN commands c ON c.event_id=e.id WHERE e.kind='tool_call'"),
+                format!("{events} JOIN command_rows c ON c.event_id=e.id WHERE e.kind='tool_call'"),
             ),
             (
                 Metric::Failures,
@@ -498,7 +498,7 @@ fn failure_count_work_follows_the_selected_calls() {
             None,
         )
         .unwrap();
-    store.db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<200000) INSERT INTO event_rows(file_id,line_no,byte_off,byte_len,ordinal,raw_hash,ts,role,role_source,kind,kind_source,model_source,ok_source,line_role_first,canonical,call_ok_source) SELECT r.file_id,n.i+100,r.byte_off,r.byte_len,0,r.raw_hash,'2020-01-01T00:00:00.000Z',r.role,r.role_source,r.kind,r.kind_source,r.model_source,r.ok_source,1,1,CASE WHEN r.kind='tool_call' THEN 'none' END FROM n JOIN event_rows r ON r.id=1;").unwrap();
+    store.db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<200000) INSERT INTO event_rows(transcript_id,line_no,ordinal,ts,role,kind,ok_source,canonical) SELECT r.transcript_id,n.i+100,0,'2020-01-01T00:00:00.000Z',r.role,r.kind,r.ok_source,1 FROM n JOIN event_rows r ON r.id=1;").unwrap();
     let steps = Arc::new(AtomicUsize::new(0));
     let counter = steps.clone();
     store
@@ -542,7 +542,7 @@ fn failure_count_work_follows_the_selected_calls() {
 #[test]
 fn canonical_events_are_the_first_ranked_copy_of_each_native_event() {
     let (_dir, store) = copied_history();
-    let ranked = "SELECT * FROM events WHERE id IN (SELECT id FROM (SELECT e.id, row_number() OVER (PARTITION BY s.agent, CASE WHEN e.native_id IS NULL THEN 'row:'||e.id ELSE 'native:'||e.native_id END, e.kind ORDER BY coalesce(s.started_at,'9999'),s.path,e.line_no,e.ordinal) AS copy_rank FROM events e JOIN sessions s ON s.file_id=e.file_id) WHERE copy_rank=1)";
+    let ranked = "SELECT * FROM events WHERE id IN (SELECT id FROM (SELECT e.id, row_number() OVER (PARTITION BY s.agent, CASE WHEN r.native_id IS NULL THEN 'row:'||e.id ELSE 'native:'||hex(r.native_id) END, e.kind ORDER BY coalesce(s.started_at,'9999'),s.path,e.line_no,e.ordinal) AS copy_rank FROM events e JOIN event_rows r ON r.id=e.id JOIN sessions s ON s.file_id=e.file_id) WHERE copy_rank=1)";
     let rows = |sql: &str| -> i64 { store.db.query_row(sql, [], |r| r.get(0)).unwrap() };
     let canonical = rows("SELECT count(*) FROM canonical_events");
     assert!(canonical < rows("SELECT count(*) FROM events"));
@@ -604,9 +604,9 @@ fn whole_days_are_counted_from_daily_counts_not_events() {
     };
     let indexed_calls = [None, Some("rg")].map(|p| calls(&store, p, &Filters::default()));
     // 200,000 canonical `rg` calls on one earlier day, with their daily rows.
-    store.db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<200000) INSERT INTO event_rows(file_id,line_no,byte_off,byte_len,ordinal,raw_hash,ts,role,role_source,kind,kind_source,model,model_source,ok_source,line_role_first,canonical,call_ok_source) SELECT r.file_id,n.i+100,r.byte_off,r.byte_len,0,r.raw_hash,'2020-01-01T12:00:00.000Z',r.role,r.role_source,r.kind,r.kind_source,r.model,r.model_source,r.ok_source,1,1,'none' FROM n JOIN event_rows r ON r.id=(SELECT min(id) FROM event_rows WHERE kind='tool_call');
-     INSERT INTO daily_counts SELECT file_id,'2020-01-01',kind,role,model,1,200000,0,0,0,0,0,0,200000,0,200000,0,0 FROM event_rows WHERE id=(SELECT min(id) FROM event_rows WHERE kind='tool_call');
-     INSERT INTO daily_program_counts SELECT file_id,'2020-01-01',kind,role,model,'rg',200000,0,0,0,0,0,200000 FROM event_rows WHERE id=(SELECT min(id) FROM event_rows WHERE kind='tool_call');").unwrap();
+    store.db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<200000) INSERT INTO event_rows(transcript_id,line_no,ordinal,ts,role,kind,model,ok_source,canonical) SELECT r.transcript_id,n.i+100,0,'2020-01-01T12:00:00.000Z',r.role,r.kind,r.model,r.ok_source,1 FROM n JOIN event_rows r ON r.id=(SELECT min(id) FROM event_rows WHERE kind='tool_call');
+     INSERT INTO daily_counts SELECT transcript_id,'2020-01-01',kind,role,model,1,200000,0,0,0,0,0,0,200000,0,200000,0,0 FROM event_rows WHERE id=(SELECT min(id) FROM event_rows WHERE kind='tool_call');
+     INSERT INTO daily_program_counts SELECT transcript_id,'2020-01-01',kind,role,model,'rg',200000,0,0,0,0,0,200000 FROM event_rows WHERE id=(SELECT min(id) FROM event_rows WHERE kind='tool_call');").unwrap();
     let steps = Arc::new(AtomicUsize::new(0));
     let counter = steps.clone();
     store
@@ -687,7 +687,7 @@ fn planner_statistics_guide_join_order_without_regressing_counts() {
     // One file alone past 10,000 lines still stays below the multi-file threshold.
     store
         .db
-        .execute("UPDATE files SET lines_indexed=20000 WHERE id=1", [])
+        .execute("UPDATE files SET records_indexed=20000 WHERE id=1", [])
         .unwrap();
     store.refresh(&roots, false, None).unwrap();
     assert!(!sessidx::store::has_statistics(&store.db).unwrap());
@@ -695,34 +695,33 @@ fn planner_statistics_guide_join_order_without_regressing_counts() {
     store
         .db
         .execute_batch(
-            "UPDATE files SET lines_indexed=1;
+            "UPDATE files SET records_indexed=1;
              WITH RECURSIVE f(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM f WHERE i<10)
-             INSERT INTO files(id,path,agent,dev,inode,size,mtime,prefix_hash,prefix_len,lines_indexed,state_json,parser)
-             SELECT 50+i,'/synthetic/tiny-'||i||'.jsonl','claude',0,50+i,0,'0','',0,1,'{}',6 FROM f;",
+             INSERT INTO files(id,path,source,dev,inode,size,stamp,records_indexed,state_json,parser,status)
+             SELECT 50+i,'/synthetic/tiny-'||i||'.jsonl','claude',0,50+i,0,'0',1,'{}',6,'ready' FROM f;",
         )
         .unwrap();
     store.refresh(&roots, false, None).unwrap();
     assert!(!sessidx::store::has_statistics(&store.db).unwrap());
-    // Populate 50,000 events, usage rows, and 2,000 historical usage_passes across 100
+    // Populate 50,000 events, requests, and 2,000 historical passes across 100
     // synthetic files beside 1 denial, passing both thresholds.
     store
         .db
         .execute_batch(
             "WITH RECURSIVE f(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM f WHERE i<100)
-             INSERT INTO files(id,path,agent,dev,inode,size,mtime,prefix_hash,prefix_len,lines_indexed,state_json,parser)
-             SELECT 100+i,'/synthetic/bulk-'||i||'.jsonl','claude',0,i,0,'0','',0,500,'{}',6 FROM f;
-             INSERT INTO sessions(file_id,agent,session_id,session_kind,session_kind_source,path,cwd,started_at)
-             SELECT id,agent,'bulk-'||id,'main','synthetic',path,'/synthetic','2026-01-01T00:00:00.000Z' FROM files WHERE id>100;
+             INSERT INTO files(id,path,source,dev,inode,size,stamp,records_indexed,state_json,parser,status)
+             SELECT 100+i,'/synthetic/bulk-'||i||'.jsonl','claude',0,i,0,'0',500,'{}',6,'ready' FROM f;
+             INSERT INTO transcripts(id,file_id,path,agent,session_id,session_kind,cwd,started_at)
+             SELECT id,id,path,source,'bulk-'||id,'main','/synthetic','2026-01-01T00:00:00.000Z' FROM files WHERE id>100;
              WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50000)
-             INSERT INTO event_rows(file_id,line_no,byte_off,byte_len,ordinal,raw_hash,ts,role,role_source,kind,kind_source,model,model_source,ok_source,line_role_first,canonical)
-             SELECT 101+(i%100),i+100,0,10,0,r.raw_hash,'2026-09-15T00:00:00.000Z','assistant','message.role','message','message','claude-sonnet','message.model','none',1,1
-             FROM n JOIN event_rows r ON r.id=1;
-             INSERT INTO usage_rows(event_id,file_id,ts,model,finished,selected,input,output)
-             SELECT id,file_id,ts,model,1,1,10,5 FROM event_rows WHERE file_id>100;
-             INSERT INTO usage_passes(event_id,pass,kind,model,input,output)
-             SELECT event_id,0,'message',model,8,4 FROM usage_rows WHERE file_id>100 LIMIT 2000;
-             INSERT INTO denials(event_id,source,class,producer,reason_id)
-             SELECT min(id),'hook','policy','agent-guard','test-rule' FROM event_rows WHERE file_id<=100;",
+             INSERT INTO event_rows(transcript_id,line_no,ordinal,ts,role,kind,model,canonical)
+             SELECT 101+(i%100),i+100,0,'2026-09-15T00:00:00.000Z','assistant','message','claude-sonnet',1 FROM n;
+             INSERT INTO request_rows(transcript_id,line_no,ts,model,canonical,finished,uncached_input_tokens,output_tokens)
+             SELECT transcript_id,line_no,ts,model,1,1,10,5 FROM event_rows WHERE transcript_id>100;
+             INSERT INTO pass_rows(request_id,pass,kind,model,uncached_input_tokens,output_tokens)
+             SELECT id,0,'message',model,8,4 FROM request_rows WHERE transcript_id>100 LIMIT 2000;
+             INSERT INTO denial_rows(event_id,source,class,producer,reason_id)
+             SELECT min(id),'hook','policy','agent-guard','test-rule' FROM event_rows WHERE transcript_id<=100;",
         )
         .unwrap();
     // An unbudgeted refresh now stores planner statistics.
@@ -777,7 +776,9 @@ fn planner_statistics_guide_join_order_without_regressing_counts() {
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert!(
-        denial_plan.first().is_some_and(|s| s.starts_with("SCAN d")),
+        denial_plan
+            .first()
+            .is_some_and(|s| s.starts_with("SCAN denials_row")),
         "denials join should drive from denials after ANALYZE: {denial_plan:?}"
     );
     // Windowed, session-scoped, and empty-window usage counts stay bounded with statistics

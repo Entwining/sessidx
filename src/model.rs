@@ -8,10 +8,14 @@
 
 use crate::{
     normalize::Digest,
+    query::Role,
     redaction::{Label, Redacted},
+    shell::Site,
 };
 use clap::ValueEnum;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// The command-line spelling of a value, which is also the text stored and reported for it.
 pub fn name(value: impl ValueEnum) -> String {
@@ -33,39 +37,13 @@ pub enum SessionKind {
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EventKind {
-    Message,
-    ToolCall,
-    ServerToolCall,
-    ToolResult,
-    ServerToolResult,
-    ToolOutput,
-    Communication,
-    Context,
-}
-
-impl EventKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Message => "message",
-            Self::ToolCall => "tool_call",
-            Self::ServerToolCall => "server_tool_call",
-            Self::ToolResult => "tool_result",
-            Self::ServerToolResult => "server_tool_result",
-            Self::ToolOutput => "tool_output",
-            Self::Communication => "communication",
-            Self::Context => "context",
-        }
-    }
-}
-
 /// What a transcript has established so far, carried across appends.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
     pub first_ts: Option<String>,
+    /// The earliest and the latest time of any record.
+    pub times: Option<(Timestamp, Timestamp)>,
     /// The transcript's own identity is fixed by the first record that states
     /// it; copied history later in the file carries other sessions' identities.
     /// Rule: docs/formats.md `transcript_identity`.
@@ -73,11 +51,9 @@ pub struct State {
     pub session_id: Label,
     pub parent_id: Option<Label>,
     pub session_kind: SessionKind,
-    pub session_kind_source: String,
     /// The directory the session started in.
     pub cwd: Label,
     pub model: Option<Label>,
-    pub model_source: String,
 }
 
 /// The tokens one model request or pass used, as its record states them.
@@ -94,25 +70,13 @@ pub struct Usage {
     pub reasoning: Option<i64>,
 }
 
-/// One model pass of a request that lists several, such as an advisor's.
+/// One model pass of a request that lists several, such as an advisor's. No
+/// row takes a pass's `reasoning`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pass {
     pub kind: Label,
     pub model: Option<Label>,
     pub usage: Usage,
-}
-
-/// What one record states about the token usage of the model request its
-/// event belongs to. `finished` is whether the record states that the
-/// response ended, and `stop_reason` why, in the agent's own words. Rules:
-/// docs/formats.md `usage_snapshot`, `request_stop_reason`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Request {
-    pub finished: bool,
-    pub stop_reason: Option<Label>,
-    pub route: Option<Route>,
-    pub usage: Usage,
-    pub passes: Vec<Pass>,
 }
 
 /// Evidence of where a request was sent, as the field named by `source`
@@ -124,28 +88,134 @@ pub struct Route {
     pub source: &'static str,
 }
 
-/// A record in which the agent states that a model request failed. `source`
-/// names that record. Rule: docs/formats.md `request_errors`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RequestError {
+/// How a call ended, as one result states it. `source` is the `ok_source`
+/// column: `flag`, `exit_code`, `text`, `default`, or `none` where nothing
+/// says whether it succeeded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    pub ok: Option<bool>,
     pub source: &'static str,
-    pub status: Option<i64>,
-    pub code: Option<Label>,
-    pub retry_attempt: Option<i64>,
-    pub route: Option<Route>,
+    pub exit_code: Option<i64>,
 }
 
-/// A compaction of a session's context, the context sizes its record states,
-/// the usage of the calls that wrote its summary, and the native ID of the
-/// request that wrote it. Rules: docs/formats.md `compaction_records`,
-/// `codex_compaction_request`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Compaction {
-    pub trigger: &'static str,
-    pub pre_tokens: Option<i64>,
-    pub post_tokens: Option<i64>,
-    pub summary: Option<Usage>,
-    pub request_id: Option<Digest>,
+impl Default for Outcome {
+    fn default() -> Self {
+        Self {
+            ok: None,
+            source: "none",
+            exit_code: None,
+        }
+    }
+}
+
+impl Outcome {
+    /// What a record's own error flag says, where it has one.
+    pub fn flag(ok: Option<bool>) -> Self {
+        Self {
+            ok,
+            source: if ok.is_some() { "flag" } else { "none" },
+            exit_code: None,
+        }
+    }
+}
+
+/// Who asked for a compaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trigger {
+    Auto,
+    Manual,
+    Unknown,
+}
+
+impl Trigger {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// One thing an adapter read from a record: one variant per kind of row, so an
+/// adapter cannot give a message an outcome. Each `id` is the digest of the ID
+/// the agent gave the thing, by which copies of it are told. What a record
+/// states about its whole transcript is in [`State`], and its time is the
+/// record's.
+#[derive(Clone, Debug)]
+pub enum Item {
+    /// The text of a record; a record without text gives none. Rule:
+    /// docs/formats.md `textless_record`.
+    Message {
+        role: Role,
+        /// Whether the agent's own program put this text into the user's role.
+        synthetic: bool,
+        text: Redacted,
+        truncated: bool,
+        id: Option<Digest>,
+        /// The model this record names; without one the message has the
+        /// state's. A reply Claude Code made itself names `<synthetic>`,
+        /// which the state does not take.
+        model: Option<Label>,
+    },
+    Call {
+        tool: Label,
+        /// The arguments, not yet redacted: the core stores them as text and
+        /// reads the command line of a shell tool from them.
+        input: Value,
+        /// The command sites, where the input is no command line that the
+        /// adapter's `shells` names but holds commands all the same.
+        sites: Option<Vec<Site>>,
+        call: Option<Digest>,
+        id: Option<Digest>,
+        /// Whether the model's provider ran the tool.
+        server: bool,
+    },
+    Result {
+        call: Option<Digest>,
+        id: Option<Digest>,
+        /// The tool, where the result names it itself.
+        tool: Option<Label>,
+        /// Not yet redacted: the core stores a redacted prefix of it.
+        output: Value,
+        /// `None` for a result of a tool that the model's provider ran, of
+        /// which no outcome is stored.
+        outcome: Option<Outcome>,
+        denials: Vec<Denial>,
+    },
+    /// Output that no call returned, such as diagnostics the harness added.
+    Output { output: Value, id: Option<Digest> },
+    /// A message between agents.
+    Communication { text: Redacted, id: Option<Digest> },
+    /// The model request a record belongs to. `finished` is whether the record
+    /// states that the response ended. Rule: docs/formats.md `usage_snapshot`.
+    Request {
+        id: Option<Digest>,
+        finished: bool,
+        route: Option<Route>,
+        usage: Usage,
+        passes: Vec<Pass>,
+    },
+    /// The agent states that a model request failed. `source` names that
+    /// record. Rule: docs/formats.md `request_errors`.
+    RequestError {
+        id: Option<Digest>,
+        source: &'static str,
+        http_status: Option<i64>,
+        code: Option<Label>,
+        retry_attempt: Option<i64>,
+        route: Option<Route>,
+    },
+    /// A compaction of a session's context, with the context sizes before and
+    /// after it and the ID of the request that wrote the summary. Rules:
+    /// docs/formats.md `compaction_records`, `codex_compaction_request`.
+    Compaction {
+        id: Option<Digest>,
+        trigger: Trigger,
+        before: Option<i64>,
+        after: Option<i64>,
+        request: Option<Digest>,
+    },
 }
 
 /// One recognized denial of a tool call: the channel that recorded it, and
@@ -195,68 +265,6 @@ impl Denial {
             } else {
                 "unknown".into()
             },
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Event {
-    pub native_id: Option<Digest>,
-    pub ts: Option<String>,
-    pub model: Option<Label>,
-    pub role: Label,
-    pub role_source: &'static str,
-    pub kind: EventKind,
-    pub kind_source: &'static str,
-    pub text: Option<Redacted>,
-    pub text_truncated: bool,
-    pub tool: Option<Label>,
-    pub call_id: Option<Digest>,
-    pub command: Option<String>,
-    pub sites: Vec<crate::shell::Site>,
-    pub ok: Option<bool>,
-    pub ok_source: &'static str,
-    pub exit_code: Option<i64>,
-    pub denials: Vec<Denial>,
-    pub request: Option<Request>,
-    pub error: Option<RequestError>,
-    pub compaction: Option<Compaction>,
-}
-
-impl Event {
-    /// The event of a record that holds no message or tool, which keeps its
-    /// location and native ID.
-    pub fn context(v: &serde_json::Value) -> Self {
-        let mut e = Self::new("unknown", EventKind::Context, "root.type");
-        e.role_source = "none";
-        e.ts = crate::normalize::timestamp(v);
-        e.native_id =
-            crate::normalize::native_id(v, "uuid").or_else(|| crate::normalize::native_id(v, "id"));
-        e
-    }
-
-    pub fn new(role: &str, kind: EventKind, source: &'static str) -> Self {
-        Self {
-            native_id: None,
-            ts: None,
-            model: None,
-            role: Label::new(role),
-            role_source: source,
-            kind,
-            kind_source: source,
-            text: None,
-            text_truncated: false,
-            tool: None,
-            call_id: None,
-            command: None,
-            sites: Vec::new(),
-            ok: None,
-            ok_source: "none",
-            exit_code: None,
-            denials: Vec::new(),
-            request: None,
-            error: None,
-            compaction: None,
         }
     }
 }

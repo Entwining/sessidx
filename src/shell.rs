@@ -11,6 +11,17 @@ pub struct Site {
     pub parsed: bool,
 }
 
+impl Site {
+    /// A command line that could not be read.
+    pub fn opaque() -> Self {
+        Self {
+            program: None,
+            argv: Vec::new(),
+            parsed: false,
+        }
+    }
+}
+
 pub fn sites(source: &str) -> Vec<Site> {
     let mut out = Vec::new();
     if source.len() > 256 * 1024 || program(source, &mut out, 0).is_err() {

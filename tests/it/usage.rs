@@ -53,21 +53,21 @@ fn claude_requests_take_their_final_record_and_list_passes() {
     assert_eq!(
         rows(
             &store,
-            "SELECT line_no,model,input,cache_read,cache_write,cache_write_5m,cache_write_1h,output,reasoning,finished,stop_reason,route,route_source FROM requests ORDER BY line_no"
+            "SELECT line_no,model,input,cache_read,cache_write,cache_write_5m,cache_write_1h,output,reasoning,route,route_source FROM requests ORDER BY line_no"
         ),
         [
-            "3 claude-model 3 100 50 30 10 40 12 1 end_turn msg message.id",
-            "4 claude-model 5 10 0 - - 7 - 1 tool_use msg message.id",
-            "5 gateway/other-model 2 - - - - 3 - 1 end_turn gen message.id",
-            "10 claude-model 1 - - - - 6 - 0 - msg message.id",
-            "11 claude-model 2 - - - - 4 - 1 end_turn msg message.id",
-            "13 claude-model 1 - - - - 8 - 1 max_tokens msg_vrtx message.id",
+            "3 claude-model 3 100 50 30 10 40 12 msg message.id",
+            "4 claude-model 5 10 0 - - 7 - msg message.id",
+            "5 gateway/other-model 2 - - - - 3 - gen message.id",
+            "10 claude-model 1 - - - - 6 - msg message.id",
+            "11 claude-model 2 - - - - 4 - msg message.id",
+            "13 claude-model 1 - - - - 8 - msg_vrtx message.id",
         ]
     );
     assert_eq!(
-        rows(&store, "SELECT count(*) FROM usage_rows"),
+        rows(&store, "SELECT count(*) FROM request_rows"),
         ["8"],
-        "every record of a message keeps its usage row"
+        "every record of a message keeps its request row"
     );
     // A pass without a model is the executor's, and its tokens are its own,
     // not the request's; a single pass, or a pass list with a pass that does
@@ -104,14 +104,14 @@ fn codex_requests_come_from_records_or_moved_totals() {
     assert_eq!(
         rows(
             &store,
-            "SELECT line_no,model,input,cache_read,cache_write,output,reasoning,native_id IS NOT NULL,route,route_source FROM requests ORDER BY line_no"
+            "SELECT line_no,model,input,cache_read,cache_write,output,reasoning,route,route_source FROM requests ORDER BY line_no"
         ),
         [
-            "4 gpt-model 60 20 - 20 5 0 synthetic-provider session_meta.model_provider",
-            "6 gpt-model 10 30 - 10 0 0 synthetic-provider session_meta.model_provider",
-            "7 gpt-model 90 100 10 30 10 1 synthetic-provider session_meta.model_provider",
-            "10 gpt-model 50 250 0 5 0 1 synthetic-provider session_meta.model_provider",
-            "12 gpt-model 30 40 - 6 2 1 synthetic-provider session_meta.model_provider",
+            "4 gpt-model 60 20 - 20 5 synthetic-provider session_meta.model_provider",
+            "6 gpt-model 10 30 - 10 0 synthetic-provider session_meta.model_provider",
+            "7 gpt-model 90 100 10 30 10 synthetic-provider session_meta.model_provider",
+            "10 gpt-model 50 250 0 5 0 synthetic-provider session_meta.model_provider",
+            "12 gpt-model 30 40 - 6 2 synthetic-provider session_meta.model_provider",
         ]
     );
     // A rollout that continues a compacted thread starts with the record its
@@ -160,13 +160,13 @@ fn pi_entries_are_requests_and_cache_warm_is_not() {
     assert_eq!(
         rows(
             &store,
-            "SELECT line_no,model,input,cache_read,cache_write,cache_write_5m,cache_write_1h,output,reasoning,stop_reason,route,route_source FROM requests ORDER BY line_no"
+            "SELECT line_no,model,input,cache_read,cache_write,cache_write_5m,cache_write_1h,output,reasoning,route,route_source FROM requests ORDER BY line_no"
         ),
         [
-            "3 pi-model 10 100 20 - 20 4 3 toolUse synthetic-provider message.provider",
-            "4 pi-model 0 0 0 - - 0 - error synthetic-provider message.provider",
-            "5 pi-model 1 0 0 - - 3 9 stop - -",
-            "8 pi-model 0 0 0 - - 0 - aborted synthetic-provider message.provider",
+            "3 pi-model 10 100 20 - 20 4 3 synthetic-provider message.provider",
+            "4 pi-model 0 0 0 - - 0 - synthetic-provider message.provider",
+            "5 pi-model 1 0 0 - - 3 9 - -",
+            "8 pi-model 0 0 0 - - 0 - synthetic-provider message.provider",
         ]
     );
 }
@@ -193,11 +193,11 @@ fn compactions_count_once_with_their_trigger_and_sizes() {
     assert_eq!(
         rows(
             &store,
-            "SELECT trigger,pre_tokens,post_tokens,model,summary_input FROM compactions ORDER BY id"
+            "SELECT trigger,pre_tokens,post_tokens,model FROM compactions ORDER BY line_no"
         ),
         [
-            "auto 150000 20000 gateway/other-model -",
-            "manual 90000 - gateway/other-model -"
+            "auto 150000 20000 gateway/other-model",
+            "manual 90000 - gateway/other-model"
         ]
     );
     let codex = include_str!("../fixtures/usage-codex.jsonl");
@@ -222,7 +222,7 @@ fn compactions_count_once_with_their_trigger_and_sizes() {
     assert_eq!(
         rows(
             &store,
-            "SELECT c.path LIKE '%fork%',c.line_no,c.trigger,c.pre_tokens,r.path LIKE '%fork%',r.line_no FROM compactions c LEFT JOIN requests r ON r.id=c.request_id ORDER BY c.id"
+            "SELECT c.path LIKE '%fork%',c.line_no,c.trigger,c.pre_tokens,r.path LIKE '%fork%',r.line_no FROM compactions c LEFT JOIN requests r ON r.id=c.request_id ORDER BY c.path,c.line_no"
         ),
         [
             "0 10 unknown - 0 10",
@@ -237,9 +237,9 @@ fn compactions_count_once_with_their_trigger_and_sizes() {
     assert_eq!(
         rows(
             &store,
-            "SELECT trigger,pre_tokens,post_tokens,summary_input,summary_output,summary_cache_read,summary_cache_write FROM compactions"
+            "SELECT trigger,pre_tokens,post_tokens FROM compactions"
         ),
-        ["unknown 120000 - 500 50 7 3"]
+        ["unknown 120000 -"]
     );
 }
 
@@ -369,8 +369,8 @@ fn usage_count_work_follows_its_records() {
         ],
     );
     // Earlier events of another session, each a request, outside the window.
-    store.db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<200000) INSERT INTO event_rows(file_id,line_no,byte_off,byte_len,ordinal,raw_hash,ts,role,role_source,kind,kind_source,model_source,ok_source,line_role_first,canonical) SELECT r.file_id,n.i+100,r.byte_off,r.byte_len,0,r.raw_hash,'2020-01-01T00:00:00.000Z',r.role,r.role_source,r.kind,r.kind_source,r.model_source,r.ok_source,1,1 FROM n JOIN event_rows r ON r.id=(SELECT min(id) FROM event_rows WHERE file_id=(SELECT file_id FROM sessions WHERE session_id='usage-other'));
-     INSERT INTO usage_rows(event_id,file_id,ts,model,finished,selected,input,output) SELECT id,file_id,ts,'old-model',1,1,1,1 FROM event_rows WHERE line_no>100;").unwrap();
+    store.db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<200000) INSERT INTO event_rows(transcript_id,line_no,ordinal,ts,role,kind,ok_source,canonical) SELECT r.transcript_id,n.i+100,0,'2020-01-01T00:00:00.000Z',r.role,r.kind,r.ok_source,1 FROM n JOIN event_rows r ON r.id=(SELECT min(e.id) FROM event_rows e JOIN transcripts t ON t.id=e.transcript_id WHERE t.session_id='usage-other');
+     INSERT INTO request_rows(transcript_id,line_no,ts,model,canonical,finished,uncached_input_tokens,output_tokens) SELECT transcript_id,line_no,ts,'old-model',1,1,1,1 FROM event_rows WHERE line_no>100;").unwrap();
     let steps = Arc::new(AtomicUsize::new(0));
     let counter = steps.clone();
     store
@@ -436,7 +436,7 @@ fn request_errors_are_the_records_that_state_a_failure() {
     assert_eq!(
         rows(
             &store,
-            "SELECT path LIKE '%resumed%',line_no,source,model,status,code,retry_attempt,route,route_source FROM request_errors ORDER BY id"
+            "SELECT path LIKE '%resumed%',line_no,source,model,status,code,retry_attempt,route,route_source FROM request_errors ORDER BY path,line_no"
         ),
         [
             "0 14 api_error claude-model 429 - 1 req_vrtx error.requestId",

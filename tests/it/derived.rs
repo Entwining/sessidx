@@ -13,77 +13,81 @@ use std::{
 };
 
 /// `canonical` by its definition, read from the rows: the first copy of each
-/// native event by its session's start, path, and position.
-const FIRST_COPIES: &str = "SELECT r.id FROM event_rows r JOIN sessions s ON s.file_id=r.file_id
+/// native event by its transcript's start, path, and position.
+const FIRST_COPIES: &str = "SELECT r.id FROM event_rows r JOIN transcripts s ON s.id=r.transcript_id
  WHERE r.native_id IS NULL OR NOT EXISTS (
-  SELECT 1 FROM event_rows r2 JOIN sessions s2 ON s2.file_id=r2.file_id
+  SELECT 1 FROM event_rows r2 JOIN transcripts s2 ON s2.id=r2.transcript_id
   WHERE r2.native_id=r.native_id AND r2.kind=r.kind AND r2.id<>r.id AND s2.agent=s.agent
   AND (coalesce(s2.started_at,'9999'),s2.path,r2.line_no,r2.ordinal) < (coalesce(s.started_at,'9999'),s.path,r.line_no,r.ordinal))";
 
-/// `call_ok` and `call_ok_source` by their definition, read from the rows, for
+/// A call's `ok` and `ok_source` by their definition, read from the rows, for
 /// every tool call rather than only first copies.
 const OUTCOMES: &str = "SELECT c.id,
  (SELECT CASE WHEN sum(r.ok=0)>0 THEN 0 WHEN sum(r.ok=1)>0 THEN 1 END
-  FROM sessions rs JOIN event_rows r ON r.file_id=rs.file_id
+  FROM transcripts rs JOIN event_rows r ON r.transcript_id=rs.id
   WHERE rs.agent=cs.agent AND rs.session_id=cs.session_id AND r.call_id=c.call_id AND r.kind='tool_result'),
  (SELECT CASE WHEN sum(r.ok=0 AND r.ok_source='flag')>0 THEN 'flag'
+              WHEN sum(r.ok=0 AND r.ok_source='exit_code')>0 THEN 'exit_code'
               WHEN sum(r.ok=0 AND r.ok_source='text')>0 THEN 'text'
               WHEN sum(r.ok_source='flag')>0 THEN 'flag'
+              WHEN sum(r.ok_source='exit_code')>0 THEN 'exit_code'
               WHEN sum(r.ok_source='text')>0 THEN 'text'
               WHEN sum(r.ok_source='default')>0 THEN 'default' ELSE 'none' END
-  FROM sessions rs JOIN event_rows r ON r.file_id=rs.file_id
+  FROM transcripts rs JOIN event_rows r ON r.transcript_id=rs.id
   WHERE rs.agent=cs.agent AND rs.session_id=cs.session_id AND r.call_id=c.call_id AND r.kind='tool_result')
- FROM event_rows c JOIN sessions cs ON cs.file_id=c.file_id WHERE c.kind='tool_call'";
+ FROM event_rows c JOIN transcripts cs ON cs.id=c.transcript_id WHERE c.kind='tool_call'";
 
-/// `daily_counts` as the sums over each file, UTC day, and grouping fields of
-/// its events, their stored derived columns, shell sites, and denials.
+/// `daily_counts` as the sums over each transcript, UTC day, and grouping
+/// fields of its events, their stored derived columns, shell sites, and denials.
 const DAILY_COUNTS: &str =
-    "SELECT e.file_id,substr(e.ts,1,10),e.kind,e.role,e.model,e.canonical,count(*),
- sum(e.call_ok IS 0),sum(e.call_ok IS 1),
- sum(EXISTS(SELECT 1 FROM denials d WHERE d.event_id=e.id)),
- sum(EXISTS(SELECT 1 FROM denials d WHERE d.event_id=e.id AND d.reason_id='unknown')),
- sum((SELECT count(*) FROM denials d WHERE d.event_id=e.id)),
- sum((SELECT count(*) FROM denials d WHERE d.event_id=e.id AND d.reason_id='unknown')),
- sum((SELECT count(*) FROM commands c WHERE c.event_id=e.id AND c.parsed=1)),
- sum((SELECT count(*) FROM commands c WHERE c.event_id=e.id AND c.parsed=1 AND c.program IS NULL)),
- sum(EXISTS(SELECT 1 FROM commands c WHERE c.event_id=e.id)),
- sum(EXISTS(SELECT 1 FROM commands c WHERE c.event_id=e.id AND c.parsed=0)),
- sum(EXISTS(SELECT 1 FROM commands c WHERE c.event_id=CASE e.kind WHEN 'tool_call' THEN e.id WHEN 'tool_result' THEN e.call_event_id END
+    "SELECT e.transcript_id,substr(e.ts,1,10),e.kind,e.role,e.model,e.canonical,count(*),
+ sum(e.kind='tool_call' AND e.ok IS 0),sum(e.kind='tool_call' AND e.ok IS 1),
+ sum(EXISTS(SELECT 1 FROM denial_rows d WHERE d.event_id=e.id)),
+ sum(EXISTS(SELECT 1 FROM denial_rows d WHERE d.event_id=e.id AND d.reason_id='unknown')),
+ sum((SELECT count(*) FROM denial_rows d WHERE d.event_id=e.id)),
+ sum((SELECT count(*) FROM denial_rows d WHERE d.event_id=e.id AND d.reason_id='unknown')),
+ sum((SELECT count(*) FROM command_rows c WHERE c.event_id=e.id AND c.parsed=1)),
+ sum((SELECT count(*) FROM command_rows c WHERE c.event_id=e.id AND c.parsed=1 AND c.program IS NULL)),
+ sum(EXISTS(SELECT 1 FROM command_rows c WHERE c.event_id=e.id)),
+ sum(EXISTS(SELECT 1 FROM command_rows c WHERE c.event_id=e.id AND c.parsed=0)),
+ sum(EXISTS(SELECT 1 FROM command_rows c WHERE c.event_id=CASE e.kind WHEN 'tool_call' THEN e.id WHEN 'tool_result' THEN e.call_event_id END
   AND (c.parsed=0 OR c.program IS NULL)))
  FROM event_rows e GROUP BY 1,2,3,4,5,6";
 
 /// `call_event_id` as each tool result's call: the first row, by transcript
 /// path and position, of a call or server call with its ID in its session.
-const CALL_EVENTS: &str = "SELECT r.id,(SELECT c.id FROM event_rows c JOIN sessions cs ON cs.file_id=c.file_id
+const CALL_EVENTS: &str = "SELECT r.id,(SELECT c.id FROM event_rows c JOIN transcripts cs ON cs.id=c.transcript_id
   WHERE cs.agent=rs.agent AND cs.session_id=rs.session_id AND c.call_id=r.call_id AND c.kind IN ('tool_call','server_tool_call')
   ORDER BY cs.path,c.line_no,c.ordinal LIMIT 1)
- FROM event_rows r JOIN sessions rs ON rs.file_id=r.file_id WHERE r.kind='tool_result'";
+ FROM event_rows r JOIN transcripts rs ON rs.id=r.transcript_id WHERE r.kind='tool_result'";
 
 /// `daily_program_counts` as the sums of `daily_counts` over first-copy tool
 /// calls and results, once per program their call's sites name.
 const PROGRAM_COUNTS: &str =
-    "SELECT e.file_id,substr(e.ts,1,10),e.kind,e.role,e.model,p.program,count(*),
- sum(e.call_ok IS 0),sum(e.call_ok IS 1),
- sum(EXISTS(SELECT 1 FROM denials d WHERE d.event_id=e.id)),
- sum(EXISTS(SELECT 1 FROM denials d WHERE d.event_id=e.id AND d.reason_id='unknown')),
- sum(EXISTS(SELECT 1 FROM commands c WHERE c.event_id=p.event_id AND (c.parsed=0 OR c.program IS NULL))),
- sum(CASE WHEN e.kind='tool_call' THEN (SELECT count(*) FROM commands c WHERE c.event_id=e.id AND c.program=p.program) ELSE 0 END)
- FROM event_rows e JOIN (SELECT DISTINCT event_id,program FROM commands WHERE program IS NOT NULL) p
+    "SELECT e.transcript_id,substr(e.ts,1,10),e.kind,e.role,e.model,p.program,count(*),
+ sum(e.kind='tool_call' AND e.ok IS 0),sum(e.kind='tool_call' AND e.ok IS 1),
+ sum(EXISTS(SELECT 1 FROM denial_rows d WHERE d.event_id=e.id)),
+ sum(EXISTS(SELECT 1 FROM denial_rows d WHERE d.event_id=e.id AND d.reason_id='unknown')),
+ sum(EXISTS(SELECT 1 FROM command_rows c WHERE c.event_id=p.event_id AND (c.parsed=0 OR c.program IS NULL))),
+ sum(CASE WHEN e.kind='tool_call' THEN (SELECT count(*) FROM command_rows c WHERE c.event_id=e.id AND c.program=p.program) ELSE 0 END)
+ FROM event_rows e JOIN (SELECT DISTINCT event_id,program FROM command_rows WHERE program IS NOT NULL) p
   ON p.event_id=CASE e.kind WHEN 'tool_call' THEN e.id WHEN 'tool_result' THEN e.call_event_id END
  WHERE e.canonical=1 GROUP BY 1,2,3,4,5,6";
 
-/// `selected` as the usage row of each request that `requests` reports: of the
+/// `canonical` as the row of each request that `requests` reports: of the
 /// records of a native request, a finished one before one that is not, then
-/// the first by its session's start and path, then the last in its transcript.
-const SELECTED: &str = "SELECT u.event_id FROM usage_rows u JOIN event_rows r ON r.id=u.event_id JOIN sessions s ON s.file_id=r.file_id
+/// the first by its transcript's start and path, then the last in it.
+const SELECTED: &str = "SELECT r.id FROM request_rows r JOIN transcripts s ON s.id=r.transcript_id
  WHERE r.native_id IS NULL OR NOT EXISTS (
-  SELECT 1 FROM usage_rows u2 JOIN event_rows r2 ON r2.id=u2.event_id JOIN sessions s2 ON s2.file_id=r2.file_id
-  WHERE r2.native_id=r.native_id AND r2.kind=r.kind AND r2.id<>r.id AND s2.agent=s.agent
-  AND (-u2.finished,coalesce(s2.started_at,'9999'),s2.path,-r2.line_no,-r2.ordinal) < (-u.finished,coalesce(s.started_at,'9999'),s.path,-r.line_no,-r.ordinal))";
+  SELECT 1 FROM request_rows r2 JOIN transcripts s2 ON s2.id=r2.transcript_id
+  WHERE r2.native_id=r.native_id AND r2.id<>r.id AND s2.agent=s.agent
+  AND (-r2.finished,coalesce(s2.started_at,'9999'),s2.path,-r2.line_no) < (-r.finished,coalesce(s.started_at,'9999'),s.path,-r.line_no))";
 
-/// Each session's timestamp bounds as the range of its events' timestamps.
-const BOUNDS: &str = "SELECT s.file_id,(SELECT min(ts) FROM event_rows WHERE file_id=s.file_id),
- (SELECT max(ts) FROM event_rows WHERE file_id=s.file_id) FROM sessions s";
+/// Each transcript's timestamp bounds as the range of its records' times.
+const BOUNDS: &str = "SELECT s.id,
+ (SELECT strftime('%Y-%m-%dT%H:%M:%fZ',min(ts_ms)/1000.0,'unixepoch') FROM records WHERE transcript_id=s.id),
+ (SELECT strftime('%Y-%m-%dT%H:%M:%fZ',max(ts_ms)/1000.0,'unixepoch') FROM records WHERE transcript_id=s.id)
+ FROM transcripts s";
 
 fn assert_derived(store: &Store, step: &str) {
     let differ = |stored: &str, defined: &str| -> i64 {
@@ -105,7 +109,7 @@ fn assert_derived(store: &Store, step: &str) {
     );
     assert_eq!(
         differ(
-            "SELECT id,call_ok,call_ok_source FROM event_rows WHERE kind='tool_call'",
+            "SELECT id,ok,ok_source FROM event_rows WHERE kind='tool_call'",
             OUTCOMES
         ),
         0,
@@ -130,20 +134,12 @@ fn assert_derived(store: &Store, step: &str) {
         "daily program counts after {step}"
     );
     assert_eq!(
-        differ("SELECT event_id FROM usage_rows WHERE selected=1", SELECTED),
+        differ("SELECT id FROM request_rows WHERE canonical=1", SELECTED),
         0,
         "selected usage after {step}"
     );
     assert_eq!(
-        differ(
-            "SELECT event_id,file_id,ts,model FROM usage_rows",
-            "SELECT r.id,r.file_id,r.ts,r.model FROM usage_rows u JOIN event_rows r ON r.id=u.event_id"
-        ),
-        0,
-        "usage event fields after {step}"
-    );
-    assert_eq!(
-        differ("SELECT file_id,min_ts,max_ts FROM sessions", BOUNDS),
+        differ("SELECT id,min_ts,max_ts FROM transcripts", BOUNDS),
         0,
         "session bounds after {step}"
     );
@@ -189,10 +185,12 @@ fn refresh(store: &mut Store, roots: &[Root], step: &str) -> Seen {
             .into_owned()
     };
     (
-        file("SELECT s.path FROM event_rows r JOIN sessions s ON s.file_id=r.file_id WHERE r.tool='Bash' AND r.canonical=1 AND s.agent='claude'"),
-        one("SELECT call_ok FROM event_rows r JOIN sessions s ON s.file_id=r.file_id WHERE s.agent='codex' AND r.kind='tool_call'").flatten(),
-        one("SELECT call_ok FROM event_rows r JOIN sessions s ON s.file_id=r.file_id WHERE s.path LIKE '%/claude/agent-x.jsonl' AND r.tool='Bash'").flatten(),
-        one("SELECT call_ok FROM event_rows r JOIN sessions s ON s.file_id=r.file_id WHERE s.path LIKE '%/other/agent-x.jsonl' AND r.tool='Read'").flatten(),
+        file("SELECT path FROM events WHERE tool='Bash' AND canonical=1 AND agent='claude'"),
+        one("SELECT ok FROM events WHERE agent='codex' AND kind='tool_call'").flatten(),
+        one("SELECT ok FROM events WHERE path LIKE '%/claude/agent-x.jsonl' AND tool='Bash'")
+            .flatten(),
+        one("SELECT ok FROM events WHERE path LIKE '%/other/agent-x.jsonl' AND tool='Read'")
+            .flatten(),
         file("SELECT path FROM requests WHERE agent='claude'"),
     )
 }
@@ -206,9 +204,9 @@ const CODEX_META: &str = r#"{"type":"session_meta","timestamp":"2026-10-02T00:00
 const CODEX_CALL: &str = r#"{"type":"response_item","timestamp":"2026-10-02T00:00:00Z","payload":{"type":"function_call","call_id":"c1","name":"exec_command","arguments":"{\"cmd\":\"rg word\"}"}}"#;
 const CODEX_RESULT: &str = r#"{"type":"response_item","timestamp":"2026-10-02T00:00:01Z","payload":{"type":"function_call_output","call_id":"c1","output":"Process exited with code 0"}}"#;
 
-/// The largest file ID and that of `other/agent-x.jsonl`.
+/// The largest event ID and the smallest of `other/agent-x.jsonl`.
 fn newest(store: &Store) -> (i64, i64) {
-    store.db.query_row("SELECT (SELECT max(id) FROM files),(SELECT id FROM files WHERE path LIKE '%/other/agent-x.jsonl')", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+    store.db.query_row("SELECT (SELECT max(id) FROM event_rows),(SELECT min(id) FROM events WHERE path LIKE '%/other/agent-x.jsonl')", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
 }
 
 #[test]
@@ -336,9 +334,9 @@ fn derived_columns_equal_their_definitions_after_every_commit() {
         "a start time and session IDs that arrive in appends",
     ));
 
-    // Replacing a file gives it a new file ID, never one used before.
+    // A rewritten record's events take IDs never used before, which a
+    // cursor's bound relies on.
     let replaced = newest(&store);
-    assert_eq!(replaced.0, replaced.1);
     write(
         &claude.join("other/agent-x.jsonl"),
         &[
@@ -346,8 +344,7 @@ fn derived_columns_equal_their_definitions_after_every_commit() {
         ],
     );
     seen.push(refresh(&mut store, &roots, "replacing the newest file"));
-    let replacement = newest(&store);
-    assert!(replacement.1 > replaced.0 && replacement.0 == replacement.1);
+    assert!(newest(&store).1 > replaced.0);
     for file in [
         claude.join("a-orig.jsonl"),
         claude.join("c-untimed.jsonl"),
@@ -436,7 +433,8 @@ fn derived_columns_equal_their_definitions_after_every_commit() {
     let mut clean = Store::open(&dir.path().join("clean.db")).unwrap();
     clean.refresh(&roots, true, None).unwrap();
     let derived = |store: &Store| -> Vec<String> {
-        store.db.prepare("SELECT s.path||':'||r.line_no||':'||r.ordinal||':'||r.canonical||':'||coalesce(r.call_ok,'')||':'||coalesce(r.call_ok_source,'')||':'||coalesce((SELECT cs.path||':'||c.line_no||':'||c.ordinal FROM event_rows c JOIN sessions cs ON cs.file_id=c.file_id WHERE c.id=r.call_event_id),'')||':'||coalesce((SELECT selected FROM usage_rows WHERE event_id=r.id),'') FROM event_rows r JOIN sessions s ON s.file_id=r.file_id ORDER BY 1").unwrap()
+        store.db.prepare("SELECT path||':'||line_no||':'||ordinal||':'||canonical||':'||coalesce(ok,'')||':'||coalesce(ok_source,'')||':'||coalesce((SELECT c.path||':'||c.line_no||':'||c.ordinal FROM events c WHERE c.id=r.call_event_id),'') FROM events r
+            UNION ALL SELECT t.path||':'||q.line_no||':request:'||q.canonical FROM request_rows q JOIN transcripts t ON t.id=q.transcript_id ORDER BY 1").unwrap()
             .query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
     };
     assert_eq!(derived(&store), derived(&clean));
@@ -458,24 +456,26 @@ fn deriving_a_new_file_reads_only_the_keys_it_touches() {
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
     store.refresh(&roots, false, None).unwrap();
     // Unrelated history, each row its own native event and call.
-    store.db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<200000) INSERT INTO event_rows(file_id,line_no,byte_off,byte_len,ordinal,raw_hash,native_id,ts,role,role_source,kind,kind_source,tool,call_id,model_source,ok_source,line_role_first,canonical,call_ok_source) SELECT r.file_id,n.i+100,r.byte_off,r.byte_len,0,r.raw_hash,randomblob(32),r.ts,r.role,r.role_source,r.kind,r.kind_source,r.tool,randomblob(32),r.model_source,r.ok_source,1,1,r.call_ok_source FROM n JOIN event_rows r ON r.id=1;
-     INSERT INTO usage_rows(event_id,file_id,ts,model,finished,selected,input,output) SELECT id,file_id,ts,model,1,1,1,1 FROM event_rows WHERE line_no>100;").unwrap();
+    store.db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<200000) INSERT INTO event_rows(transcript_id,line_no,ordinal,native_id,ts,role,kind,tool,call_id,ok_source,canonical) SELECT r.transcript_id,n.i+100,0,randomblob(16),r.ts,r.role,r.kind,r.tool,randomblob(16),r.ok_source,1 FROM n JOIN event_rows r ON r.id=1;
+     INSERT INTO request_rows(transcript_id,line_no,ts,model,native_id,canonical,finished,uncached_input_tokens,output_tokens) SELECT transcript_id,line_no,ts,model,native_id,1,1,1,1 FROM event_rows WHERE line_no>100;").unwrap();
     // The statistics `index` stores for a history of 25,000 transcripts of
     // about 300 events each, rounded from the maintainer's index, which the
     // planner reads instead of this history's own shape.
-    sessidx::store::analyze(&store.db).unwrap();
+    store.db.execute_batch("ANALYZE").unwrap();
     store
         .db
         .execute_batch(
-            "DELETE FROM sqlite_stat1 WHERE tbl IN ('sessions','event_rows','commands','usage_rows','daily_counts','daily_program_counts');
+            "DELETE FROM sqlite_stat1 WHERE tbl IN ('transcripts','event_rows','command_rows','request_rows','daily_counts','daily_program_counts');
              INSERT INTO sqlite_stat1 VALUES
-              ('sessions','sessions_id','25000 1'),('sessions','sessions_path','25000 1'),
+              ('transcripts','transcripts_session','25000 1'),('transcripts','transcripts_path','25000 1'),
+              ('transcripts','transcripts_file','25000 1'),
               ('event_rows','sqlite_autoindex_event_rows_1','8000000 300 1 1'),('event_rows','events_native','4500000 2 2'),
               ('event_rows','events_call','2100000 3'),('event_rows','events_call_event','1000000 1'),
-              ('event_rows','events_call_hex','8000000 8 unordered'),('event_rows','events_time','8000000 2'),
-              ('event_rows','events_user_lines','180000 8 1'),
-              ('commands','commands_event','2600000 4'),('commands','commands_sessidx','12000 2'),
-              ('usage_rows','usage_file','1700000 69'),('usage_rows','usage_time','1700000 2'),
+              ('event_rows','events_time','8000000 2'),('event_rows','events_user_time','180000 2'),
+              ('event_rows','events_user_line','180000 8 1'),
+              ('command_rows','command_rows','2600000 4 1'),('command_rows','commands_sessidx','12000 2'),
+              ('request_rows','sqlite_autoindex_request_rows_1','1700000 69 1'),('request_rows','requests_time','1700000 2'),
+              ('request_rows','requests_native','1700000 2'),
               ('daily_counts','daily_counts_key','200000 8 6 2 2 1 1'),
               ('daily_program_counts','daily_program_counts_key','400000 27 26 13 13 13 1'),
               ('daily_program_counts','daily_program_counts_program','400000 261 131 9');
@@ -515,7 +515,7 @@ fn deriving_a_new_file_reads_only_the_keys_it_touches() {
         store
             .db
             .query_row(
-                "SELECT count(*) FROM event_rows WHERE tool='Bash' AND call_ok=0",
+                "SELECT count(*) FROM event_rows WHERE tool='Bash' AND ok=0 AND kind='tool_call'",
                 [],
                 |r| r.get::<_, i64>(0)
             )
@@ -526,12 +526,12 @@ fn deriving_a_new_file_reads_only_the_keys_it_touches() {
         store
             .db
             .query_row(
-                "SELECT count(*) FROM event_rows r JOIN sessions s ON s.file_id=r.file_id WHERE s.path LIKE '%/b-copy.jsonl' AND r.canonical=1",
+                "SELECT count(*) FROM events WHERE path LIKE '%/b-copy.jsonl' AND canonical=1",
                 [],
                 |r| r.get::<_, i64>(0)
             )
             .unwrap(),
-        1
+        2
     );
     assert!(
         store
@@ -547,17 +547,18 @@ fn deriving_a_new_file_reads_only_the_keys_it_touches() {
 
     // At 10x larger history statistics (250,000 transcripts, 80M events),
     // SQLite 3.55 also flips an unpinned `dirty_calls` join to a scan of
-    // `sessions`; both `mark` statements must stay row-ID searches.
+    // `transcripts`; both `mark` statements must stay row-ID searches.
     store
         .db
         .execute_batch(
-            "DELETE FROM sqlite_stat1 WHERE tbl IN ('sessions','event_rows');
+            "DELETE FROM sqlite_stat1 WHERE tbl IN ('transcripts','event_rows');
              INSERT INTO sqlite_stat1 VALUES
-              ('sessions','sessions_id','250000 1'),('sessions','sessions_path','250000 1'),
+              ('transcripts','transcripts_session','250000 1'),('transcripts','transcripts_path','250000 1'),
+              ('transcripts','transcripts_file','250000 1'),
               ('event_rows','sqlite_autoindex_event_rows_1','80000000 300 1 1'),('event_rows','events_native','45000000 2 2'),
               ('event_rows','events_call','21000000 3'),('event_rows','events_call_event','10000000 1'),
-              ('event_rows','events_call_hex','80000000 8 unordered'),('event_rows','events_time','80000000 2'),
-              ('event_rows','events_user_lines','1800000 8 1');
+              ('event_rows','events_time','80000000 2'),('event_rows','events_user_time','1800000 2'),
+              ('event_rows','events_user_line','1800000 8 1');
              ANALYZE sqlite_schema;",
         )
         .unwrap();
@@ -621,7 +622,7 @@ fn appended_rows_enter_the_rollups_once() {
         store
             .db
             .query_row(
-                "SELECT count(*) FROM event_rows WHERE id>=? AND (call_ok=1 OR call_event_id IS NOT NULL)",
+                "SELECT count(*) FROM event_rows WHERE id>=? AND ((ok=1 AND kind='tool_call') OR call_event_id IS NOT NULL)",
                 [first],
                 |r| r.get::<_, i64>(0)
             )
@@ -656,8 +657,8 @@ fn appended_rows_enter_the_rollups_once() {
 #[test]
 fn a_tool_result_joins_its_call_through_the_events_view_by_primary_key() {
     let (_dir, store, _) = indexed(&CODEX, include_str!("../fixtures/codex.jsonl"));
-    let join = "SELECT r.call_id, c.kind, c.call_id FROM events r JOIN events c ON c.id=r.call_event_id WHERE r.kind='tool_result'";
-    let pairs: Vec<(String, String, String)> = store
+    let join = "SELECT r.id, c.kind, c.id FROM events r JOIN events c ON c.id=r.call_event_id WHERE r.kind='tool_result'";
+    let pairs: Vec<(i64, String, i64)> = store
         .db
         .prepare(join)
         .unwrap()
@@ -676,7 +677,17 @@ fn a_tool_result_joins_its_call_through_the_events_view_by_primary_key() {
     assert!(results > 0);
     assert_eq!(pairs.len() as i64, results);
     for (result, kind, call) in &pairs {
-        assert_eq!((kind.as_str(), call), ("tool_call", result));
+        assert_eq!(kind, "tool_call");
+        assert!(
+            store
+                .db
+                .query_row(
+                    "SELECT r.call_id=c.call_id FROM event_rows r, event_rows c WHERE r.id=? AND c.id=?",
+                    [result, call],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap()
+        );
     }
     let plan = store
         .db
@@ -826,13 +837,13 @@ fn call_event_id_and_sessidx_indexes_serve_joins_and_in_flight_lookup() {
     // the production `IN_FLIGHT_LOOKUP` predicate do not scan the 1,001
     // unfinished historical sessidx calls.
     let no_match_sql = format!(
-        "SELECT e.id FROM event_rows e JOIN sessions s ON s.file_id=e.file_id
+        "SELECT e.id FROM event_rows e JOIN transcripts s ON s.id=e.transcript_id
         JOIN fts ON fts.rowid=e.id WHERE fts MATCH '\"absentinflightneedle\"'
          AND NOT {}",
         sessidx::query::IN_FLIGHT_LOOKUP
     );
     let one_session_sql = format!(
-        "SELECT e.id FROM event_rows e JOIN sessions s ON s.file_id=e.file_id
+        "SELECT e.id FROM event_rows e JOIN transcripts s ON s.id=e.transcript_id
         JOIN fts ON fts.rowid=e.id WHERE s.session_id='ordinary' AND fts MATCH '\"uniqueinflighttarget\"'
          AND NOT {}",
         sessidx::query::IN_FLIGHT_LOOKUP

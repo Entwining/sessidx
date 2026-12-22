@@ -2,9 +2,28 @@
 //! directory per agent under `tests/fixtures/stores`, holding the program's
 //! home in `store/`, what happened in `truth.json`, and how it was made in
 //! `README.md`.
+//!
+//! `truth.json` states what an index of the store has to hold, as a caller reads
+//! it. `sessions` lists each session with its `id`, `parent`, `kind`, `cwd`, the
+//! `first` and `last` time of its records, and `facts` in the order of the
+//! records (`label` and `how` are for the reader of the file). A fact is one row,
+//! with the columns that are not NULL:
+//!
+//! - a message: `{"role", "text", "model", "synthetic"}`, where `synthetic`
+//!   marks the program's words in the user's role; any other event that is no
+//!   call also states its `kind`;
+//! - a call: `{"tool", "input", "ok", "results": [{"ok", "ok_source",
+//!   "exit_code", "denied": [source]}]}`;
+//! - a model request: `{"request": model, "uncached_input_tokens", ...}`;
+//! - a failed request: `{"error": source, "status", "code"}`;
+//! - a compaction: `{"compaction": trigger, "request": true, ...}`.
+//!
+//! `"copy": true` marks a row that repeats an earlier one. A long text of the
+//! program, or one that holds an ID of its run, may be `{"has": fragment}`.
+//! `absent` lists what was done and is not in the index, each with its `reason`.
 
 use crate::common::search_hits;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sessidx::adapters::{ADAPTERS, Adapter};
 use sessidx::discovery::{self, Root, RootKind};
 use sessidx::query::{self, Filters};
@@ -77,6 +96,7 @@ fn read_store(adapter: &'static Adapter, made: &Path) {
     assert_eq!(changes(&store), written, "{name}");
 
     assert_eq!(sessions(&store), ids, "{name}");
+    assert_holds(&store, name, &truth);
     let (results, without_call): (i64, i64) = store
         .db
         .query_row(
@@ -109,6 +129,128 @@ fn read_store(adapter: &'static Adapter, made: &Path) {
     assert!(remaining.len() < all.len(), "{name}");
 }
 
+/// Every session `truth.json` lists holds its facts and nothing else.
+fn assert_holds(store: &Store, agent: &str, truth: &Value) {
+    for stated in truth["sessions"].as_array().unwrap() {
+        let mut stated = stated.clone();
+        let fields = stated.as_object_mut().unwrap();
+        let label = fields.remove("label").unwrap();
+        fields.remove("how");
+        let id = fields["id"].as_str().unwrap().to_owned();
+        let facts = fields.remove("facts").unwrap();
+        let mut facts = facts.as_array().unwrap().clone();
+        // Pull request 4 fills the column: it adds it to the events query of
+        // `held` and drops this line.
+        for fact in &mut facts {
+            fact.as_object_mut().unwrap().remove("synthetic");
+        }
+        let (session, held) = held(store, agent, &id);
+        assert!(
+            holds(&stated, &session),
+            "{agent} {label}: truth.json states {stated}, the index {session}"
+        );
+        for at in 0..facts.len().max(held.len()) {
+            let (stated, held) = (facts.get(at), held.get(at));
+            assert!(
+                stated.zip(held).is_some_and(|(s, h)| holds(s, h)),
+                "{agent} {label}, fact {at}: truth.json states {stated:?}, the index {held:?}"
+            );
+        }
+    }
+}
+
+/// Equality, but `{"has": fragment}` stands for a text that holds the fragment.
+fn holds(stated: &Value, held: &Value) -> bool {
+    match (stated, held) {
+        (Value::Object(s), Value::String(h)) => {
+            s.len() == 1 && s["has"].as_str().is_some_and(|part| h.contains(part))
+        }
+        (Value::Object(s), Value::Object(h)) => {
+            s.len() == h.len() && s.iter().all(|(k, v)| h.get(k).is_some_and(|h| holds(v, h)))
+        }
+        (Value::Array(s), Value::Array(h)) => {
+            s.len() == h.len() && s.iter().zip(h).all(|(s, h)| holds(s, h))
+        }
+        _ => stated == held,
+    }
+}
+
+/// A session and its facts, read from the relations a caller reads.
+fn held(store: &Store, agent: &str, id: &str) -> (Value, Vec<Value>) {
+    let read = |sql: &str| -> Vec<Value> {
+        let mut stmt = store.db.prepare(sql).unwrap();
+        let rows = stmt.query_map([agent, id], |r| r.get::<_, String>(0));
+        rows.unwrap()
+            .map(|row| stated_columns(serde_json::from_str(&row.unwrap()).unwrap()))
+            .collect()
+    };
+    let session = read(
+        "SELECT json_object('id',session_id,'parent',parent_id,'kind',session_kind,'cwd',cwd,
+           'first',min_ts,'last',max_ts)
+         FROM sessions WHERE agent=?1 AND session_id=?2",
+    );
+    assert_eq!(session.len(), 1, "{agent} {id}");
+    // The order of the records, and in one record its request first.
+    let facts = read(
+        "WITH facts(line_no,rank,ordinal,fact) AS (
+         SELECT e.line_no,1,e.ordinal,json_object(
+           'kind',iif(e.kind IN ('message','tool_call'),NULL,e.kind),
+           'role',iif(e.kind='tool_call',NULL,e.role),
+           'model',iif(e.role='user',NULL,e.model),
+           'tool',e.tool,
+           'input',iif(e.kind='tool_call',json(e.text),NULL),
+           'text',iif(e.kind='tool_call',NULL,e.text),
+           'truncated',iif(e.text_truncated,json('true'),NULL),
+           'ok',iif(e.ok IS NULL,NULL,json(iif(e.ok,'true','false'))),
+           'copy',iif(e.canonical,NULL,json('true')),
+           'results',iif(e.kind='tool_call',json((SELECT json_group_array(json_object(
+               'ok',iif(r.ok IS NULL,NULL,json(iif(r.ok,'true','false'))),
+               'ok_source',r.ok_source,'exit_code',r.exit_code,
+               'denied',json((SELECT iif(count(*),json_group_array(d.source),NULL)
+                 FROM denials d WHERE d.event_id=r.id))) ORDER BY r.line_no,r.ordinal)
+             FROM events r WHERE r.call_event_id=e.id)),NULL))
+         FROM events e WHERE e.agent=?1 AND e.session_id=?2
+           AND (e.kind<>'tool_result' OR e.call_event_id IS NULL)
+         UNION ALL
+         SELECT q.line_no,0,0,json_object('request',q.model,'route',q.route,
+           'uncached_input_tokens',q.input,'cache_read_tokens',q.cache_read,
+           'cache_write_tokens',q.cache_write,'cache_write_5m_tokens',q.cache_write_5m,
+           'cache_write_1h_tokens',q.cache_write_1h,'output_tokens',q.output,
+           'reasoning_tokens',q.reasoning,
+           'passes',json((SELECT iif(count(*),json_group_array(json_object('kind',p.kind,
+               'model',p.model,'uncached_input_tokens',p.input,'cache_read_tokens',p.cache_read,
+               'cache_write_tokens',p.cache_write,'output_tokens',p.output) ORDER BY p.pass),NULL)
+             FROM request_passes p WHERE p.request_id=q.id AND p.kind IS NOT NULL)))
+         FROM requests q WHERE q.agent=?1 AND q.session_id=?2
+         UNION ALL
+         SELECT line_no,2,0,json_object('error',source,'status',status,'code',code,
+           'retry_attempt',retry_attempt,'route',route,'model',model)
+         FROM request_errors WHERE agent=?1 AND session_id=?2
+         UNION ALL
+         SELECT line_no,3,0,json_object('compaction',trigger,'model',model,
+           'tokens_before',pre_tokens,'tokens_after',post_tokens,
+           'request',iif(request_id IS NULL,NULL,json('true')))
+         FROM compactions WHERE agent=?1 AND session_id=?2)
+         SELECT fact FROM facts ORDER BY line_no,rank,ordinal",
+    );
+    (session.into_iter().next().unwrap(), facts)
+}
+
+/// A row without its NULL columns, as `truth.json` states it. The input of a
+/// call is the agent's own and stays whole.
+fn stated_columns(mut row: Value) -> Value {
+    let fields = row.as_object_mut().unwrap();
+    fields.retain(|_, v| !v.is_null() && *v != json!([]));
+    for (key, value) in fields.iter_mut() {
+        if let (true, Value::Array(items)) = (key == "results" || key == "passes", value) {
+            for item in items {
+                item.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+            }
+        }
+    }
+    row
+}
+
 fn copy(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {
@@ -134,7 +276,7 @@ fn sessions(store: &Store) -> BTreeSet<String> {
 fn rows(store: &Store) -> BTreeSet<(i64, String)> {
     let mut stmt = (store.db)
         .prepare(
-            "SELECT id,json_array(path,line_no,role,kind,model,tool,call_id,ok,exit_code,text)
+            "SELECT id,json_array(path,line_no,role,kind,model,tool,iif(kind='tool_call',NULL,ok),exit_code,text)
              FROM events UNION ALL
              SELECT id,json_array(path,line_no,model,route,input,output) FROM requests",
         )

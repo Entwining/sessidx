@@ -2,6 +2,7 @@ mod derived;
 mod files;
 mod lock;
 mod rollups;
+mod rows;
 mod schema;
 
 use crate::discovery::{self, DiscoveredFile, Presence, Root, RootKind, UncheckedRoot};
@@ -22,12 +23,12 @@ use std::{
 };
 
 pub const MAX_RECORD: usize = 16 * 1024 * 1024;
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 18;
 /// The version of what every parser shares in how records become rows:
-/// normalization, redaction, outcomes, denials and shell sites. Each adapter
-/// has its own beside it. A file indexed by another version is reindexed like
-/// a changed file, so that a parser change reaches its rows without a rebuild.
-/// Rule: docs/formats.md `parser_version`.
+/// normalization, redaction, outcomes, denials, shell sites, and the rows of
+/// each item. Each adapter has its own beside it. A file indexed by another
+/// version is read again from its first record, so that a parser change reaches
+/// its rows without a rebuild. Rule: docs/formats.md `parser_version`.
 pub const PARSER_VERSION: i64 = 11;
 
 #[derive(Default, Debug, Serialize)]
@@ -41,6 +42,15 @@ pub struct Refresh {
     pub missing_roots: Vec<String>,
     pub unchecked_roots: Vec<UncheckedRoot>,
     pub writer_busy: bool,
+}
+
+impl Refresh {
+    /// Notes that the index is behind the logs, first at `path`.
+    fn leave(&mut self, path: &Path) {
+        self.stale = true;
+        self.continuation
+            .get_or_insert_with(|| path.to_string_lossy().into_owned());
+    }
 }
 
 pub struct Store {
@@ -76,6 +86,9 @@ impl Store {
         // Plans independent of bound values keep cached statements prepared.
         // Rule: docs/formats.md `statement_reuse`.
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
+        // Room for all the statements that write a record, which the default of
+        // 16 would prepare again and again.
+        db.set_prepared_statement_cache_capacity(64);
         schema_version(&db, path, replacing)?;
         Ok(Self {
             db,
@@ -135,7 +148,10 @@ impl Store {
             let metadata = self.load_existing(reset);
             (walk.join().expect("discovery worker panicked"), metadata)
         });
-        let discovery::Discovered { files, presence } = discovered?;
+        let discovery::Discovered {
+            mut files,
+            presence,
+        } = discovered?;
         let (existing, rebuild_paths) = metadata?;
         let held = |root: &Path| {
             if reset {
@@ -212,11 +228,20 @@ impl Store {
             .filter(|(path, meta)| {
                 let path = Path::new(path);
                 let under = |roots: &[&Path]| roots.iter().any(|root| path.starts_with(root));
-                (under(&present) || meta.agent == shell && !under(&unchecked))
+                (under(&present) || meta.source == shell && !under(&unchecked))
                     && !discovered.contains(path)
             })
             .map(|(path, meta)| (meta.id, path.clone()))
             .collect();
+        // One walk is no proof that a log is gone: it lists one that moves
+        // between two of its reads at neither place. Rule: docs/formats.md
+        // `moved_log`.
+        if !vanished.is_empty() {
+            let mut found = discovery::files(roots)?.files;
+            found.retain(|file| !discovered.contains(file.path.as_path()));
+            vanished.retain(|(_, path)| found.iter().all(|file| file.path != Path::new(path)));
+            files.extend(found);
+        }
         vanished.sort_by_key(|(id, _)| *id);
         let (stale_files, files) = partition_stale_parser(files, &existing);
         self.index_files(files, &existing, deadline, &mut report)?;
@@ -224,12 +249,8 @@ impl Store {
         // first, and within the same budget, because each deletion is a
         // transaction that cannot be interrupted. Rule: docs/formats.md
         // `refresh_budget`.
-        if report.continuation.is_none() && !vanished.is_empty() {
-            self.delete_files(vanished, deadline, &mut report)?;
-        }
-        if report.continuation.is_none() && !stale_files.is_empty() {
-            self.index_files(stale_files, &existing, deadline, &mut report)?;
-        }
+        self.delete_files(vanished, deadline, &mut report)?;
+        self.index_files(stale_files, &existing, deadline, &mut report)?;
         if budget.is_none() {
             self.maintenance(reconciled.changed_indexes)?;
         }
@@ -291,14 +312,15 @@ impl Store {
             self.db.execute("UPDATE index_identity SET written=0", [])?;
         }
         // Full `ANALYZE` (without a low `analysis_limit`) avoids prefix-sampling
-        // bias on `usage_file`. Clearing any existing `sqlite_stat1` rows first
+        // bias on small per-session indexes. Clearing any existing `sqlite_stat1` rows first
         // ensures a failed `ANALYZE` after compaction runs again on the next
         // `sessidx index` without repeating `VACUUM`.
         if (compact || changed_indexes || !has_statistics(&self.db)?) && should_analyze(&self.db)? {
             if has_stat_table(&self.db)? {
                 self.db.execute("DELETE FROM sqlite_stat1", [])?;
             }
-            analyze(&self.db)
+            self.db
+                .execute_batch("ANALYZE")
                 .context("the index is built and answers queries, but updating planner statistics failed; `sessidx index` runs it again")?;
         }
         Ok(())
@@ -314,8 +336,7 @@ impl Store {
     ) -> Result<()> {
         for (id, path) in files {
             if deadline.is_some_and(|d| Instant::now() >= d) {
-                report.stale = true;
-                report.continuation = Some(path);
+                report.leave(Path::new(&path));
                 break;
             }
             let tx = self.db.transaction()?;
@@ -336,26 +357,31 @@ impl Store {
     ) -> Result<()> {
         for file in files {
             if deadline.is_some_and(|d| Instant::now() >= d) {
-                report.stale = true;
-                report.continuation = Some(file.path.to_string_lossy().into_owned());
+                report.leave(&file.path);
                 break;
             }
             let cached = existing.get(file.path.to_string_lossy().as_ref());
-            let result = self.index_file(
+            let Some(result) = self.index_file(
                 file.source,
                 &file.path,
                 file.meta.as_ref(),
                 cached,
                 deadline,
-            )?;
+            )?
+            else {
+                // The agent archived or deleted the log after the walk listed
+                // it, so the next walk finds where it is. Rule: docs/formats.md
+                // `moved_log`.
+                report.leave(&file.path);
+                continue;
+            };
             report.files_changed += usize::from(result.changed);
             report.records += result.records;
             if result.coverage == FileCoverage::DeferredTail {
                 report.deferred_tails += 1;
             }
             if result.coverage == FileCoverage::BudgetExhausted {
-                report.stale = true;
-                report.continuation = Some(file.path.to_string_lossy().into_owned());
+                report.leave(&file.path);
                 break;
             }
         }
@@ -370,7 +396,8 @@ fn partition_stale_parser(
     files: Vec<DiscoveredFile>,
     existing: &HashMap<String, FileMeta>,
 ) -> (Vec<DiscoveredFile>, Vec<DiscoveredFile>) {
-    let current = |m: &FileMeta| RootKind::named(&m.agent).is_some_and(|k| k.version() == m.parser);
+    let current =
+        |m: &FileMeta| RootKind::named(&m.source).is_some_and(|k| k.version() == m.parser);
     if existing.values().all(current) {
         return (Vec::new(), files);
     }
@@ -382,10 +409,10 @@ fn partition_stale_parser(
     stale.sort_by(|a, b| {
         let a_ts = existing
             .get(a.path.to_string_lossy().as_ref())
-            .map_or(0, FileMeta::mtime_secs);
+            .map_or(0, FileMeta::modified_secs);
         let b_ts = existing
             .get(b.path.to_string_lossy().as_ref())
-            .map_or(0, FileMeta::mtime_secs);
+            .map_or(0, FileMeta::modified_secs);
         b_ts.cmp(&a_ts).then_with(|| a.path.cmp(&b.path))
     });
     (stale, current)
@@ -398,22 +425,9 @@ fn partition_stale_parser(
 const MIN_ANALYZE_FILES: i64 = 10;
 const MIN_ANALYZE_LINES: i64 = 10_000;
 
-/// Stores planner statistics, marking `events_call_hex` `unordered` so SQLite
-/// uses it only for equalities: a range or order over hashed call IDs means
-/// nothing, and `call_id IS NOT NULL` would otherwise read every call in the
-/// history through it in place of a range of times. Rule: docs/formats.md
-/// `call_id_index`.
-pub fn analyze(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch(
-        "ANALYZE;
-         UPDATE sqlite_stat1 SET stat=stat||' unordered' WHERE idx='events_call_hex';
-         ANALYZE sqlite_schema;",
-    )
-}
-
 fn should_analyze(db: &Connection) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT count(*)>=? AND coalesce(sum(lines_indexed),0)>=? FROM files",
+        "SELECT count(*)>=? AND coalesce(sum(records_indexed),0)>=? FROM files",
         [MIN_ANALYZE_FILES, MIN_ANALYZE_LINES],
         |r| r.get(0),
     )?)
@@ -441,18 +455,18 @@ pub fn has_statistics(db: &Connection) -> Result<bool> {
 }
 
 fn parse_errors(db: &Connection) -> Result<u64> {
-    Ok(
-        db.query_row("SELECT coalesce(sum(parse_errors),0) FROM files", [], |r| {
-            r.get(0)
-        })?,
-    )
+    Ok(db.query_row(
+        "SELECT coalesce(sum(parse_errors),0)+(SELECT coalesce(sum(parse_errors),0) FROM transcripts WHERE parse_errors>0) FROM files",
+        [],
+        |r| r.get(0),
+    )?)
 }
 
 /// Whether more than half of the indexed records were written since the index
 /// was last compacted. Rule: docs/formats.md `index_compaction`.
 pub fn compaction_due(db: &Connection) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT written*2>(SELECT coalesce(sum(lines_indexed),0) FROM files) FROM index_identity",
+        "SELECT written*2>(SELECT coalesce(sum(records_indexed),0) FROM files) FROM index_identity",
         [],
         |r| r.get(0),
     )?)

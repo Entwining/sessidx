@@ -1,9 +1,9 @@
-use crate::common::{body, indexed, indexed_files, search_hits};
+use crate::common::{body, denials, indexed, indexed_files, search_hits};
 use serde_json::Value;
 use sessidx::adapters::{CLAUDE, CODEX, PI, Transcript};
 use sessidx::{
-    model::{EventKind, SessionKind, State},
-    query::{self, Filters},
+    model::{Item, SessionKind, State},
+    query::{self, Filters, Role},
     store::Store,
 };
 use std::fs;
@@ -18,14 +18,14 @@ fn native_message_fragments_empty_replies_summary_and_history_dedup() {
             &store,
             "SELECT count(*) FROM canonical_events WHERE kind='message' AND role='assistant'"
         ),
-        2
+        1
     );
     assert_eq!(
         scalar(
             &store,
-            "SELECT count(*) FROM events WHERE kind='message' AND model='<synthetic>'"
+            "SELECT count(*) FROM events WHERE model='<synthetic>'"
         ),
-        1
+        0
     );
     assert_eq!(
         scalar(
@@ -57,7 +57,7 @@ fn native_message_fragments_empty_replies_summary_and_history_dedup() {
 }
 
 #[test]
-fn full_text_rows_hold_each_fragment_text_not_the_joined_message() {
+fn full_text_rows_hold_each_record_text() {
     let (_dir, store, _) = indexed(&CLAUDE, include_str!("../fixtures/fragments.jsonl"));
     let rows = |sql: &str| {
         store
@@ -70,26 +70,20 @@ fn full_text_rows_hold_each_fragment_text_not_the_joined_message() {
             .unwrap()
     };
     let matched = "id IN (SELECT rowid FROM fts WHERE fts MATCH '\"visible\"')";
-    assert_eq!(
-        rows(&format!(
-            "SELECT line_no, canonical FROM events WHERE {matched}"
-        )),
-        [(2, 0)]
-    );
-    assert_eq!(
-        rows(&format!(
-            "SELECT line_no, canonical FROM canonical_events WHERE {matched}"
-        )),
-        []
-    );
-    assert_eq!(
-        rows("SELECT line_no, canonical FROM canonical_events WHERE text LIKE '%visible%'"),
-        [(1, 1)]
-    );
+    // The text's own row is canonical, so the index and the stored text give
+    // one row, also after a record of the reply that holds no text.
+    for filter in [matched, "text LIKE '%visible%'"] {
+        assert_eq!(
+            rows(&format!(
+                "SELECT line_no, canonical FROM canonical_events WHERE {filter}"
+            )),
+            [(2, 1)]
+        );
+    }
 }
 
 #[test]
-fn canonical_message_text_joins_its_fragments_in_the_kept_transcript() {
+fn canonical_events_keep_every_text_of_a_reply_and_drop_copies() {
     let fragments = include_str!("../fixtures/fragments.jsonl");
     let resumed = format!(
         "{fragments}{}\n",
@@ -111,14 +105,17 @@ fn canonical_message_text_joins_its_fragments_in_the_kept_transcript() {
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
+    // Two texts of one message are two rows, and a text the copy alone holds
+    // under the message's ID is no copy.
     assert_eq!(
         rows,
         [
-            (true, 1, "the visible answer".to_owned()),
+            (true, 2, "the visible answer".to_owned()),
             (true, 3, "text first".to_owned()),
             (true, 5, "same output".to_owned()),
-            (true, 7, "part one\npart two".to_owned()),
-            (true, 9, String::new()),
+            (true, 7, "part one".to_owned()),
+            (true, 8, "part two".to_owned()),
+            (false, 11, "copy only".to_owned()),
         ]
     );
     let columns = |view: &str| {
@@ -132,28 +129,14 @@ fn canonical_message_text_joins_its_fragments_in_the_kept_transcript() {
             .unwrap()
     };
     assert_eq!(columns("canonical_events"), columns("events"));
-    let plan = store
-        .db
-        .prepare("EXPLAIN QUERY PLAN SELECT text FROM canonical_events WHERE kind='message'")
-        .unwrap()
-        .query_map([], |r| r.get::<_, String>(3))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    for probe in [
-        "SEARCH canonical_events_fragment USING INDEX events_native (native_id=? AND kind=?)",
-        "SEARCH canonical_events_repeat USING INDEX events_native (native_id=? AND kind=? AND rowid<?)",
-    ] {
-        assert!(plan.iter().any(|s| s == probe), "{plan:?}");
-    }
 }
 
 #[test]
 fn pi_empty_response_and_explicit_message_model_override() {
     let records = [
         serde_json::json!({"type":"model_change","modelId":"last-model"}),
-        serde_json::json!({"type":"message","id":"empty-attempt","message":{"role":"assistant","model":"new-model","content":[]}}),
-        serde_json::json!({"type":"message","id":"retry-attempt","message":{"role":"assistant","content":[{"type":"text","text":"retry"}]}}),
+        serde_json::json!({"type":"message","id":"empty-attempt","message":{"role":"assistant","model":"new-model","content":[],"stopReason":"error","usage":{"input":5,"output":0}}}),
+        serde_json::json!({"type":"message","id":"retry-attempt","message":{"role":"assistant","content":[{"type":"text","text":"retry"}],"usage":{"input":5,"output":2}}}),
     ];
     let (_, store, _) = indexed(
         &PI,
@@ -172,7 +155,18 @@ fn pi_empty_response_and_explicit_message_model_override() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(count, 2);
+    // The attempt without text is no message, and it keeps its failure and
+    // its request.
+    assert_eq!(count, 1);
+    let (errors, requests): (i64, i64) = store
+        .db
+        .query_row(
+            "SELECT (SELECT count(*) FROM request_errors),(SELECT count(*) FROM requests)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((errors, requests), (1, 2));
 }
 
 #[test]
@@ -192,47 +186,39 @@ fn attribution_native_denials_children_and_retry_negative_control() {
             .as_array()
             .unwrap()
             .iter()
-            .flat_map(|v| s.parse(v))
+            .flat_map(|v| s.parse(v).1)
             .collect();
         if h == &CLAUDE {
             assert_eq!(s.state.session_kind, SessionKind::Subagent);
-            assert_eq!(s.state.session_kind_source, "isSidechain");
+            assert_eq!(denials(&es).filter(|d| d.source == "classifier").count(), 1);
             assert_eq!(
-                es.iter()
-                    .flat_map(|e| &e.denials)
-                    .filter(|d| d.source == "classifier")
-                    .count(),
-                1
-            );
-            assert_eq!(
-                es.iter()
-                    .flat_map(|e| &e.denials)
+                denials(&es)
                     .filter(|d| d.source == "hook" && d.reason_id == "rg_include")
                     .count(),
                 1
             );
-            assert!(
-                es.iter()
-                    .filter(|e| &*e.role == "user")
-                    .all(|e| e.denials.is_empty())
-            );
         } else if h == &CODEX {
             assert_eq!(&*s.state.session_id, "child-thread");
             assert_eq!(s.state.parent_id.as_deref(), Some("parent-thread"));
-            assert_eq!(es.iter().filter(|e| &*e.role == "assistant").count(), 2);
+            let replies = es.iter().filter(|item| {
+                matches!(
+                    item,
+                    Item::Message {
+                        role: Role::Assistant,
+                        ..
+                    } | Item::Call { .. }
+                )
+            });
+            assert_eq!(replies.count(), 2);
         } else {
             assert_eq!(s.state.parent_id.as_deref(), Some("pi-parent"));
             assert_eq!(
-                es.iter()
-                    .flat_map(|e| &e.denials)
+                denials(&es)
                     .filter(|d| d.source == "guard" && d.reason_id == "rg_include")
                     .count(),
                 1
             );
-            assert_eq!(
-                es.iter().filter(|e| e.kind == EventKind::ToolCall).count(),
-                0
-            );
+            assert!(!es.iter().any(|item| matches!(item, Item::Call { .. })));
         }
     }
 }
@@ -270,6 +256,13 @@ fn inherited_models_change_retrospective_group_counts() {
             "claude-sonnet",
             "message",
             "user",
+        ),
+        (
+            &CLAUDE,
+            include_str!("../fixtures/claude.jsonl"),
+            "<synthetic>",
+            "message",
+            "assistant",
         ),
         (
             &CODEX,
@@ -431,9 +424,7 @@ fn a_codex_review_thread_stores_no_quoted_conversation() {
     }
 
     let target = format!("{}:2", roots[0].path.join("review.jsonl").display());
-    let (messages, _) =
-        query::show_messages_snapshot(&store.db, &target, 0, None, 10, None, None, i64::MAX)
-            .unwrap();
+    let (messages, _) = query::show_messages(&store.db, &target, 0, None, 10, None).unwrap();
     assert!(matches!(
         messages[0].body,
         query::Body::Message {
@@ -446,9 +437,7 @@ fn a_codex_review_thread_stores_no_quoted_conversation() {
 
     // The messages that only continue a quotation are still there to read.
     let thread = roots[0].path.join("review.jsonl").display().to_string();
-    let (messages, _) =
-        query::show_messages_snapshot(&store.db, &thread, 0, None, 20, None, None, i64::MAX)
-            .unwrap();
+    let (messages, _) = query::show_messages(&store.db, &thread, 0, None, 20, None).unwrap();
     let empty: Vec<bool> = (messages.iter())
         .filter_map(|m| match &m.body {
             query::Body::Message { text, truncated } if text.is_empty() => Some(*truncated),

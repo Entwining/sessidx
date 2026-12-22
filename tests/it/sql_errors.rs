@@ -227,8 +227,8 @@ fn possible_causes_come_from_the_plan_alone() {
     assert!(work.scanned > 0, "{work:?}");
     assert!(named(&plan, few(work)).is_empty(), "{plan:?}");
 
-    // Text read per row is a possible cause from the plan alone, and
-    // `canonical_events` rebuilding a message's text takes its place.
+    // Text read per row is a possible cause from the plan alone, in
+    // `canonical_events` as in `events`.
     let sql = "SELECT count(*) AS n FROM events WHERE file_id=1 AND text LIKE '%a%'";
     let (plan, _) = run(&store, sql);
     assert_eq!(
@@ -239,9 +239,7 @@ fn possible_causes_come_from_the_plan_alone() {
     let (plan, _) = run(&store, sql);
     assert_eq!(
         named(&plan, none),
-        [
-            "possibly `canonical_events`, which joins the text of a message written as several records for each row it reads"
-        ]
+        ["possibly each row's `text` or `text_truncated`, read through a subquery"]
     );
     let sql = "SELECT count(*) AS n FROM events WHERE file_id=1";
     let (plan, _) = run(&store, sql);

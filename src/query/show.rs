@@ -1,284 +1,308 @@
 use super::{
     Role,
     page::{
-        Body, COLUMNS, CURSOR_MISMATCH, Coverage, Hit, PAGE_BYTES, Position, Window, hit, line_len,
+        Body, COLUMNS, Coverage, Hit, PAGE_BYTES, Position, RECORD_COLUMNS, RECORDS, Window, hit,
+        line_len, record,
     },
     ranges::{display_range, read_verified_into},
-    session_file, unmatched,
+    resume::{Continuation, Reach},
+    session_transcripts, unmatched,
 };
-use crate::{model::name, redaction::redact};
+use crate::{model::name, redaction::redact, store::MAX_RECORD};
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
 
+/// What one page of `show` can hold.
+struct Target {
+    reach: Reach,
+    /// The transcripts in reading order, from the one the page starts in.
+    transcripts: Vec<i64>,
+    /// The line and ordinal the page starts at. Rule: docs/formats.md
+    /// `show_seek`.
+    start: (i64, i64),
+    /// The line that a `path:line` names, and the records around it.
+    named: Option<i64>,
+    window: Option<Window>,
+}
+
+impl Target {
+    fn resolve(
+        db: &Connection,
+        target: &str,
+        around: usize,
+        from: Option<&Continuation>,
+    ) -> Result<Self> {
+        let named = target.rsplit_once(':').and_then(|(path, line)| {
+            let line = line.parse::<u64>().ok()?;
+            Some((path, i64::try_from(line).ok()?))
+        });
+        let selected = match named {
+            Some((path, _)) => vec![
+                db.prepare_cached("SELECT id FROM transcripts WHERE path=?")?
+                    .query_row([path], |r| r.get(0))
+                    .optional()?
+                    .ok_or_else(|| unmatched(path))?,
+            ],
+            None => session_transcripts(db, target)?,
+        };
+        let reach = Reach::new(db, from)?;
+        let transcripts = from.map_or(selected, Continuation::session);
+        let window = match named {
+            Some((path, line)) => {
+                let transcript = transcripts[0];
+                let until = reach.of(transcript);
+                Some(window(db, (transcript, path, line), around, until)?)
+            }
+            None => None,
+        };
+        let start = match from {
+            Some(from) => (from.at.1, from.at.2),
+            None => (window.as_ref().map_or(0, |w| w.first_line), 0),
+        };
+        Ok(Self {
+            reach,
+            transcripts,
+            start,
+            named: named.map(|(_, line)| line),
+            window,
+        })
+    }
+
+    /// Each transcript to read, with the place to start at and the last line.
+    fn ranges(&self) -> impl Iterator<Item = (i64, (i64, i64), i64)> {
+        self.transcripts.iter().enumerate().map(|(n, &transcript)| {
+            let start = if n == 0 { self.start } else { (0, 0) };
+            let last = match &self.window {
+                Some(window) => window.last_line,
+                None => self.reach.of(transcript),
+            };
+            (transcript, start, last)
+        })
+    }
+}
+
+/// The `around` records on each side of a named one, up to the line `until`. A
+/// number that no record has is an error, because an empty page would read as
+/// an empty record. Rule: docs/formats.md `named_record`.
+fn window(
+    db: &Connection,
+    (transcript, path, line): (i64, &str, i64),
+    around: usize,
+    until: i64,
+) -> Result<Window> {
+    let records = "FROM records WHERE transcript_id=?1";
+    let count = i64::try_from(around.saturating_add(1)).unwrap_or(i64::MAX);
+    let (length, lowest, highest, first, last) = db
+        .prepare_cached(&format!(
+            "SELECT (SELECT byte_len {records} AND line_no=?2),
+              (SELECT min(line_no) {records}),(SELECT max(line_no) {records} AND line_no<=?3),
+              (SELECT min(line_no) FROM (SELECT line_no {records} AND line_no<=?2 ORDER BY line_no DESC LIMIT ?4)),
+              (SELECT max(line_no) FROM (SELECT line_no {records} AND line_no BETWEEN ?2 AND ?3 ORDER BY line_no LIMIT ?4))"
+        ))?
+        .query_row(params![transcript, line, until, count], |r| {
+            <(Option<u64>, Option<i64>, Option<i64>, Option<i64>, Option<i64>)>::try_from(r)
+        })?;
+    let (Some(length), Some(highest), Some(first_line), Some(last_line)) =
+        (length, highest, first, last)
+    else {
+        let held = lowest
+            .zip(highest)
+            .map_or("none".to_owned(), |(lowest, highest)| {
+                format!("{lowest} to {highest}")
+            });
+        anyhow::bail!(
+            "no record {line} in {path}; it holds {held}; if its log has more, sessidx index takes them in"
+        );
+    };
+    anyhow::ensure!(
+        length <= MAX_RECORD as u64,
+        "cannot show {path}:{line}: the record has {length} bytes, more than the {MAX_RECORD} that are read of one"
+    );
+    // Rule: docs/formats.md `user_lines`.
+    let user = |bound: &str, line: i64| -> Result<Option<String>> {
+        let line = db
+            .prepare_cached(&format!(
+                "SELECT line_no FROM event_rows WHERE transcript_id=? AND role='user' AND synthetic=0 AND line_no<=? AND {bound} LIMIT 1"
+            ))?
+            .query_row([transcript, until, line], |r| r.get::<_, i64>(0))
+            .optional()?;
+        Ok(line.map(|line| format!("{path}:{line}")))
+    };
+    Ok(Window {
+        first_line,
+        last_line,
+        last_event_line: highest,
+        previous_user: user("line_no<? ORDER BY line_no DESC", first_line)?,
+        next_user: user("line_no>? ORDER BY line_no", last_line)?,
+    })
+}
+
+/// A page of `show` being filled. Rule: docs/formats.md `display_page`.
+struct Page {
+    kind: &'static str,
+    limit: usize,
+    /// How far earlier pages printed the first text.
+    offset: Option<usize>,
+    /// Where the next page starts, once this one is full: before a record, or
+    /// at an offset in its text.
+    next: Option<(Position, Option<usize>)>,
+    used: usize,
+    hits: Vec<Hit>,
+    coverage: Coverage,
+}
+
+impl Page {
+    fn new(kind: &'static str, limit: usize, from: Option<&Continuation>) -> Self {
+        Self {
+            kind,
+            limit,
+            offset: from.and_then(|from| Some(from.part.as_ref()?.offset)),
+            next: None,
+            used: 0,
+            hits: Vec::new(),
+            coverage: Coverage::default(),
+        }
+    }
+
+    /// Adds the next record, for which `read` bytes of its source were read,
+    /// or the next message. One that does not fit after others starts the next
+    /// page; one that fills a page alone continues inside it.
+    fn add(&mut self, mut item: Hit, read: Option<u64>) -> Result<()> {
+        let offset = self.offset.take();
+        let fits = self.used + line_len(&item, self.kind) <= PAGE_BYTES;
+        if self.hits.len() == self.limit || !fits && !self.hits.is_empty() {
+            self.next = Some((item.position, None));
+            return Ok(());
+        }
+        if offset.is_some() || !fits {
+            let rest = item.fit(self.kind, offset.unwrap_or(0))?;
+            self.next = rest.map(|offset| (item.position, Some(offset)));
+        }
+        self.coverage.records += 1;
+        self.coverage.bytes += read.unwrap_or(match &item.body {
+            Body::Message { text, .. } | Body::Part { part: text, .. } => text.len() as u64,
+            _ => 0,
+        });
+        if matches!(item.body, Body::Unavailable { .. }) {
+            self.coverage.unavailable_ranges += 1;
+            self.coverage.incomplete = true;
+        }
+        self.used += line_len(&item, self.kind);
+        self.hits.push(item);
+        Ok(())
+    }
+
+    fn finish(mut self, db: &Connection, target: Target) -> Result<(Vec<Hit>, Coverage)> {
+        if let Some((at, offset)) = self.next {
+            let session = Some(&target.transcripts[..]);
+            self.coverage.continuation = Some(target.reach.go_on(db, session, at, offset)?);
+            self.coverage.incomplete = true;
+        }
+        self.coverage.window = target.window;
+        Ok((self.hits, self.coverage))
+    }
+}
+
+/// The records of a session, or those around `path:line`, from `from` on. The
+/// record that a reference names, or whose beginning an earlier page printed,
+/// is shown or is an error. Another one that cannot be read is unavailable in
+/// its place, and one that never parsed is passed over. Rules:
+/// docs/formats.md `named_record`, `record_rows`.
 pub fn show(
     db: &Connection,
     target: &str,
     around: usize,
     limit: usize,
-    after: Option<Position>,
+    from: Option<&Continuation>,
 ) -> Result<(Vec<Hit>, Coverage)> {
-    show_snapshot(db, target, around, limit, after, None, i64::MAX)
-}
-
-struct Target {
-    file: i64,
-    first: i64,
-    last: i64,
-    window: Option<Window>,
-}
-
-fn resolve_target(db: &Connection, target: &str, around: usize, high_water: i64) -> Result<Target> {
-    match target
-        .rsplit_once(':')
-        .filter(|(_, l)| l.parse::<u64>().is_ok())
-    {
-        Some((path, line)) => {
-            let line = line.parse::<u64>()?;
-            let file = db
-                .prepare_cached("SELECT file_id FROM sessions WHERE path=?")?
-                .query_row([path], |r| r.get::<_, i64>(0))
-                .optional()?
-                .ok_or_else(|| unmatched(path))?;
-            let first = i64::try_from(line.saturating_sub(around as u64).max(1))?;
-            let last = line.saturating_add(around as u64).min(i64::MAX as u64) as i64;
-            let adjacent = |order: &str, bound: i64| -> Result<Option<String>> {
-                let sql = format!(
-                    "SELECT line_no FROM user_lines WHERE file_id=? AND id<=? AND {order} LIMIT 1"
-                );
-                let row = db
-                    .prepare_cached(&sql)?
-                    .query_row([file, high_water, bound], |r| r.get::<_, i64>(0))
-                    .optional()?;
-                Ok(row.map(|n| format!("{path}:{n}")))
-            };
-            let window = Window {
-                first_line: first,
-                last_line: last,
-                last_event_line: db
-                    .prepare_cached(
-                        "SELECT max(line_no) FROM event_rows WHERE file_id=? AND id<=?",
-                    )?
-                    .query_row([file, high_water], |r| r.get(0))?,
-                previous_user: adjacent("line_no<? ORDER BY line_no DESC", first)?,
-                next_user: adjacent("line_no>? ORDER BY line_no", last)?,
-            };
-            Ok(Target {
-                file,
-                first,
-                last,
-                window: Some(window),
-            })
-        }
-        None => Ok(Target {
-            file: session_file(db, target)?,
-            first: 1,
-            last: i64::MAX,
-            window: None,
-        }),
-    }
-}
-
-/// Where a page starts: at the first line, after the cursor, or at it when
-/// `within` continues a record split across pages. Rule: docs/formats.md
-/// `show_seek`.
-fn start(
-    file: i64,
-    first: i64,
-    after: Option<Position>,
-    within: bool,
-) -> Result<(i64, i64, &'static str)> {
-    match after {
-        Some((after_file, line, ordinal)) => {
-            anyhow::ensure!(after_file == file, CURSOR_MISMATCH);
-            Ok((line, ordinal, if within { ">=" } else { ">" }))
-        }
-        None => Ok((first, 0, ">=")),
-    }
-}
-
-/// The records of one transcript, or of the lines around `path:line`, after
-/// `after`, among events up to `high_water`.
-pub fn show_snapshot(
-    db: &Connection,
-    target: &str,
-    around: usize,
-    limit: usize,
-    after: Option<Position>,
-    mut within: Option<usize>,
-    high_water: i64,
-) -> Result<(Vec<Hit>, Coverage)> {
-    let Target {
-        file,
-        first,
-        last,
-        window,
-    } = resolve_target(db, target, around, high_water)?;
-    let (line, ordinal, resume) = start(file, first, after, within.is_some())?;
+    let target = Target::resolve(db, target, around, from)?;
+    let mut page = Page::new("record", limit, from);
     let mut stmt = db.prepare_cached(&format!(
-        "SELECT {COLUMNS},f.dev,f.inode,e.raw_hash FROM event_rows e
-             JOIN sessions s ON s.file_id=e.file_id JOIN files f ON f.id=e.file_id
-             WHERE e.file_id=? AND (e.line_no,e.ordinal){resume}(?,?) AND e.line_no<=?
-             AND e.id<=? AND e.line_role_first=1 ORDER BY e.line_no,e.ordinal LIMIT ?"
+        "SELECT {RECORD_COLUMNS},f.dev,f.inode,r.digest,r.byte_off,r.byte_len
+         FROM {RECORDS} JOIN files f ON f.id=s.file_id
+         WHERE r.transcript_id=? AND r.line_no>=? AND r.line_no<=? AND r.byte_len<={MAX_RECORD}
+         ORDER BY r.line_no"
     ))?;
-    let mut rows = stmt.query([file, line, ordinal, last, high_water, (limit + 1) as i64])?;
-    let mut hits: Vec<Hit> = Vec::new();
-    let mut coverage = Coverage {
-        window,
-        ..Coverage::default()
-    };
     let mut source = None;
-    let mut used = 0;
     let mut bytes = Vec::new();
-    while let Some(row) = rows.next()? {
-        if hits.len() == limit {
-            coverage.incomplete = true;
-            coverage.continuation = hits.last().map(|h| h.position);
-            break;
-        }
-        let mut item = hit(row)?;
-        let mut read = 0;
-        let unavailable = match read_verified_into(
-            &item.path,
-            (row.get(12)?, row.get(13)?),
-            &row.get(14)?,
-            item.byte_off,
-            item.byte_len,
-            &mut source,
-            &mut bytes,
-        )
-        .and_then(|()| {
-            read = bytes.len() as u64;
-            display_range(&bytes)
-        }) {
-            Ok(record) => {
-                item.body = Body::Record { record };
-                false
-            }
-            Err(e) => {
-                item.body = Body::Unavailable {
+    for (transcript, (line, _), last) in target.ranges() {
+        let mut rows = stmt.query([transcript, line, last])?;
+        while page.next.is_none()
+            && let Some(row) = rows.next()?
+        {
+            let mut item = record(row)?;
+            let needed = page.offset.is_some() || target.named == Some(item.position.1);
+            let mut read = 0;
+            let shown = read_verified_into(
+                &item.path,
+                (row.get(11)?, row.get(12)?),
+                row.get(13)?,
+                row.get(14)?,
+                row.get(15)?,
+                &mut source,
+                &mut bytes,
+            )
+            .and_then(|()| {
+                read = bytes.len() as u64;
+                display_range(&item.agent, &bytes)
+            });
+            item.body = match shown {
+                Ok(Some(record)) => Body::Record { record },
+                Ok(None) if !needed => continue,
+                Ok(None) => anyhow::bail!(
+                    "cannot show {}: the record did not parse, so nothing of it is indexed",
+                    item.reference
+                ),
+                Err(e) if needed => {
+                    return Err(e.context(format!("cannot show {}", item.reference)));
+                }
+                Err(e) => Body::Unavailable {
                     unavailable: redact(&format!("{e:#}")),
-                };
-                true
-            }
-        };
-        let offset = within.take();
-        if offset.is_some() || used + line_len(&item, "record") > PAGE_BYTES {
-            // A record that does not fit after others starts the next page;
-            // one that fills a page alone continues inside it.
-            if !hits.is_empty() {
-                coverage.incomplete = true;
-                coverage.continuation = hits.last().map(|h| h.position);
-                break;
-            }
-            coverage.within = item.fit("record", offset.unwrap_or(0))?;
-        }
-        coverage.records += 1;
-        coverage.bytes += read;
-        if unavailable {
-            coverage.unavailable_ranges += 1;
-            coverage.incomplete = true;
-        }
-        used += line_len(&item, "record");
-        let position = item.position;
-        hits.push(item);
-        if coverage.within.is_some() {
-            coverage.incomplete = true;
-            coverage.continuation = Some(position);
-            break;
+                },
+            };
+            page.add(item, Some(read))?;
         }
     }
-    Ok((hits, coverage))
+    page.finish(db, target)
 }
 
-/// The stored redacted messages of one transcript, or of the lines around
-/// `path:line`, after `after`, among events up to `high_water`. Reads only
-/// indexed `event_texts`, avoiding raw disk reads and `.jsonl.zst` decoding.
-/// Rule: docs/formats.md `show_messages`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors show_snapshot parameters plus the optional role filter"
-)]
-pub fn show_messages_snapshot(
+/// The stored redacted messages of a session, or of the records around
+/// `path:line`, from `from` on. Reads only the index, avoiding raw disk reads
+/// and `.jsonl.zst` decoding. Rule: docs/formats.md `show_messages`.
+pub fn show_messages(
     db: &Connection,
     target: &str,
     around: usize,
     role: Option<Role>,
     limit: usize,
-    after: Option<Position>,
-    mut within: Option<usize>,
-    high_water: i64,
+    from: Option<&Continuation>,
 ) -> Result<(Vec<Hit>, Coverage)> {
-    let Target {
-        file,
-        first,
-        last,
-        window,
-    } = resolve_target(db, target, around, high_water)?;
-    let (line, ordinal, resume) = start(file, first, after, within.is_some())?;
-    let mut args: Vec<Value> = vec![
-        Value::Integer(file),
-        Value::Integer(line),
-        Value::Integer(ordinal),
-        Value::Integer(last),
-        Value::Integer(high_water),
-    ];
-    let role_clause = match role {
-        Some(role) => {
-            args.push(Value::Text(name(role)));
-            "e.role=?"
-        }
-        None => "e.role IN ('user','assistant')",
+    let target = Target::resolve(db, target, around, from)?;
+    let mut page = Page::new("message", limit, from);
+    let (role_clause, role) = match role {
+        Some(role) => ("e.role=?", Some(Value::Text(name(role)))),
+        None => ("e.role IN ('user','assistant')", None),
     };
-    args.push(Value::Integer((limit + 1) as i64));
     let mut stmt = db.prepare_cached(&format!(
         "SELECT {COLUMNS},t.text,t.truncated FROM event_rows e
-         JOIN sessions s ON s.file_id=e.file_id
-         JOIN event_texts t ON t.event_id=e.id
-         WHERE e.file_id=? AND (e.line_no,e.ordinal){resume}(?,?) AND e.line_no<=?
-         AND e.id<=? AND e.kind='message' AND {role_clause} AND (t.text<>'' OR t.truncated)
-         ORDER BY e.line_no,e.ordinal LIMIT ?"
+         JOIN transcripts s ON s.id=e.transcript_id JOIN event_texts t ON t.event_id=e.id
+         WHERE e.transcript_id=? AND (e.line_no,e.ordinal)>=(?,?) AND e.line_no<=?
+          AND e.kind='message' AND {role_clause}
+         ORDER BY e.line_no,e.ordinal"
     ))?;
-    let mut rows = stmt.query(params_from_iter(args))?;
-    let mut hits: Vec<Hit> = Vec::new();
-    let mut coverage = Coverage {
-        window,
-        ..Coverage::default()
-    };
-    let mut used = 0;
-    while let Some(row) = rows.next()? {
-        if hits.len() == limit {
-            coverage.incomplete = true;
-            coverage.continuation = hits.last().map(|h| h.position);
-            break;
-        }
-        let mut item = hit(row)?;
-        let text: String = row.get(12)?;
-        let truncated: bool = row.get(13)?;
-        item.body = Body::Message { text, truncated };
-        let offset = within.take();
-        if offset.is_some() || used + line_len(&item, "message") > PAGE_BYTES {
-            if !hits.is_empty() {
-                coverage.incomplete = true;
-                coverage.continuation = hits.last().map(|h| h.position);
-                break;
-            }
-            coverage.within = item.fit("message", offset.unwrap_or(0))?;
-        }
-        let delivered = match &item.body {
-            Body::Message { text, .. } => text.len() as u64,
-            Body::Part { part, .. } => part.len() as u64,
-            _ => 0,
-        };
-        coverage.records += 1;
-        coverage.bytes += delivered;
-        used += line_len(&item, "message");
-        let position = item.position;
-        hits.push(item);
-        if coverage.within.is_some() {
-            coverage.incomplete = true;
-            coverage.continuation = Some(position);
-            break;
+    for (transcript, (line, ordinal), last) in target.ranges() {
+        let range = [transcript, line, ordinal, last].map(Value::Integer);
+        let mut rows = stmt.query(params_from_iter(range.into_iter().chain(role.clone())))?;
+        while page.next.is_none()
+            && let Some(row) = rows.next()?
+        {
+            let mut item = hit(row)?;
+            item.body = Body::Message {
+                text: row.get(10)?,
+                truncated: row.get(11)?,
+            };
+            page.add(item, None)?;
         }
     }
-    Ok((hits, coverage))
+    page.finish(db, target)
 }

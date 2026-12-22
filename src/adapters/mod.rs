@@ -4,14 +4,17 @@ mod pi;
 pub(crate) mod typed;
 
 use crate::{
-    model::{Event, EventKind, State},
-    normalize::string,
+    model::State,
+    normalize::{stored_time, string, timestamp},
+    shell::Site,
 };
 use clap::{ValueEnum, builder::PossibleValue};
+use jiff::Timestamp;
 use serde::{Serialize, Serializer, de::DeserializeOwned};
 use serde_json::Value;
 use std::path::Path;
 
+pub use crate::model::Item;
 pub use claude::{CLAUDE, WORDING as CLAUDE_WORDING};
 pub use codex::CODEX;
 pub(crate) use codex::{reject, rejection};
@@ -62,7 +65,7 @@ pub enum CommandField {
 
 impl Adapter {
     /// The command line a call of `tool` runs, when it is a shell tool.
-    pub(crate) fn command(&self, tool: &str, args: &Value) -> Option<String> {
+    pub fn command(&self, tool: &str, args: &Value) -> Option<String> {
         match self.shell(tool)? {
             CommandField::Line(field) => string(args, field),
             CommandField::Words(field) => args.get(field).and_then(Value::as_array).map(|a| {
@@ -72,6 +75,25 @@ impl Adapter {
                     .collect::<Vec<_>>()
                     .join(" ")
             }),
+        }
+    }
+
+    /// The command sites of a call: those of the command line a shell tool's
+    /// input states, one unparsed site for a shell tool that ran here and
+    /// states none, and otherwise what its adapter `read`.
+    pub fn sites(
+        &self,
+        tool: &str,
+        input: &Value,
+        read: Option<Vec<Site>>,
+        server: bool,
+    ) -> Vec<Site> {
+        if let Some(command) = self.command(tool, input) {
+            crate::shell::sites(&command)
+        } else if !server && self.shell(tool).is_some() {
+            vec![Site::opaque()]
+        } else {
+            read.unwrap_or_default()
         }
     }
 
@@ -112,18 +134,18 @@ impl ValueEnum for &'static Adapter {
 
 /// What one adapter remembers between the records of a transcript, and how it
 /// reads the next one.
-pub(crate) trait Records: Default + Serialize + DeserializeOwned + 'static {
-    fn parse(&mut self, v: &Value, state: &mut State) -> Vec<Event>;
+pub trait Records: Default + Serialize + DeserializeOwned + 'static {
+    fn parse(&mut self, v: &Value, state: &mut State) -> Vec<Item>;
 }
 
 /// [`Records`] as the core holds it, without knowing its shape.
 pub trait Reader {
-    fn read(&mut self, v: &Value, state: &mut State) -> Vec<Event>;
+    fn read(&mut self, v: &Value, state: &mut State) -> Vec<Item>;
     fn save(&self) -> serde_json::Result<Value>;
 }
 
 impl<R: Records> Reader for R {
-    fn read(&mut self, v: &Value, state: &mut State) -> Vec<Event> {
+    fn read(&mut self, v: &Value, state: &mut State) -> Vec<Item> {
         self.parse(v, state)
     }
 
@@ -171,34 +193,15 @@ impl Transcript {
         serde_json::to_string(&(&self.state, self.memory.save()?))
     }
 
-    pub fn parse(&mut self, v: &Value) -> Vec<Event> {
-        let state = &mut self.state;
-        if let Some(ts) = crate::normalize::timestamp(v)
-            && state.first_ts.is_none()
-        {
-            state.first_ts = Some(ts);
+    /// The time of the next record, and what it says.
+    pub fn parse(&mut self, v: &Value) -> (Option<Timestamp>, Vec<Item>) {
+        let time = timestamp(v);
+        if let Some(time) = time {
+            let state = &mut self.state;
+            state.first_ts.get_or_insert_with(|| stored_time(time));
+            let (min, max) = state.times.unwrap_or((time, time));
+            state.times = Some((min.min(time), max.max(time)));
         }
-        let mut events = self.memory.read(v, state);
-        // A record no rule reads keeps only its location: docs/formats.md
-        // `context_pointers`.
-        if events.is_empty() {
-            events.push(Event::context(v));
-        }
-        for e in &mut events {
-            if let Some(command) = &e.command {
-                e.sites = crate::shell::sites(command);
-            } else if e.kind == EventKind::ToolCall
-                && e.tool
-                    .as_deref()
-                    .is_some_and(|tool| self.adapter.shell(tool).is_some())
-            {
-                e.sites = vec![crate::shell::Site {
-                    program: None,
-                    argv: Vec::new(),
-                    parsed: false,
-                }];
-            }
-        }
-        events
+        (time, self.memory.read(v, &mut self.state))
     }
 }

@@ -1,6 +1,7 @@
 mod grep;
 mod page;
 mod ranges;
+mod resume;
 mod search;
 mod show;
 
@@ -19,13 +20,14 @@ use jiff::{
 };
 pub use page::{Body, CURSOR_MISMATCH, Coverage, Cut, Hit, Position};
 pub(crate) use page::{PAGE_BYTES, line_len};
+pub use resume::{Continuation, Part};
 use rusqlite::{Connection, types::Value};
 pub use search::{EXCERPT_BYTES, SearchPage, Session, fts_query, search, terms};
 use serde::Serialize;
-pub use show::{show, show_messages_snapshot, show_snapshot};
+pub use show::{show, show_messages};
 use std::time::Instant;
 
-#[derive(Clone, Copy, Debug, Serialize, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     User,
@@ -60,9 +62,6 @@ pub struct Filters {
     /// Only this session, by its whole native ID, transcript path, or codex://threads/ID link
     #[arg(long, value_name = "ID|PATH")]
     pub session: Option<String>,
-    #[arg(skip)]
-    #[serde(skip)]
-    pub high_water: Option<i64>,
 }
 
 impl Filters {
@@ -74,7 +73,7 @@ impl Filters {
             || self.session.is_some()
     }
 
-    /// Every filter, over events `e` joined to their sessions `s`.
+    /// Every filter, over events `e` joined to their transcripts `s`.
     pub fn sql(&self, db: &Connection) -> Result<(String, Vec<Value>)> {
         let (sessions, mut args) = self.session_sql(db)?;
         let (events, event_args) = self.event_sql();
@@ -82,14 +81,9 @@ impl Filters {
         Ok((format!("{sessions} AND {events}"), args))
     }
 
-    /// The filters on events `e` themselves: role, time, and high-water mark.
+    /// The filters on events `e` themselves: role and time.
     pub fn event_sql(&self) -> (String, Vec<Value>) {
-        let (mut sql, mut args) = all(self.event_conditions());
-        if let Some(high_water) = self.high_water {
-            sql.push_str(" AND e.id<=?");
-            args.push(Value::Integer(high_water));
-        }
-        (sql, args)
+        all(self.event_conditions())
     }
 
     /// `--since` in the stored timestamp format.
@@ -102,7 +96,7 @@ impl Filters {
         self.until.map(stored_time)
     }
 
-    /// The filters on sessions `s`: agent, kind, selector, and directory.
+    /// The filters on transcripts `s`: agent, kind, selector, and directory.
     pub fn session_sql(&self, db: &Connection) -> Result<(String, Vec<Value>)> {
         Ok(all(self.session_conditions(db)?))
     }
@@ -132,7 +126,7 @@ impl Filters {
         conditions
     }
 
-    /// Each option given that filters sessions `s`.
+    /// Each option given that filters transcripts `s`.
     fn session_conditions(&self, db: &Connection) -> Result<Vec<Condition>> {
         let mut conditions = Vec::new();
         if !self.agent.is_empty() {
@@ -154,10 +148,11 @@ impl Filters {
             });
         }
         if let Some(session) = &self.session {
+            let transcripts = session_transcripts(db, session)?;
             conditions.push(Condition {
                 option: "--session",
-                sql: "s.file_id=?".into(),
-                args: vec![Value::Integer(session_file(db, session)?)],
+                sql: format!("s.id IN ({})", vec!["?"; transcripts.len()].join(",")),
+                args: transcripts.into_iter().map(Value::Integer).collect(),
             });
         }
         if let Some(cwd) = &self.cwd {
@@ -171,7 +166,7 @@ impl Filters {
     }
 
     /// Each filter option given, with the condition it puts on events `e`
-    /// joined to their sessions `s`.
+    /// joined to their transcripts `s`.
     pub(crate) fn conditions(&self, db: &Connection) -> Result<Vec<Condition>> {
         let mut conditions = self.session_conditions(db)?;
         conditions.extend(self.event_conditions());
@@ -206,38 +201,70 @@ fn all(conditions: Vec<Condition>) -> (String, Vec<Value>) {
 /// before evaluating the correlated `events_call` subquery, keeping
 /// non-`sessidx` candidates off `events_call` and `c`'s table row. Rule:
 /// docs/formats.md `in_flight_lookup`.
-pub const IN_FLIGHT_LOOKUP: &str = "EXISTS (SELECT 1 FROM event_rows c JOIN commands k ON k.event_id=c.id
-  WHERE c.file_id=e.file_id AND c.line_no=e.line_no AND k.program='sessidx'
-  AND NOT EXISTS (SELECT 1 FROM event_rows r WHERE k.event_id=c.id AND r.call_id=c.call_id AND r.kind='tool_result' AND r.file_id=c.file_id))";
+pub const IN_FLIGHT_LOOKUP: &str = "EXISTS (SELECT 1 FROM event_rows c JOIN command_rows k ON k.event_id=c.id
+  WHERE c.transcript_id=e.transcript_id AND c.line_no=e.line_no AND k.program='sessidx'
+  AND NOT EXISTS (SELECT 1 FROM event_rows r WHERE k.event_id=c.id AND r.call_id=c.call_id AND r.kind='tool_result' AND r.transcript_id=c.transcript_id))";
 
-/// The transcript a session selector names. Claude subagent IDs are unique
-/// only within their parent session, so an ID shared by several transcripts is
-/// refused with their paths rather than merged.
-pub fn session_file(db: &Connection, selector: &str) -> Result<i64> {
+/// A transcript that a session selector names.
+struct Named {
+    id: i64,
+    path: String,
+    parent: Option<String>,
+}
+
+/// The transcripts a session selector names, in the order they began.
+fn named(db: &Connection, selector: &str) -> Result<Vec<Named>> {
     let id = adapters::ADAPTERS
         .iter()
         .flat_map(|a| a.links)
         .find_map(|link| selector.strip_prefix(link))
         .unwrap_or(selector);
-    let matches: Vec<(i64, String)> = db
+    let named: Vec<Named> = db
         .prepare_cached(
-            "SELECT file_id,path FROM sessions WHERE session_id=? OR path=? ORDER BY path",
+            "SELECT id,path,parent_session_id FROM transcripts WHERE session_id=? OR path=? ORDER BY started_at,path",
         )?
-        .query_map([id, selector], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map([id, selector], |r| {
+            Ok(Named {
+                id: r.get(0)?,
+                path: r.get(1)?,
+                parent: r.get(2)?,
+            })
+        })?
         .collect::<rusqlite::Result<_>>()?;
-    match matches.as_slice() {
-        [] => Err(unmatched(selector)),
-        [(file_id, _)] => Ok(*file_id),
-        _ => anyhow::bail!(
-            "session ID {} names {} transcripts; pass one of their paths: {}",
-            selector,
-            matches.len(),
-            matches
-                .iter()
-                .map(|(_, path)| path.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+    if named.is_empty() {
+        return Err(unmatched(selector));
+    }
+    Ok(named)
+}
+
+fn ambiguous(selector: &str, named: &[Named]) -> anyhow::Error {
+    let paths: Vec<&str> = named.iter().map(|t| t.path.as_str()).collect();
+    anyhow::anyhow!(
+        "session ID {selector} names {} transcripts; pass one of their paths: {}",
+        paths.len(),
+        paths.join(", ")
+    )
+}
+
+/// The transcripts a session selector opens, in the order they began: a
+/// session that goes on in another file has one for each. Claude Code's
+/// subagent IDs are unique only within their parent session, so an ID whose
+/// transcripts name different parents is refused with their paths rather than
+/// merged. Rule: docs/formats.md `session_selector`.
+pub fn session_transcripts(db: &Connection, selector: &str) -> Result<Vec<i64>> {
+    let named = named(db, selector)?;
+    if named.iter().any(|t| t.parent != named[0].parent) {
+        return Err(ambiguous(selector, &named));
+    }
+    Ok(named.into_iter().map(|t| t.id).collect())
+}
+
+/// The transcript a session selector names, for a caller that can read only
+/// one.
+pub fn session_transcript(db: &Connection, selector: &str) -> Result<i64> {
+    match named(db, selector)?.as_slice() {
+        [one] => Ok(one.id),
+        several => Err(ambiguous(selector, several)),
     }
 }
 
@@ -246,7 +273,7 @@ pub fn session_file(db: &Connection, selector: &str) -> Result<i64> {
 /// `unmatched_selector`.
 pub(super) fn unmatched(selector: &str) -> anyhow::Error {
     anyhow::anyhow!(
-        "session selector {selector} names no indexed transcript; a selector is a whole session ID, transcript path, or codex://threads/ link, not a prefix; its transcript may not be indexed yet, which sessidx index finishes, or may have been deleted; find an indexed session's ID with sessidx search or sessidx sql"
+        "session selector {selector} names no indexed transcript; a selector is a whole session ID, transcript path, or codex://threads/ link, not a prefix; its transcript may not be indexed yet, which sessidx index finishes, or may have been deleted, or moved, as Codex moves the log of a thread it archives, which the session ID in the log's file name still opens; find an indexed session's ID with sessidx search or sessidx sql"
     )
 }
 

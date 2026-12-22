@@ -3,19 +3,20 @@ use jiff::Timestamp;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-/// The lowercase hexadecimal SHA-256 of raw bytes.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Digest(String);
-
-impl std::ops::Deref for Digest {
-    type Target = str;
-    fn deref(&self) -> &str {
-        &self.0
-    }
-}
+/// The first 16 bytes of the SHA-256 of an ID, by which the index tells
+/// copies of what the ID names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Digest(pub [u8; 16]);
 
 pub fn hash(bytes: &[u8]) -> Digest {
-    Digest(hex::encode(Sha256::digest(bytes)))
+    Digest(sha256(bytes))
+}
+
+/// The first `N` bytes of a SHA-256.
+pub fn sha256<const N: usize>(bytes: &[u8]) -> [u8; N] {
+    *Sha256::digest(bytes)
+        .first_chunk()
+        .expect("a SHA-256 has 32 bytes")
 }
 
 /// The digest of a native ID, which the index stores instead of the ID.
@@ -33,13 +34,14 @@ pub fn label(v: &Value, key: &str) -> Option<Label> {
     v.get(key).and_then(Value::as_str).map(Label::new)
 }
 
-pub fn timestamp(v: &Value) -> Option<String> {
-    let value = v.get("timestamp")?;
-    let time = match value.as_i64() {
-        Some(n) => Timestamp::from_millisecond(n).ok()?,
-        None => value.as_str()?.parse().ok()?,
-    };
-    Some(stored_time(time))
+/// The ID a record gives itself.
+pub fn record_id(v: &Value) -> Option<Digest> {
+    native_id(v, "uuid").or_else(|| native_id(v, "id"))
+}
+
+/// The time a record states.
+pub fn timestamp(v: &Value) -> Option<Timestamp> {
+    v.get("timestamp")?.as_str()?.parse().ok()
 }
 
 /// A time as the index stores it: UTC, cut to whole milliseconds.
@@ -90,7 +92,9 @@ pub fn arguments(v: &Value) -> Value {
 
 pub const OUTPUT_PREFIX_BYTES: usize = 2048;
 
-pub fn output_prefix(e: &mut crate::model::Event, output: &Value) {
+/// The redacted prefix of a tool's output that the index stores, and whether
+/// the output was longer.
+pub fn output_prefix(output: &Value) -> (Option<Redacted>, bool) {
     use self::OUTPUT_PREFIX_BYTES as LIMIT;
     fn append(v: &Value, text: &mut String, truncated: &mut bool) {
         if *truncated {
@@ -137,10 +141,11 @@ pub fn output_prefix(e: &mut crate::model::Event, output: &Value) {
     }
     // Tool output and UTF-8 clipping: tests/it/output_prefix.rs::tool_output_prefix_is_bounded_and_raw_tail_remains_reachable.
     let mut text = String::with_capacity(LIMIT);
-    append(output, &mut text, &mut e.text_truncated);
+    let mut truncated = false;
+    append(output, &mut text, &mut truncated);
     let mut redacted = Redacted::new(&text);
-    e.text_truncated |= redacted.truncate(LIMIT);
-    e.text = (!redacted.is_empty()).then_some(redacted);
+    truncated |= redacted.truncate(LIMIT);
+    ((!redacted.is_empty()).then_some(redacted), truncated)
 }
 
 // Pi thinkingSignature and opaque image/thinking blocks: tests/fixtures/opaque.jsonl.

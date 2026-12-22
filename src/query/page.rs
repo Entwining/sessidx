@@ -1,5 +1,10 @@
-use super::search::{FilteredOut, Ranked};
+use super::{
+    resume::Continuation,
+    search::{FilteredOut, Ranked},
+};
+use crate::normalize::stored_time;
 use anyhow::Result;
+use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::Value as Json;
 
@@ -18,20 +23,17 @@ pub struct Hit {
     pub reference: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cut: Vec<Cut>,
-    #[serde(skip)]
-    pub byte_off: u64,
-    #[serde(skip)]
-    pub byte_len: u64,
+    /// The event a ranked hit is of; a record can have none.
     #[serde(skip)]
     pub event_id: i64,
     #[serde(skip)]
     pub position: Position,
 }
 
-/// Where a grep or show page stopped: the file ID, line, and ordinal of the
-/// last event it examined, or `i64::MAX` line and ordinal for a file read to
-/// its end. Files are read in ID order and each file in line order, so a later
-/// page resumes after this position.
+/// A place in the index: a transcript's ID, a record's number and an event's
+/// ordinal in it, which is 0 for a whole record. Each transcript is read in
+/// this order, so a later page starts at the first place still to be read;
+/// `i64::MAX` as the number says that none is left in the transcript.
 pub type Position = (i64, i64, i64);
 
 /// What a hit carries of its event: the indexed text for ranked lookup; for
@@ -105,13 +107,14 @@ impl Hit {
     }
 }
 
-/// A requested source window and its nearest user-role lines outside it,
-/// before any message or speaker filter. Rule: docs/formats.md `user_lines`.
+/// The records around a named one, the transcript's last record, and the
+/// nearest user-role records outside the window, before any message or speaker
+/// filter. Rule: docs/formats.md `user_lines`.
 #[derive(Debug, Serialize)]
 pub struct Window {
     pub first_line: i64,
     pub last_line: i64,
-    pub last_event_line: Option<i64>,
+    pub last_event_line: i64,
     pub previous_user: Option<String>,
     pub next_user: Option<String>,
 }
@@ -120,10 +123,7 @@ pub struct Window {
 pub struct Coverage {
     pub window: Option<Window>,
     pub incomplete: bool,
-    pub continuation: Option<Position>,
-    /// Where `show` resumes in the JSON text of the record at `continuation`,
-    /// which the next page shows again from there.
-    pub within: Option<usize>,
+    pub continuation: Option<Continuation>,
     pub unavailable_ranges: usize,
     pub records: usize,
     pub bytes: u64,
@@ -186,8 +186,9 @@ fn fit(line: usize, field: &str, text: &mut String, offset: usize) -> Cut {
     cut
 }
 
-/// A hit's columns, from `event_rows e` and `sessions s`.
-pub(super) const COLUMNS: &str = "s.agent,s.session_id,s.path,e.line_no,e.ts,e.role,e.model,e.byte_off,e.byte_len,e.id,e.file_id,e.ordinal";
+/// An event hit's columns, from `event_rows e` and `transcripts s`.
+pub(super) const COLUMNS: &str =
+    "s.agent,s.session_id,s.path,e.line_no,e.ts,e.role,e.model,e.id,e.transcript_id,e.ordinal";
 
 pub(super) fn hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<Hit> {
     let agent: String = row.get(0)?;
@@ -209,9 +210,27 @@ pub(super) fn hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<Hit> {
         },
         reference,
         cut: Vec::new(),
-        byte_off: row.get(7)?,
-        byte_len: row.get(8)?,
-        event_id: row.get(9)?,
-        position: (row.get(10)?, row.get(3)?, row.get(11)?),
+        event_id: row.get(7)?,
+        position: (row.get(8)?, row.get(3)?, row.get(9)?),
+    })
+}
+
+/// A record's columns, from [`RECORDS`]: those of [`COLUMNS`] with its time
+/// after them. It has the role and model of its first event; without one, a
+/// record that states a request is the assistant's, with that request's model.
+/// Rule: docs/formats.md `record_role`.
+pub(super) const RECORD_COLUMNS: &str = "s.agent,s.session_id,s.path,r.line_no,NULL,coalesce(e.role,iif(q.id IS NULL,'unknown','assistant')),iif(e.id IS NULL,q.model,e.model),coalesce(e.id,0),r.transcript_id,0,r.ts_ms";
+
+pub(super) const RECORDS: &str = "records r JOIN transcripts s ON s.id=r.transcript_id
+ LEFT JOIN event_rows e ON e.transcript_id=r.transcript_id AND e.line_no=r.line_no AND e.ordinal=0
+ LEFT JOIN request_rows q ON q.transcript_id=r.transcript_id AND q.line_no=r.line_no";
+
+pub(super) fn record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Hit> {
+    let time: Option<i64> = row.get(10)?;
+    Ok(Hit {
+        ts: time
+            .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+            .map(stored_time),
+        ..hit(row)?
     })
 }

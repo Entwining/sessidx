@@ -293,7 +293,12 @@ fn a_replacement_cut_off_after_the_old_tables_goes_on() {
         (&false.into(), &true.into())
     );
     drop(lock);
-    assert!(!store.refresh(&roots, false, None).unwrap().stale);
+    // Both go on with it, and leave what a new index holds.
+    let fresh = dir.path().join("fresh.db");
+    for store in [&mut reader, &mut store, &mut Store::open(&fresh).unwrap()] {
+        assert!(!store.refresh(&roots, false, None).unwrap().stale);
+    }
+    assert!(contents(&path) == contents(&fresh));
 }
 
 #[test]
@@ -514,7 +519,7 @@ fn a_busy_upgrade_reads_current_views_without_installing_them() {
     let (_dir, store, roots) = indexed(&CLAUDE, include_str!("../fixtures/claude.jsonl"));
     store
         .db
-        .execute_batch("DROP VIEW user_lines; DROP INDEX events_user_lines;")
+        .execute_batch("DROP VIEW user_lines; DROP INDEX events_user_line;")
         .unwrap();
     let lock = store.lock(None).unwrap().unwrap();
     let mut reader = Store::open(&store.path).unwrap();

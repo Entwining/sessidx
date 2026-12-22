@@ -1,7 +1,6 @@
-use crate::store::MAX_RECORD;
+use crate::{adapters, normalize::sha256, redaction::redact_value};
 use anyhow::{Context, Result};
 use serde_json::Value as Json;
-use sha2::{Digest, Sha256};
 use std::{fs::Metadata, os::unix::fs::MetadataExt, path::Path};
 
 /// Keeps the last opened file with its device, inode, and modification stamp:
@@ -23,21 +22,17 @@ fn meta_stamp(meta: &Metadata) -> (i64, i64, i64, i64) {
     )
 }
 
-/// Reads and verifies one indexed range into `buf` against `expected`
-/// `(dev, inode)` and `raw_hash`, checking current path metadata on every call.
+/// Reads and verifies one record's range into `buf` against `expected`
+/// `(dev, inode)` and `digest`, checking current path metadata on every call.
 pub(super) fn read_verified_into(
     path: &str,
     expected: (u64, u64),
-    raw_hash: &[u8; 32],
+    digest: [u8; 8],
     byte_off: u64,
     byte_len: u64,
     source: &mut Option<CachedSource>,
     buf: &mut Vec<u8>,
 ) -> Result<()> {
-    anyhow::ensure!(
-        byte_len <= MAX_RECORD as u64,
-        "source record exceeds display limit"
-    );
     let named =
         crate::source::metadata(Path::new(path)).context("source unreadable; run sessidx index")?;
     let named_id = (named.dev(), named.ino());
@@ -77,15 +72,26 @@ pub(super) fn read_verified_into(
         .read_exact_at(buf, byte_off)
         .context("source truncated; run sessidx index")?;
     anyhow::ensure!(
-        Sha256::digest(&*buf)[..] == *raw_hash,
+        sha256(buf) == digest,
         "source range changed; run sessidx index"
     );
     Ok(())
 }
 
-pub(super) fn display_range(bytes: &[u8]) -> Result<Json> {
-    let mut value: Json =
-        serde_json::from_slice(bytes).context("source range changed; run sessidx index")?;
-    crate::redaction::redact_value(&mut value);
-    Ok(value)
+/// The redacted record in its verified `bytes`, or `None` for one that did not
+/// parse when it was indexed, which `show` and `grep` pass over and
+/// `parse_errors` counts. An adapter leaves out blocks it has no use for, so a
+/// record that was indexed can still not parse whole. Rule: docs/formats.md
+/// `record_rows`.
+pub(super) fn display_range(agent: &str, bytes: &[u8]) -> Result<Option<Json>> {
+    match serde_json::from_slice(bytes) {
+        Ok(mut value) => {
+            redact_value(&mut value);
+            Ok(Some(value))
+        }
+        Err(_) if adapters::named(agent).is_some_and(|a| (a.record)(bytes).is_err()) => Ok(None),
+        Err(e) => Err(e).context(
+            "source record does not parse whole; show --messages prints its indexed messages",
+        ),
+    }
 }

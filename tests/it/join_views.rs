@@ -1,5 +1,5 @@
 //! The public views that join `sessions` keep their key probes wherever a
-//! query puts them. Rules: docs/formats.md `sql_join_views` and `call_id_index`.
+//! query puts them. Rule: docs/formats.md `sql_join_views`.
 
 use crate::common::indexed_files;
 use rusqlite::{Connection, types::ValueRef};
@@ -21,7 +21,7 @@ struct Key {
     on: &'static str,
 }
 
-const KEYS: [Key; 8] = [
+const KEYS: [Key; 5] = [
     Key {
         column: "id",
         value: "3",
@@ -56,27 +56,6 @@ const KEYS: [Key; 8] = [
         driver: "sessions d",
         filter: "d.file_id=3",
         on: "x.path=d.path",
-    },
-    Key {
-        column: "call_id",
-        value: "printf('%064d',1)",
-        driver: "events d",
-        filter: "d.file_id=1",
-        on: "x.call_id=d.call_id",
-    },
-    Key {
-        column: "native_id",
-        value: "printf('%064d',2)",
-        driver: "events d",
-        filter: "d.file_id=1",
-        on: "x.native_id=d.native_id",
-    },
-    Key {
-        column: "raw_hash",
-        value: "printf('%064d',6)",
-        driver: "events d",
-        filter: "d.file_id=1",
-        on: "x.raw_hash=d.raw_hash",
     },
 ];
 
@@ -133,18 +112,14 @@ enum Access {
 }
 
 /// The access each cell must keep. Session columns are subqueries in the
-/// swapped definition, so a join on one keeps the materialization, and
-/// `native_id` and `raw_hash` are hexadecimal text over stored hashes that no
-/// index serves, which 4 of 3,428 agent `sql` calls on the maintainer's logs
-/// name and none joins on.
+/// swapped definition, so a join on one keeps the materialization.
 fn expected(column: &str, position: &str) -> Access {
     match (column, position) {
-        ("id" | "file_id" | "call_event_id" | "call_id", _)
+        ("id" | "file_id" | "call_event_id", _)
         | ("session_id" | "path", "first" | "inner join, left" | "inner join, right" | "in") => {
             Access::Probe
         }
         ("session_id" | "path", _) => Access::Materialized,
-        (_, "left join" | "cte") => Access::Materialized,
         _ => Access::Whole,
     }
 }
@@ -155,17 +130,19 @@ fn probe(relation: &str, column: &str) -> Vec<(String, &'static str)> {
     let row = format!("{relation}_row");
     let session = format!("{relation}_session");
     let file = if relation == "requests" {
-        "INDEX usage_file (file_id=?)"
+        "INDEX sqlite_autoindex_request_rows_1 (transcript_id=?)"
     } else {
-        "INDEX sqlite_autoindex_event_rows_1 (file_id=?)"
+        "INDEX sqlite_autoindex_event_rows_1 (transcript_id=?)"
     };
     match column {
         "id" => vec![(row, "INTEGER PRIMARY KEY (rowid=?)")],
         "file_id" => vec![(row, file)],
         "call_event_id" => vec![(row, "INDEX events_call_event (call_event_id=?)")],
-        "call_id" => vec![(row, "INDEX events_call_hex (call_id_hex=?)")],
-        "session_id" => vec![(session, "INDEX sessions_id (session_id=?)"), (row, file)],
-        "path" => vec![(session, "INDEX sessions_path (path=?)"), (row, file)],
+        "session_id" => vec![
+            (session, "INDEX transcripts_session (session_id=?)"),
+            (row, file),
+        ],
+        "path" => vec![(session, "INDEX transcripts_path (path=?)"), (row, file)],
         _ => vec![(row, "an index nobody built")],
     }
 }
@@ -227,38 +204,35 @@ fn store(copies: i64) -> (tempfile::TempDir, Store) {
 }
 
 /// Adds copies `first..=last` of the fixture's transcripts, with their own
-/// file, event, and session IDs, paths, and hashes.
+/// file, transcript, event, and session IDs, paths, and hashes.
 pub(crate) fn copy(db: &Connection, first: i64, last: i64) {
     let hash = |column: &str| {
-        format!("iif({column} IS NULL,NULL,unhex(printf('%048d',k.i)||substr(hex({column}),49)))")
+        format!("iif({column} IS NULL,NULL,unhex(printf('%016d',k.i)||substr(hex({column}),17)))")
     };
     for sql in [
-        "INSERT INTO files(id,path,agent,dev,inode,size,mtime,prefix_hash,prefix_len,state_json,parser)
-         SELECT id+10*k.i,path||'.'||k.i,agent,dev,inode,size,mtime,prefix_hash,prefix_len,state_json,parser
+        "INSERT INTO files(id,path,source,dev,inode,size,stamp,parser,status)
+         SELECT id+10*k.i,path||'.'||k.i,source,dev,inode,size,stamp,parser,status
          FROM k,files WHERE id<=4"
             .to_owned(),
-        "INSERT INTO sessions(file_id,agent,session_id,session_kind,session_kind_source,path,cwd,started_at)
-         SELECT file_id+10*k.i,agent,session_id||'.'||k.i,session_kind,session_kind_source,path||'.'||k.i,cwd,started_at
-         FROM k,sessions WHERE file_id<=4"
+        "INSERT INTO transcripts(id,file_id,path,agent,session_id,session_kind,cwd,started_at)
+         SELECT id+10*k.i,file_id+10*k.i,path||'.'||k.i,agent,session_id||'.'||k.i,session_kind,cwd,started_at
+         FROM k,transcripts WHERE id<=4"
             .to_owned(),
         format!(
-            "INSERT INTO event_rows(id,file_id,line_no,byte_off,byte_len,ordinal,raw_hash,native_id,ts,role,role_source,
-              kind,kind_source,model,model_source,tool,call_id,ok,ok_source,line_role_first,canonical,call_ok,call_ok_source,
-              call_event_id)
-             SELECT id+100*k.i,file_id+10*k.i,line_no,byte_off,byte_len,ordinal,{},{},ts,role,role_source,
-              kind,kind_source,model,model_source,tool,{},ok,ok_source,line_role_first,canonical,call_ok,call_ok_source,
-              call_event_id+100*k.i
+            "INSERT INTO event_rows(id,transcript_id,line_no,ordinal,ts,role,kind,model,tool,native_id,call_id,ok,ok_source,
+              call_event_id,canonical)
+             SELECT id+100*k.i,transcript_id+10*k.i,line_no,ordinal,ts,role,kind,model,tool,{},{},ok,ok_source,
+              call_event_id+100*k.i,canonical
              FROM k,event_rows WHERE id<=13",
-            hash("raw_hash"),
             hash("native_id"),
             hash("call_id")
         ),
         "INSERT INTO event_texts(event_id,text,truncated)
          SELECT event_id+100*k.i,text,truncated FROM k,event_texts WHERE event_id<=13"
             .to_owned(),
-        "INSERT INTO usage_rows(event_id,file_id,ts,model,route,route_source,finished,stop_reason,selected,input,output)
-         SELECT event_id+100*k.i,file_id+10*k.i,ts,model,route,route_source,finished,stop_reason,selected,input,output
-         FROM k,usage_rows WHERE event_id<=13"
+        "INSERT INTO request_rows(transcript_id,line_no,ts,model,route,route_source,canonical,finished,uncached_input_tokens,output_tokens)
+         SELECT transcript_id+10*k.i,line_no,ts,model,route,route_source,canonical,finished,uncached_input_tokens,output_tokens
+         FROM k,request_rows WHERE transcript_id<=4"
             .to_owned(),
     ] {
         db.execute(
@@ -313,40 +287,6 @@ fn join_views_keep_key_probes_in_every_position() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
-
-/// The public `call_id` that index serves is the stored hash in lowercase
-/// hexadecimal, and NULL without one.
-#[test]
-fn call_id_is_the_stored_hash_in_lowercase_hexadecimal() {
-    let transcript = [
-        r#"{"type":"session_meta","payload":{"id":"thread","source":"cli"}}"#,
-        r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}"#,
-        r#"{"type":"response_item","payload":{"type":"function_call","call_id":"call-1","name":"exec_command","arguments":"{\"cmd\":\"ls\"}"}}"#,
-        r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"call-1","output":"Process exited with code 0"}}"#,
-    ];
-    let (_dir, store, _) = indexed_files(
-        &CODEX,
-        &[("rollout-1", &format!("{}\n", transcript.join("\n")))],
-    );
-    let mut stmt = store
-        .db
-        .prepare("SELECT r.call_id, e.call_id FROM event_rows r JOIN events e ON e.id = r.id")
-        .unwrap();
-    let rows: Vec<(Option<Vec<u8>>, Option<String>)> = stmt
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    assert!(rows.iter().any(|(hash, _)| hash.is_none()));
-    // A hash with a letter among its digits, whose case shows.
-    assert!(rows.iter().any(|(_, text)| {
-        text.as_deref()
-            .is_some_and(|t| t.contains(|c: char| c.is_ascii_alphabetic()))
-    }));
-    for (hash, text) in rows {
-        assert_eq!(text, hash.map(hex::encode));
-    }
 }
 
 /// Rows as `sql` prints them, in a stable order.
@@ -427,7 +367,7 @@ fn swapped_join_views_return_the_public_rows() {
         let rows = counting::sql(&mut store.db, sql, None).unwrap();
         assert_eq!(sorted(rows), public(&store.db, sql), "{sql}");
     }
-    assert_eq!(swaps, 31);
+    assert_eq!(swaps, 25);
 }
 
 /// The VM steps of `statement` over the views as they are defined.
@@ -465,40 +405,6 @@ fn join_view_probes_do_no_more_work_in_a_larger_history() {
             (after > before)
                 .then(|| format!("{relation}.{column} {position}: {before} -> {after} VM steps"))
         })
-        .collect();
-    assert!(grew.is_empty(), "{}", grew.join("\n"));
-}
-
-/// Counts of the calls in a range of times, which older history leaves
-/// unchanged.
-const WINDOWED: [&str; 4] = [
-    "SELECT count(DISTINCT call_id) FROM events WHERE ts>='2026-10-01' AND call_id IS NOT NULL",
-    "SELECT count(DISTINCT call_id) FROM canonical_events WHERE ts>='2026-10-01' AND call_id IS NOT NULL",
-    "SELECT count(DISTINCT call_id) FROM call_outcomes WHERE ts>='2026-10-01' AND call_id IS NOT NULL",
-    "SELECT count(*) FROM (SELECT call_id FROM events WHERE ts>='2026-10-01' AND call_id IS NOT NULL GROUP BY call_id)",
-];
-
-#[test]
-fn counts_of_calls_in_a_range_of_times_do_no_more_work_in_a_larger_history() {
-    let (_dir, store) = store(199);
-    // The fixture and its first 50 copies are in the range, a quarter of the
-    // smaller history, and every later copy is a year older.
-    let age = "UPDATE event_rows SET ts='2025'||substr(ts,5) WHERE id>5100 AND ts>='2026'";
-    let measure = |db: &Connection| -> Vec<(i64, i32)> {
-        db.execute_batch(age).unwrap();
-        sessidx::store::analyze(db).unwrap();
-        WINDOWED
-            .map(|sql| (db.query_row(sql, [], |r| r.get(0)).unwrap(), work(db, sql)))
-            .to_vec()
-    };
-    let before = measure(&store.db);
-    copy(&store.db, 200, 799);
-    let after = measure(&store.db);
-    let grew: Vec<String> = WINDOWED
-        .iter()
-        .zip(before.iter().zip(&after))
-        .filter(|(_, (before, after))| after.0 != before.0 || after.1 > before.1)
-        .map(|(sql, (before, after))| format!("{before:?} -> {after:?} (calls, VM steps): {sql}"))
         .collect();
     assert!(grew.is_empty(), "{}", grew.join("\n"));
 }
@@ -671,7 +577,7 @@ fn a_join_view_swap_can_scan_a_small_table_for_a_range_of_events() {
     store
         .db
         .execute_batch(
-            "INSERT INTO commands(event_id,site,program,parsed)
+            "INSERT INTO command_rows(event_id,site,program,parsed)
              SELECT id,0,'git',1 FROM event_rows WHERE kind='tool_call' ORDER BY id DESC LIMIT 40;
              ANALYZE",
         )
@@ -684,7 +590,9 @@ fn a_join_view_swap_can_scan_a_small_table_for_a_range_of_events() {
     );
     let (kept, after) = swapped(&store.db, sql, |kept| (kept, plan(&store.db, sql)));
     assert!(
-        kept && after.first().is_some_and(|step| step == "SCAN c"),
+        kept && after
+            .first()
+            .is_some_and(|step| step == "SCAN commands_row"),
         "{after:?}"
     );
     assert!(work(&store.db, sql) <= steps(&store.db, sql));

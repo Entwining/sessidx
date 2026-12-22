@@ -1,7 +1,11 @@
-use crate::common::{indexed_files, serial, sessidx, stream};
+use crate::common::{body, indexed_files, serial, sessidx, stream};
 use serde_json::{Value, json};
 use sessidx::adapters::CLAUDE;
-use sessidx::{query::EXCERPT_BYTES, redaction};
+use sessidx::{
+    query::{self, Continuation, EXCERPT_BYTES},
+    redaction,
+    store::Store,
+};
 use std::fs;
 
 /// The page size docs/cli.md promises.
@@ -63,7 +67,7 @@ fn show_pages_continue_inside_a_record_and_move_whole_records() {
         // A record that continues fills its page up to one character.
         if end["next"]
             .as_str()
-            .is_some_and(|n| n.contains(r#""within""#))
+            .is_some_and(|n| n.contains(r#""part""#))
         {
             assert!(bytes > PAGE - 4, "{bytes} bytes");
         }
@@ -106,9 +110,9 @@ fn show_pages_continue_inside_a_record_and_move_whole_records() {
     let continuing: Value =
         serde_json::from_str(pages[0].last().unwrap()["next"].as_str().unwrap()).unwrap();
     let inside_a_character = joined.find('词').unwrap() + 1;
-    for within in [inside_a_character, joined.len() + 1] {
+    for offset in [inside_a_character, joined.len() + 1] {
         let mut edited = continuing.clone();
-        edited["within"] = json!(within);
+        edited["from"]["part"]["offset"] = json!(offset);
         let (_, rows) = page(Some(&edited.to_string()), 2);
         assert!(
             rows[0]["error"]
@@ -116,6 +120,66 @@ fn show_pages_continue_inside_a_record_and_move_whole_records() {
                 .unwrap()
                 .contains("restart without --cursor")
         );
+    }
+}
+
+/// A page goes on inside a record only while the record is the one its earlier
+/// parts are of, wherever it stands in its log now.
+#[test]
+fn parts_of_two_versions_of_a_record_are_never_joined() {
+    let line = |uuid: &str, text: &str| {
+        let result = json!({"type":"tool_result","tool_use_id":"t1","content":"fine"});
+        let record = json!({"type":"user","uuid":uuid,"sessionId":"pages","message":{"role":"user","content":[result, {"type":"text","text":text}]}});
+        format!("{record}\n")
+    };
+    let long = "part ".repeat(8000);
+    let log = |first: &str, second: &str| line("u1", first) + &line("u2", second);
+    for messages in [false, true] {
+        let (_dir, mut store, roots) = indexed_files(&CLAUDE, &[("pages", &log("one", &long))]);
+        let path = roots[0].path.join("pages.jsonl");
+        let reference = format!("{}:2", path.display());
+        let page = |store: &Store, from: Option<&Continuation>| {
+            if messages {
+                query::show_messages(&store.db, &reference, 0, None, 10, from)
+            } else {
+                query::show(&store.db, &reference, 0, 10, from)
+            }
+        };
+        let (hits, coverage) = page(&store, None).unwrap();
+        let from = coverage.continuation.unwrap();
+        let mut joined = body(&hits[0]);
+        let mut rewrite = |log: Option<String>| {
+            match log {
+                Some(log) => {
+                    fs::write(path.with_extension("new"), log).unwrap();
+                    fs::rename(path.with_extension("new"), &path).unwrap();
+                }
+                None => fs::remove_file(&path).unwrap(),
+            }
+            store.refresh(&roots, false, None).unwrap();
+            page(&store, Some(&from)).map(|(hits, coverage)| {
+                assert_eq!(coverage.continuation, None);
+                body(&hits[0])
+            })
+        };
+        joined += &rewrite(Some(log("another length", &long))).unwrap();
+        let whole = if messages {
+            long.clone()
+        } else {
+            let record: Value = serde_json::from_str(&line("u2", &long)).unwrap();
+            record.to_string()
+        };
+        assert_eq!(joined, whole);
+        for version in [log("one", &long.replace("part", "PART")), line("u1", "one")] {
+            assert_eq!(
+                rewrite(Some(version)).unwrap_err().to_string(),
+                format!(
+                    "{reference} changed since its last part was shown, so another part would not continue it; show {reference} without --cursor"
+                )
+            );
+        }
+        let deleted = rewrite(None).unwrap_err().to_string();
+        assert!(deleted.contains("names no indexed transcript"), "{deleted}");
     }
 }
 
@@ -501,6 +565,7 @@ fn show_messages_pages_filters_roles_and_splits_long_messages_without_reading_so
     let mut part_bytes = 0u64;
     let mut page_count = 0;
     loop {
+        assert!(page_count < 20, "show --messages does not advance");
         let mut args = vec!["show", "msg-session", "--messages"];
         if let Some(ref c) = cursor {
             args.extend(["--cursor", c.as_str()]);
@@ -630,31 +695,6 @@ fn show_messages_pages_filters_roles_and_splits_long_messages_without_reading_so
     assert_eq!(user_limited[1]["complete"], false);
     assert!(user_limited[1]["next"].is_string());
 
-    // Ambiguous session ID shared by two transcripts is refused with both paths.
-    let dup = json!({"type":"user","uuid":"dup1","sessionId":"msg-session","timestamp":"2026-10-01T00:00:06Z","message":{"role":"user","content":"second transcript"}}).to_string() + "\n";
-    let dup_dir = roots[0].path.join("sub");
-    fs::create_dir(&dup_dir).unwrap();
-    let dup_path = dup_dir.join("msg-session.jsonl");
-    fs::write(&dup_path, dup).unwrap();
-    let ambig = stream(
-        &sessidx(
-            &serial,
-            &store.path,
-            &roots,
-            &["show", "msg-session", "--messages"],
-        )
-        .output()
-        .unwrap(),
-        2,
-    );
-    let ambig_err = ambig.last().unwrap()["error"].as_str().unwrap();
-    assert!(ambig_err.contains(&path_str), "{ambig_err}");
-    assert!(
-        ambig_err.contains(&dup_path.display().to_string()),
-        "{ambig_err}"
-    );
-    fs::remove_dir_all(&dup_dir).unwrap();
-
     // A stored prefix (`event_texts.truncated = 1`) carries `truncated: true`
     // both on a whole message (`Body::Message`) and on every split `Body::Part`
     // when the prefix itself exceeds a page.
@@ -666,38 +706,19 @@ fn show_messages_pages_filters_roles_and_splits_long_messages_without_reading_so
         )
         .unwrap();
     let single_ref = format!("{path_str}:5");
-    let (trunc_hits, _) = sessidx::query::show_messages_snapshot(
-        &store.db,
-        &single_ref,
-        0,
-        None,
-        100,
-        None,
-        None,
-        i64::MAX,
-    )
-    .unwrap();
+    let (trunc_hits, _) = query::show_messages(&store.db, &single_ref, 0, None, 100, None).unwrap();
     assert_eq!(trunc_hits.len(), 1);
     assert_eq!(
         serde_json::to_value(&trunc_hits[0]).unwrap()["truncated"],
         true
     );
     let long_ref = format!("{path_str}:4");
-    let mut part_after = None;
-    let mut part_offset = None;
+    let mut from = None;
     let mut part_pages = 0usize;
     loop {
-        let (part_hits, part_cov) = sessidx::query::show_messages_snapshot(
-            &store.db,
-            &long_ref,
-            0,
-            None,
-            100,
-            part_after,
-            part_offset,
-            i64::MAX,
-        )
-        .unwrap();
+        assert!(part_pages < 20, "show --messages does not advance");
+        let (part_hits, part_cov) =
+            query::show_messages(&store.db, &long_ref, 0, None, 100, from.as_ref()).unwrap();
         assert_eq!(part_hits.len(), 1);
         let row_json = serde_json::to_value(&part_hits[0]).unwrap();
         assert!(row_json["part"].as_str().is_some(), "{row_json}");
@@ -706,8 +727,7 @@ fn show_messages_pages_filters_roles_and_splits_long_messages_without_reading_so
         if !part_cov.incomplete {
             break;
         }
-        part_after = part_cov.continuation;
-        part_offset = part_cov.within;
+        from = part_cov.continuation;
     }
     assert!(part_pages >= 2, "expected >=2 part pages, got {part_pages}");
     store
@@ -715,8 +735,8 @@ fn show_messages_pages_filters_roles_and_splits_long_messages_without_reading_so
         .execute("UPDATE event_texts SET truncated=0", [])
         .unwrap();
 
-    // Streaming stop at the 24 KiB page boundary: with 200 messages, page 1 does
-    // not materialize all `limit + 1` rows from event_texts.
+    // Streaming stop at the 24 KiB page boundary: with 200 messages, page 1
+    // reads no text behind the first one that does not fit.
     let many: String = (1..=200)
         .map(|i| {
             json!({
@@ -751,43 +771,19 @@ fn show_messages_pages_filters_roles_and_splits_long_messages_without_reading_so
             "CREATE TEMP VIEW event_texts AS SELECT event_id, count_text(text) AS text, truncated FROM main.event_texts",
         )
         .unwrap();
-    let (page1, cov1) = sessidx::query::show_messages_snapshot(
-        &sstore.db,
-        "stream",
-        0,
-        None,
-        100,
-        None,
-        None,
-        i64::MAX,
-    )
-    .unwrap();
+    let (page1, cov1) = query::show_messages(&sstore.db, "stream", 0, None, 100, None).unwrap();
     assert!(cov1.incomplete);
     assert!(page1.len() < 15, "got {} messages on page 1", page1.len());
-    // Stops immediately on the first row that overflows PAGE_BYTES; `t.text` is
-    // evaluated twice per examined row (`WHERE t.text<>''` and `SELECT t.text`),
-    // so at most `(page1.len() + 1) * 2` evaluations occur instead of 202.
-    assert!(
-        reads.load(std::sync::atomic::Ordering::Relaxed) <= (page1.len() + 1) * 2,
-        "read {} text evaluations for {} returned messages",
+    assert_eq!(
         reads.load(std::sync::atomic::Ordering::Relaxed),
-        page1.len()
+        page1.len() + 1
     );
 
-    // Removed source file: show_messages_snapshot serves stored message text
+    // Removed source file: `show --messages` serves stored message text
     // directly from the index with zero disk reads.
     fs::remove_file(&path).unwrap();
-    let (hits, coverage) = sessidx::query::show_messages_snapshot(
-        &store.db,
-        &single_ref,
-        0,
-        None,
-        100,
-        None,
-        None,
-        i64::MAX,
-    )
-    .unwrap();
+    let (hits, coverage) =
+        query::show_messages(&store.db, &single_ref, 0, None, 100, None).unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(crate::common::body(&hits[0]), "closing follow-up");
     assert_eq!(coverage.unavailable_ranges, 0);

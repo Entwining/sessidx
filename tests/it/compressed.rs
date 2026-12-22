@@ -49,22 +49,19 @@ fn files(store: &Store) -> Vec<String> {
         .collect()
 }
 
-/// The same records indexed from a plain file outside the roots under test.
-fn reference(dir: &Path) -> Store {
-    let path = dir.join("reference.jsonl");
-    fs::write(&path, FIXTURE).unwrap();
+/// What an index holds, and `show` and `grep` print, of the same records in a
+/// plain file, which is gone afterwards.
+fn reference(dir: &Path, roots: &[Root], plain: &Path) -> [Vec<String>; 3] {
+    fs::write(plain, FIXTURE).unwrap();
     let mut store = Store::open(&dir.join("reference.db")).unwrap();
-    store
-        .refresh(
-            &[Root {
-                source: RootKind::Agent(&CODEX),
-                path,
-            }],
-            false,
-            None,
-        )
-        .unwrap();
-    store
+    store.refresh(roots, false, None).unwrap();
+    let read = [
+        snapshot(&store),
+        shown(&store, "codex-fixture"),
+        grepped(&mut store, "太长"),
+    ];
+    fs::remove_file(plain).unwrap();
+    read
 }
 
 fn grepped(store: &mut Store, pattern: &str) -> Vec<String> {
@@ -95,18 +92,16 @@ fn shown(store: &Store, target: &str) -> Vec<String> {
 fn a_compressed_rollout_is_indexed_shown_and_grepped_under_its_plain_path() {
     let dir = tempfile::tempdir().unwrap();
     let (mut store, roots, plain) = codex(dir.path());
+    let [rows, records, hits] = reference(dir.path(), &roots, &plain);
     fs::write(zst(&plain), compress(FIXTURE.as_bytes())).unwrap();
     let refresh = store.refresh(&roots, false, None).unwrap();
     assert_eq!(refresh.parse_errors, 0);
     assert_eq!(files(&store), [plain.to_str().unwrap()]);
-    let mut reference = reference(dir.path());
-    assert_eq!(snapshot(&store), snapshot(&reference));
-    let records = shown(&store, "codex-fixture");
+    assert_eq!(snapshot(&store), rows);
     assert!(records.iter().any(|r| r.contains("太长")));
-    assert_eq!(records, shown(&reference, "codex-fixture"));
-    let hits = grepped(&mut store, "太长");
+    assert_eq!(shown(&store, "codex-fixture"), records);
     assert!(!hits.is_empty());
-    assert_eq!(hits, grepped(&mut reference, "太长"));
+    assert_eq!(grepped(&mut store, "太长"), hits);
     // Decoded size differs from the compressed file's size, which must not make
     // every later refresh reindex it.
     assert_eq!(store.refresh(&roots, false, None).unwrap().files_changed, 0);
@@ -149,12 +144,13 @@ fn compression_and_materialization_keep_one_file_that_equals_a_clean_rebuild() {
 fn every_frame_of_a_multi_frame_rollout_is_indexed() {
     let dir = tempfile::tempdir().unwrap();
     let (mut store, roots, plain) = codex(dir.path());
+    let [rows, ..] = reference(dir.path(), &roots, &plain);
     let (head, tail) = FIXTURE.split_at(FIXTURE.find("{\"type\":\"response_item\"").unwrap());
     let mut frames = compress(head.as_bytes());
     frames.extend(compress(tail.as_bytes()));
     fs::write(zst(&plain), frames).unwrap();
     store.refresh(&roots, false, None).unwrap();
-    assert_eq!(snapshot(&store), snapshot(&reference(dir.path())));
+    assert_eq!(snapshot(&store), rows);
 }
 
 #[test]

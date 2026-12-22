@@ -34,7 +34,7 @@ pub const HISTORY: i64 = 100_000;
 
 /// Columns a stored index serves for a join, as an automatic index's key
 /// names them.
-const INDEXED: [&str; 5] = ["id", "file_id", "ts", "call_event_id", "call_id"];
+const INDEXED: [&str; 5] = ["id", "file_id", "transcript_id", "ts", "call_event_id"];
 
 /// How to keep a condition on a view's session column while letting its
 /// rows be searched: a row's session columns are those of the `sessions`
@@ -81,14 +81,8 @@ pub fn causes(plan: &[Step], work: Work) -> Vec<String> {
     if let Some((view, _)) = materialized.first() {
         let steps: Vec<&Step> = materialized.iter().map(|(_, step)| *step).collect();
         causes.push(format!(
-            "possibly SQLite building every row of `{view}` with its session ({}) before the join can search it, which a plan shows whether or not it ran. It does so for a view that joins `sessions` on the right side of a `LEFT JOIN` that matches on none of `id`, `file_id`, `call_event_id`, and `call_id`, or under an outer `DISTINCT`. These return the same rows: {SESSION_REWRITE}, and an outer `DISTINCT` applied as `WITH r AS MATERIALIZED (the query without it) SELECT DISTINCT … FROM r`",
+            "possibly SQLite building every row of `{view}` with its session ({}) before the join can search it, which a plan shows whether or not it ran. It does so for a view that joins `sessions` on the right side of a `LEFT JOIN` that matches on none of `id`, `file_id`, and `call_event_id`, or under an outer `DISTINCT`. These return the same rows: {SESSION_REWRITE}, and an outer `DISTINCT` applied as `WITH r AS MATERIALIZED (the query without it) SELECT DISTINCT … FROM r`",
             details(&steps)
-        ));
-    }
-    if let Some(step) = plan.iter().find(|step| step.rebuilds_text()) {
-        causes.push(format!(
-            "possibly `canonical_events`, which joins the text of a message written as several records for each row it reads ({}): read its `text` only from rows already narrowed",
-            step.detail
         ));
     }
     if let Some(step) = plan
@@ -103,9 +97,7 @@ pub fn causes(plan: &[Step], work: Work) -> Vec<String> {
             step.detail
         ));
     }
-    if !plan.iter().any(|step| step.rebuilds_text())
-        && let Some(step) = plan.iter().find(|step| step.reads_text())
-    {
+    if let Some(step) = plan.iter().find(|step| step.reads_text()) {
         causes.push(format!(
             "possibly each row's `text` or `text_truncated`, read through a subquery ({}), so that a condition on either runs for every row read: narrow the rows by an indexed column first; where whole words are meant, `fts_query` finds them through the index, though only whole tokens and the first 2 KiB of a tool output",
             step.detail
