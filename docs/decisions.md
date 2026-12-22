@@ -36,6 +36,7 @@ Choices that were argued and measured, each with what it rejected, so that a lat
 
 ## Refresh
 
+- **`sessidx index` replaces an earlier schema, and is the only instruction.** The callers are agents, and a foreground shell call of Claude Code ends after ten minutes at the latest, while a rebuild took 8 to 21 minutes for 13,800 transcripts, and repeating `index --full` after an interruption starts from nothing: with 0.0.25, 3,325 of 6,000 synthetic logs were indexed after 8 s and 358 after one more second of `--full`. So the first `index` on an earlier schema resets it as `--full` does, and every later one goes on like an interrupted first index. Rejected: converting the old tables, because new columns can need what only the logs hold; rebuilding inside the two seconds of each query, which takes some 600 queries on that history, every one incomplete; and answering from the old index meanwhile, which needs all query code twice.
 - **Refresh happens on query within a two-second budget.** There is no daemon or LaunchAgent. Never raise the budget to hide a slow path, and never let a query wait without bound on the writer lock: a wedged refresh that holds the lock blocks every later query. Deleting the rows of vanished transcripts counts against the budget too, after new records.
 
 ## Counting

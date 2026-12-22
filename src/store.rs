@@ -53,11 +53,13 @@ impl Store {
         Self::open_mode(path, false)
     }
 
-    pub fn open_for_rebuild(path: &Path) -> Result<Self> {
+    /// Opens an index that may be older, for a refresh that replaces it. No
+    /// query opens one this way.
+    pub fn open_for_index(path: &Path) -> Result<Self> {
         Self::open_mode(path, true)
     }
 
-    fn open_mode(path: &Path, rebuilding: bool) -> Result<Self> {
+    fn open_mode(path: &Path, replacing: bool) -> Result<Self> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
             && !parent.exists()
         {
@@ -74,7 +76,7 @@ impl Store {
         // Plans independent of bound values keep cached statements prepared.
         // Rule: docs/formats.md `statement_reuse`.
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
-        schema_version(&db, rebuilding)?;
+        schema_version(&db, path, replacing)?;
         Ok(Self {
             db,
             path: path.into(),
@@ -92,20 +94,51 @@ impl Store {
         budget: Option<Duration>,
     ) -> Result<Refresh> {
         let deadline = budget.map(|d| Instant::now() + d);
-        let Some(_lock) = self.lock(deadline)? else {
+        let Some(lock) = self.lock(deadline)? else {
             return self.busy_refresh(roots);
         };
+        self.refresh_locked(&lock, roots, full, budget, deadline)
+    }
+
+    /// Refreshes within `budget`, then begins the read transaction a query
+    /// answers from before another process can write. It reads what is
+    /// committed when the writer lock was not to be had.
+    pub fn refresh_and_snapshot(&mut self, roots: &[Root], budget: Duration) -> Result<Refresh> {
+        let deadline = Some(Instant::now() + budget);
+        let lock = self.lock(deadline)?;
+        let report = match &lock {
+            Some(lock) => self.refresh_locked(lock, roots, false, Some(budget), deadline)?,
+            None => self.busy_refresh(roots)?,
+        };
+        self.begin_snapshot(&report)?;
+        Ok(report)
+    }
+
+    fn refresh_locked(
+        &mut self,
+        lock: &WriterLock,
+        roots: &[Root],
+        full: bool,
+        budget: Option<Duration>,
+        deadline: Option<Instant>,
+    ) -> Result<Refresh> {
+        // An older index is replaced as by a full rebuild. The next refresh
+        // then finds this version, and goes on from the files already indexed.
+        // Read under the lock, so that two replacements cannot follow one
+        // another.
+        let version = schema_version(&self.db, &self.path, true)?;
+        let reset = full || (version != 0 && version != SCHEMA_VERSION);
         // The writer lock keeps the metadata snapshot stable while the roots
         // are walked. Neither read depends on the other.
         let (discovered, metadata) = std::thread::scope(|scope| {
             let walk = scope.spawn(|| discovery::files(roots));
-            let metadata = self.load_existing(full);
+            let metadata = self.load_existing(reset);
             (walk.join().expect("discovery worker panicked"), metadata)
         });
         let discovery::Discovered { files, presence } = discovered?;
         let (existing, rebuild_paths) = metadata?;
         let held = |root: &Path| {
-            if full {
+            if reset {
                 rebuild_paths
                     .iter()
                     .any(|path| Path::new(path).starts_with(root))
@@ -130,19 +163,19 @@ impl Store {
                 Presence::Unchecked(_) => true,
             });
         // A rebuild would drop the rows that keep later refreshes stale.
-        if let (true, Some((root, presence))) = (full, unverified) {
+        if let (true, Some((root, presence))) = (reset, unverified) {
             let (source, path) = (root.source.name(), root.path.display());
             match presence {
                 Presence::Unchecked(error) => anyhow::bail!(
-                    "{source} root {path} cannot be checked: {error}; make it readable, or rebuild with --root for each root that remains"
+                    "{source} root {path} cannot be checked: {error}; make it readable, or pass --root for each root that remains"
                 ),
                 _ => anyhow::bail!(
-                    "{source} root {path} is missing but holds indexed records; restore it, or rebuild with --root for each root that remains"
+                    "{source} root {path} is missing but holds indexed records; restore it, or pass --root for each root that remains"
                 ),
             }
         }
         let (missing_roots, unchecked_roots) = discovery::absent(roots, &presence);
-        self.initialize(&_lock, full)?;
+        self.initialize(lock, reset)?;
         // A refresh that cannot build a changed index writes nothing, because
         // the writer's upserts name unique indexes as their conflict targets;
         // it reports the work left like a spent budget, and `index` builds
@@ -207,7 +240,7 @@ impl Store {
     fn busy_refresh(&self, roots: &[Root]) -> Result<Refresh> {
         // Nothing is indexed without the lock, but the report still
         // describes the roots and the committed index.
-        let parse_errors = if schema_version(&self.db, true)? == SCHEMA_VERSION {
+        let parse_errors = if schema_version(&self.db, &self.path, true)? == SCHEMA_VERSION {
             parse_errors(&self.db)?
         } else {
             0
@@ -224,7 +257,7 @@ impl Store {
         })
     }
 
-    fn load_existing(&self, full: bool) -> Result<(HashMap<String, FileMeta>, Vec<String>)> {
+    fn load_existing(&self, reset: bool) -> Result<(HashMap<String, FileMeta>, Vec<String>)> {
         let has_files_table = self.db.query_row(
             "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='files'",
             [],
@@ -233,9 +266,9 @@ impl Store {
         if !has_files_table {
             return Ok((HashMap::new(), Vec::new()));
         }
-        // A full rebuild may open an older schema whose `files` table lacks
-        // newer columns, so it reads only `path` to check missing roots.
-        if full {
+        // A rebuild may open an older schema whose `files` table lacks newer
+        // columns, so it reads only `path` to check missing roots.
+        if reset {
             let paths = self
                 .db
                 .prepare("SELECT path FROM files")?

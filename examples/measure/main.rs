@@ -95,10 +95,10 @@
 //! - `upgrade` when a baseline is given: the candidate on a byte copy of the
 //!   baseline's index, as a user who upgrades meets it. `first` is one
 //!   `count failures`: its exit, seconds, completeness, staleness, whether it
-//!   failed, and the `recovery` it names, `index --full` for an error naming
-//!   it and `index` for an error naming that or a refresh that stopped with a
-//!   continuation. `recovery` then holds that command's wall seconds and peak
-//!   RSS, and `after` the same query once it ran.
+//!   failed, and the `recovery` it names, `index` for an error naming it or a
+//!   refresh that stopped with a continuation. `recovery` then holds that
+//!   command's wall seconds and peak RSS, and `after` the same query once it
+//!   ran.
 //! - `user_lines`: on the candidate snapshot only, the first and last user-role
 //!   line and count of distinct such lines per transcript, through `events` and
 //!   through `user_lines`. Also time the single-row count across transcripts
@@ -515,9 +515,7 @@ fn upgrade_query(binary: &Binary, roots: &[String]) -> Result<(Value, Option<&'s
 /// instruction, or `index` for a refresh that left a continuation.
 fn recovery(end: &Value) -> Option<&'static str> {
     let error = end["error"].as_str().unwrap_or_default();
-    if error.contains("index --full") {
-        Some("index --full")
-    } else if error.contains("sessidx index") || !end["refresh"]["continuation"].is_null() {
+    if error.contains("sessidx index") || !end["refresh"]["continuation"].is_null() {
         Some("index")
     } else {
         None
@@ -606,10 +604,10 @@ mod tests {
     fn an_upgraded_index_names_the_recovery_its_end_record_asks_for() {
         let end = |error: Value, continuation: Value| json!({"type": "end", "error": error, "refresh": {"continuation": continuation}});
         let schema = end(
-            json!("database schema changed; run sessidx index --full"),
+            json!("an earlier Sessidx wrote this index; run `sessidx index`"),
             Value::Null,
         );
-        assert_eq!(recovery(&schema), Some("index --full"));
+        assert_eq!(recovery(&schema), Some("index"));
         let compact = end(
             json!(
                 "most of the index was written since it was last compacted; run `sessidx index` to compact it"

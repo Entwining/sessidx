@@ -1,7 +1,7 @@
 use super::{SCHEMA_VERSION, Store, WriterLock, derived::create_work_tables};
 use anyhow::Result;
 use rusqlite::Connection;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 pub(super) struct Reconciled {
     /// Indexes still differ because this budgeted refresh could not build them.
@@ -11,11 +11,16 @@ pub(super) struct Reconciled {
 }
 
 impl Store {
+    /// Begins the read transaction a query answers from. `BEGIN` alone takes
+    /// no snapshot, so it reads the version: called while the writer lock is
+    /// held, nothing can change the index between the refresh and the answer.
+    /// Rule: docs/formats.md `query_snapshot`.
+    ///
     /// A query that lost the writer lock can read a compatible index whose
     /// views predate this binary. Supply current definitions only for this
     /// read transaction. Rule: docs/formats.md `busy_views`.
-    pub fn begin_snapshot(&self, refresh: &super::Refresh) -> Result<()> {
-        self.db.execute_batch("BEGIN")?;
+    pub(super) fn begin_snapshot(&self, refresh: &super::Refresh) -> Result<()> {
+        self.db.execute_batch("BEGIN; PRAGMA user_version;")?;
         if refresh.writer_busy {
             let have = definitions(&self.db, "view")?;
             for (name, sql) in definitions(&expected_schema()?, "view")? {
@@ -65,19 +70,23 @@ impl Store {
         })
     }
 
-    pub(super) fn initialize(&mut self, _lock: &WriterLock, full: bool) -> Result<()> {
+    pub(super) fn initialize(&mut self, _lock: &WriterLock, reset: bool) -> Result<()> {
         // Checkpointing every 10,000 pages instead of SQLite's default 1,000
         // built the maintainer's logs 7-13% faster, with the WAL peaking near
         // 100 MiB instead of 80 MiB.
         self.db.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8192; PRAGMA wal_autocheckpoint=10000;",
         )?;
-        let version = schema_version(&self.db, full)?;
+        let version = schema_version(&self.db, &self.path, reset)?;
         if version == 0 {
             self.db.execute_batch("PRAGMA journal_mode=WAL;")?;
-            self.db.execute_batch(include_str!("../schema.sql"))?;
+            // All of it or nothing, so that a database with objects and
+            // without our `files` table is never one of ours.
+            let tx = self.db.transaction()?;
+            tx.execute_batch(include_str!("../schema.sql"))?;
+            tx.commit()?;
         }
-        if full && version != 0 {
+        if reset && version != 0 {
             // With foreign keys on, each DROP TABLE first deletes its rows,
             // firing triggers on tables that may already be gone.
             self.db.execute_batch("PRAGMA foreign_keys=OFF;")?;
@@ -103,14 +112,39 @@ impl Store {
 }
 
 /// The database's schema version: 0 for a new one, this binary's, or when
-/// `rebuilding`, an older one that a full rebuild replaces.
-pub(super) fn schema_version(db: &Connection, rebuilding: bool) -> Result<i64> {
+/// `replacing`, an older one. A database that holds anything, or carries a
+/// version, is opened only if it is ours. Rules: docs/formats.md
+/// `schema_replacement`, `schema_refusal`.
+pub(super) fn schema_version(db: &Connection, path: &Path, replacing: bool) -> Result<i64> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let empty: bool = db.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| {
+        r.get(0)
+    })?;
+    if empty && version == 0 {
+        return Ok(0);
+    }
+    // Every schema has had these columns. A database without them is another
+    // program's, to be neither replaced nor offered for deletion.
+    let ours: bool = db.query_row(
+        "SELECT count(*)=3 FROM pragma_table_info('files') WHERE name IN ('path','bytes_indexed','state_json')",
+        [],
+        |r| r.get(0),
+    )?;
+    let path = path.display();
     anyhow::ensure!(
-        version == 0
-            || version == SCHEMA_VERSION
-            || rebuilding && (1..SCHEMA_VERSION).contains(&version),
-        "database schema changed; run sessidx index --full"
+        ours,
+        "{path} is not a Sessidx index; pass --db with another path"
+    );
+    if version == 0 || version == SCHEMA_VERSION {
+        return Ok(version);
+    }
+    anyhow::ensure!(
+        version < SCHEMA_VERSION,
+        "a newer Sessidx wrote {path}; upgrade Sessidx, or delete that file and run `sessidx index`"
+    );
+    anyhow::ensure!(
+        replacing,
+        "an earlier Sessidx wrote this index; run `sessidx index`. It takes minutes for a long history; if it is cut off, run it again"
     );
     Ok(version)
 }

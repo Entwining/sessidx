@@ -25,7 +25,7 @@ use std::{
 #[command(
     version,
     about = "Local Claude Code, Codex, and Pi session index",
-    after_help = "Examples:\n  sessidx search 'instruction hash'\n  sessidx grep 'Script error:' --agent codex\n  sessidx show /path/to/session.jsonl:42\n  sessidx count commands --program rg\n  sessidx sql 'SELECT role,count(*) FROM events GROUP BY role'\n  sessidx memory 'review preference'\n  sessidx index --full\n  sessidx doctor"
+    after_help = "Examples:\n  sessidx search 'instruction hash'\n  sessidx grep 'Script error:' --agent codex\n  sessidx show /path/to/session.jsonl:42\n  sessidx count commands --program rg\n  sessidx sql 'SELECT role,count(*) FROM events GROUP BY role'\n  sessidx memory 'review preference'\n  sessidx index\n  sessidx doctor"
 )]
 struct Cli {
     /// Index database to use instead of ~/.cache/sessidx/index.db
@@ -121,7 +121,7 @@ enum Command {
         #[arg(long, default_value_t = 20, value_parser = RangedU64ValueParser::<usize>::new().range(1..=1000))]
         limit: usize,
     },
-    /// Refresh the derived index; --full rebuilds its schema
+    /// Refresh the derived index, replacing one an earlier Sessidx wrote
     Index {
         /// Rebuild the index and its schema from the raw logs
         #[arg(long)]
@@ -419,8 +419,7 @@ fn run(cli: Cli) -> Result<i32> {
 /// exclusively.
 fn refreshed_snapshot(path: &Path, roots: &[Root]) -> Result<(Store, Refresh)> {
     let mut store = Store::open(path)?;
-    let refresh = store.refresh(roots, false, Some(sessidx::BUDGET))?;
-    store.begin_snapshot(&refresh)?;
+    let refresh = store.refresh_and_snapshot(roots, sessidx::BUDGET)?;
     Ok((store, refresh))
 }
 
@@ -640,11 +639,7 @@ fn memory(home: &Path, agents: &[&Adapter], query: &str, limit: usize) -> Result
 }
 
 fn index(path: &Path, roots: &[Root], full: bool) -> Result<i32> {
-    let mut store = if full {
-        Store::open_for_rebuild(path)?
-    } else {
-        Store::open(path)?
-    };
+    let mut store = Store::open_for_index(path)?;
     let report = store.refresh(roots, full, None)?;
     emit("index", serde_json::to_value(&report)?)?;
     end(
