@@ -193,7 +193,7 @@ impl Memory {
         let id = self.id(s, step);
         // Rule: docs/formats.md `agy_outcome`.
         let outcome = match (v["exit_code"].as_i64(), v["status"].as_str()) {
-            (Some(code), _) => exit(code),
+            (Some(code), _) => Outcome::exit(code),
             (None, Some("DONE")) => Outcome::flag(Some(true)),
             (None, Some("ERROR" | "CANCELED")) => Outcome::flag(Some(false)),
             _ => Outcome::flag(None),
@@ -396,15 +396,7 @@ fn task_outcome(body: &str) -> Outcome {
                 .parse()
                 .ok()
         })
-        .map_or_else(|| Outcome::flag(None), exit)
-}
-
-fn exit(code: i64) -> Outcome {
-    Outcome {
-        ok: Some(code == 0),
-        source: "exit_code",
-        exit_code: Some(code),
-    }
+        .map_or_else(|| Outcome::flag(None), Outcome::exit)
 }
 
 fn message(role: Role, text: &str) -> Item {

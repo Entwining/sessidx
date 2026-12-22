@@ -9,6 +9,7 @@ mod cli;
 mod commands;
 mod common;
 mod compressed;
+mod copilot;
 mod counts;
 mod cursors;
 mod derived;
