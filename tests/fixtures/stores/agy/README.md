@@ -76,7 +76,5 @@ The texts are invented.
       0  store/.gemini/antigravity-cli/conversations/af6d3134-45d3-43c9-8f2e-127750157344.db
       0  store/.gemini/antigravity-cli/conversations/c2dee1e1-beed-44ed-9d5c-688fc8046f0f.db
       0  store/.gemini/antigravity-cli/conversations/ff86e48a-b073-43a6-b244-cc39eef07459.db
-  16870  truth.json
+  17232  truth.json
 ```
-
-`truth.json` states no `cwd`: only the summary database holds it, and Sessidx does not open it.

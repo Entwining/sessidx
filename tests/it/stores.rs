@@ -61,6 +61,7 @@ fn read_store(adapter: &'static Adapter, made: &Path) {
         .filter(|root| root.source == RootKind::Agent(adapter))
         .collect();
     let database = build_database(adapter, &roots);
+    build_directories(adapter, &roots);
     let files = discovery::files(&roots).unwrap().files;
     assert!(!files.is_empty(), "{name}");
     let logs: Vec<(PathBuf, String)> = files
@@ -285,6 +286,18 @@ fn build_database(adapter: &Adapter, roots: &[Root]) -> Option<rusqlite::Connect
     Some(db)
 }
 
+/// The database of directories, which a store keeps as SQL text.
+fn build_directories(adapter: &Adapter, roots: &[Root]) {
+    if let Some(source) = adapter.directories {
+        let path = roots[0].path.join(source.file);
+        let text = fs::read_to_string(path.with_extension("db.sql")).unwrap();
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute_batch(&text)
+            .unwrap();
+    }
+}
+
 fn copy(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {
@@ -352,6 +365,7 @@ fn every_public_fact_is_filled_or_listed_never_both() {
         } else {
             copy(&stores.join(name).join("synthetic"), home.path());
         }
+        build_directories(adapter, &roots);
         let db = tempfile::tempdir().unwrap();
         let mut store = Store::open(&db.path().join("index.db")).unwrap();
         store.refresh(&roots, false, None).unwrap();

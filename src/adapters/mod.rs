@@ -75,6 +75,18 @@ pub struct Adapter {
     /// The public relations and `relation.column`s it never fills; a final `*`
     /// stands for the rest of a name. Rule: docs/formats.md `not_recorded`.
     pub not_recorded: &'static [&'static str],
+    /// Where the directories of sessions are stated when their logs state none.
+    pub directories: Option<&'static Directories>,
+}
+
+/// A database below a root that states the directory of each session.
+#[derive(Debug)]
+pub struct Directories {
+    pub file: &'static str,
+    pub tables: crate::clone::Tables,
+    /// Yields each session's ID and the text that states its directory.
+    pub statement: &'static str,
+    pub directory: fn(&str) -> Option<String>,
 }
 
 /// How the sessions of an agent are found below a root.

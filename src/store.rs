@@ -1,4 +1,5 @@
 mod derived;
+mod directories;
 mod files;
 mod lock;
 mod rollups;
@@ -283,6 +284,7 @@ impl Store {
         // `refresh_budget`.
         self.delete_files(vanished, &existing, deadline, &mut report)?;
         self.index_files(stale_files, &existing, deadline, &mut report)?;
+        self.fill_directories(roots, deadline)?;
         if budget.is_none() {
             self.maintenance(reconciled.changed_indexes)?;
         }
@@ -472,7 +474,8 @@ fn observe(
         .collect();
     // A killed reader can leave a clone even when the source never changes again.
     if observed.iter().any(|seen| {
-        seen.root.source.database().is_some()
+        (seen.root.source.database().is_some()
+            || matches!(seen.root.source, RootKind::Agent(a) if a.directories.is_some()))
             && (seen.held || !matches!(seen.presence, Presence::Missing))
     }) {
         crate::clone::sweep(index);
