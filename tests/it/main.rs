@@ -5,6 +5,7 @@
 
 mod adapters;
 mod agy;
+mod archive;
 mod cli;
 mod clone;
 mod commands;

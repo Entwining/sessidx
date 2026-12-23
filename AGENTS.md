@@ -18,7 +18,7 @@ The caller is almost always an agent with a shell, on the machine that wrote the
 ## Never
 
 - Write to a source, or open a network connection.
-- Store or print log text that has not passed redaction. Reading an agent's SQLite database through a private APFS clone, removed before its first row is read, is reading.
+- Store or print log text that has not passed redaction. The one exception is `sessidx archive`, which stores the logs unredacted in its own directory and prints none of their text. Reading an agent's SQLite database through a private APFS clone, removed before its first row is read, is reading.
 - Let a result pass for complete when it is not: every result states `complete` and `stale`, an error carries its recovery instruction, and nothing an agent needs exists only on stderr or in the exit code.
 - Let a query wait without bound, or need a daemon, a config file, an environment variable, or a manual step on the ordinary path.
 - Report a count whose parts do not add up to the population it names.

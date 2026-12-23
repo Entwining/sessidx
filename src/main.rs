@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sessidx::{
     adapters::{self, Adapter},
+    archive,
     counting::{self, By, Metric},
     discovery::{self, Root, RootKind},
     memory,
@@ -182,10 +183,34 @@ enum Command {
     },
     /// Report parse errors and the unknown part of each counted population
     Doctor,
+    /// Copy the session logs of Claude Code, Codex, and Pi that have been idle for 90 days into compressed packs, unredacted, but without the reasoning that only a vendor can read
+    Archive {
+        /// Archive directory to use instead of ~/.local/share/sessidx/archive
+        #[arg(long, global = true, value_name = "PATH")]
+        archive: Option<PathBuf>,
+        #[command(subcommand)]
+        command: ArchiveCommand,
+    },
     /// Print or install the agent skill this version ships
     Skill {
         #[command(subcommand)]
         command: SkillCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ArchiveCommand {
+    /// Seal the sessions idle for 90 days that the archive does not hold yet as one new pack; the originals stay
+    Pack,
+    /// Read every pack whole and compare it with its manifest
+    Verify,
+    /// Write the archived files of one session or pack into an empty directory
+    Restore {
+        /// A main session's ID, the original path of one of its files, or a pack's file name
+        target: String,
+        /// The directory to write into, which must be empty or not exist
+        #[arg(long, value_name = "DIR")]
+        to: PathBuf,
     },
 }
 
@@ -437,6 +462,10 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Command::Index { full } => index(&path, &roots, full),
         Command::Doctor => doctor(&path, &roots),
+        Command::Archive { archive, command } => {
+            let archive = archive.unwrap_or_else(|| home.join(".local/share/sessidx/archive"));
+            run_archive(&home, &archive, &roots, command)
+        }
         Command::Skill {
             command: SkillCommand::Show,
         } => {
@@ -710,6 +739,49 @@ fn index(path: &Path, roots: &Roots, full: bool) -> Result<i32> {
         report.records,
     )?;
     Ok(if report.stale { 2 } else { 0 })
+}
+
+/// Rule: docs/formats.md `archive_status`.
+fn run_archive(home: &Path, archive: &Path, roots: &Roots, command: ArchiveCommand) -> Result<i32> {
+    let mut report = None;
+    let packs = match command {
+        ArchiveCommand::Pack => {
+            let (pack, left) = archive::pack(archive, roots, roots.given)?;
+            report = Some(left);
+            Vec::from_iter(pack)
+        }
+        ArchiveCommand::Verify => archive::verify(archive)?,
+        ArchiveCommand::Restore { target, to } => {
+            // The real session directories stay closed when `--root` names others.
+            let closed = [discovery::defaults(home), roots.to_vec()].concat();
+            archive::restore(archive, &target, &to, &closed)?
+        }
+    };
+    let coverage = Coverage {
+        incomplete: packs.iter().any(|pack| pack.error.is_some())
+            || report.as_ref().is_some_and(|r| !r.left.is_empty()),
+        records: packs.iter().map(|pack| pack.members).sum(),
+        bytes: packs.iter().map(|pack| pack.bytes).sum(),
+        ..Coverage::default()
+    };
+    let mut page = status(None, &coverage);
+    if let Some(report) = &report {
+        merge(&mut page, report)?;
+    }
+    let code = finish(
+        "pack",
+        &packs,
+        None,
+        &coverage,
+        Some(page),
+        "archive_members",
+    )?;
+    Ok(match (coverage.incomplete, report) {
+        (true, _) => 2,
+        // A run that finds nothing to pack has done its work.
+        (false, Some(_)) => 0,
+        (false, None) => code,
+    })
 }
 
 const SKILL: &str = include_str!("../skills/sessidx/SKILL.md");
