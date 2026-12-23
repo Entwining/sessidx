@@ -100,26 +100,25 @@ impl Store {
                     Err(e) => return Err(e),
                 }
             }
-            Err(Refused::Lacks { tables, .. })
-                if !tables.iter().any(|table| table == db.tables[0].0)
-                    && tables.iter().any(|table| table == db.older.0) =>
-            {
-                if !self.empty_database(file, deadline)? {
-                    return Ok(Some(result));
+            Err(why) => match self.older(&why, db, path, deadline) {
+                Some(older) => {
+                    if !self.empty_database(file, deadline)? {
+                        return Ok(Some(result));
+                    }
+                    result.coverage = FileCoverage::Unsupported;
+                    result.reason = Some(older.to_owned());
+                    stamp
                 }
-                result.coverage = FileCoverage::Unsupported;
-                result.reason = Some(db.older.1.to_owned());
-                stamp
-            }
-            Err(why) => {
-                result.coverage = FileCoverage::Unreadable;
-                result.reason = Some(match why {
-                    Refused::Gone => unreachable!(),
-                    Refused::Busy(message) | Refused::Unreadable(message) => message,
-                    Refused::Lacks { what, .. } => format!("{what}. Update Sessidx"),
-                });
-                None
-            }
+                None => {
+                    result.coverage = FileCoverage::Unreadable;
+                    result.reason = Some(match why {
+                        Refused::Gone => unreachable!(),
+                        Refused::Busy(message) | Refused::Unreadable(message) => message,
+                        Refused::Lacks { what, .. } => format!("{what}. Update Sessidx"),
+                    });
+                    None
+                }
+            },
         };
         self.db.execute(
             "UPDATE files SET status=?,reason=?,stamp=? WHERE id=?",
@@ -131,6 +130,36 @@ impl Store {
             ],
         )?;
         Ok(Some(result))
+    }
+
+    /// What to tell of a database that an older version of the agent wrote and
+    /// a current one converts. Rule: docs/formats.md `database_older`.
+    fn older(
+        &self,
+        why: &Refused,
+        db: &Database,
+        path: &Path,
+        deadline: Option<Instant>,
+    ) -> Option<&'static str> {
+        let Refused::Lacks { tables, .. } = why else {
+            return None;
+        };
+        let has = |name| tables.iter().any(|table| table == name);
+        if !has(db.tables[0].0) {
+            return has(db.older.0).then_some(db.older.1);
+        }
+        // Without `session_part`, only the upgrades OpenCode has run tell an
+        // earlier database from one of a version that dropped the table.
+        let (upgrades, _) =
+            clone::open(path, &self.path, &[("migration", &["id"])], deadline).ok()?;
+        let before = upgrades
+            .query_row("SELECT max(id)<'20261029002625' FROM migration", [], |r| {
+                r.get::<_, Option<bool>>(0)
+            })
+            .ok()??;
+        before.then_some(
+            "sessions of an OpenCode 2 from before 2026-10-29, which Sessidx does not read; updating OpenCode and starting it once upgrades them",
+        )
     }
 
     fn previous(&self, file: i64) -> Result<HashMap<String, Previous>> {
