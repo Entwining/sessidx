@@ -909,10 +909,20 @@ fn opencode_migrations_damage_and_missing_counters() {
 
 #[test]
 fn opencode_older_store_is_named_once_and_skipped() {
+    let v1 =
+        include_str!("../fixtures/stores/opencode/store-v1/.local/share/opencode/opencode.db.sql");
+    older_store_is_named_once_and_skipped(v1, "starting OpenCode 2");
+    // What OpenCode 2.0.32 leaves: its newest upgrade is from 2026-10-10.
+    let early = format!(
+        "{DUMP}; DROP TABLE session; DROP TABLE session_part;
+         DELETE FROM migration WHERE id>'20261010180456_project_time_archived'"
+    );
+    older_store_is_named_once_and_skipped(&early, "updating OpenCode and starting it");
+}
+
+fn older_store_is_named_once_and_skipped(sql: &str, advice: &str) {
     let lock = serial();
-    let (_dir, _db, store, roots) = home(include_str!(
-        "../fixtures/stores/opencode/store-v1/.local/share/opencode/opencode.db.sql"
-    ));
+    let (_dir, _db, store, roots) = home(sql);
     std::thread::sleep(Duration::from_millis(25));
     let run = |args: &[&str], exit| {
         stream(
@@ -925,7 +935,7 @@ fn opencode_older_store_is_named_once_and_skipped() {
     assert_eq!(source["status"], "unsupported");
     assert_eq!(source["path"], json!(roots[0].path));
     let reason = source["reason"].as_str().unwrap();
-    assert!(reason.contains(DB.file) && reason.contains("starting OpenCode 2"));
+    assert!(reason.contains(DB.file) && reason.contains(advice));
     assert_eq!(first.last().unwrap()["complete"], true);
     let orphan = store.path.with_file_name("index.db.clone-1-0");
     fs::create_dir(&orphan).unwrap();
