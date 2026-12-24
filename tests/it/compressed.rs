@@ -1,4 +1,4 @@
-use crate::common::{body, snapshot};
+use crate::common::snapshot;
 use sessidx::adapters::CODEX;
 use sessidx::discovery::RootKind;
 use sessidx::{
@@ -75,17 +75,18 @@ fn grepped(store: &mut Store, pattern: &str) -> Vec<String> {
         &filters,
         20,
         None,
+        crate::common::ROOM,
         std::time::Duration::from_secs(5),
     )
     .unwrap();
     assert_eq!(coverage.unavailable_ranges, 0);
-    hits.into_iter().map(|h| body(&h)).collect()
+    hits.into_iter().map(|h| h.text).collect()
 }
 
 fn shown(store: &Store, target: &str) -> Vec<String> {
-    let (hits, coverage) = query::show(&store.db, target, 0, 100, None).unwrap();
+    let (hits, coverage) = crate::common::records(&store.db, target, 0).unwrap();
     assert_eq!(coverage.unavailable_ranges, 0);
-    hits.into_iter().map(|h| body(&h)).collect()
+    hits.into_iter().map(|h| h.text).collect()
 }
 
 #[test]

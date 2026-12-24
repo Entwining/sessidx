@@ -1,4 +1,4 @@
-use crate::common::{body, denials, indexed, indexed_files, parse_one, search_hits, transcript};
+use crate::common::{denials, indexed, indexed_files, parse_one, search_hits, transcript};
 use serde_json::{Value, json};
 use sessidx::adapters::{CLAUDE, CODEX, PI, Transcript};
 use sessidx::{
@@ -413,23 +413,20 @@ fn a_codex_review_thread_stores_no_quoted_conversation() {
     }
 
     let target = format!("{}:2", roots[0].path.join("review.jsonl").display());
-    let (messages, _) = query::show_messages(&store.db, &target, 0, None, 10, None).unwrap();
-    assert!(matches!(
-        messages[0].body,
-        query::Body::Message {
-            truncated: true,
-            ..
-        }
-    ));
-    let (whole, _) = query::show(&store.db, &target, 0, 10, None).unwrap();
-    assert!(body(&whole[0]).contains("quotedplan"));
+    let shown = crate::common::show(&store.db, &target).unwrap();
+    assert!(shown.blocks.iter().any(|block| matches!(
+        block,
+        query::Block::Event(message) if message.truncated && message.what.synthetic
+    )));
+    let (whole, _) = crate::common::records(&store.db, &target, 0).unwrap();
+    assert!(whole[0].text.contains("quotedplan"));
 
     // The messages that only continue a quotation are still there to read.
     let thread = roots[0].path.join("review.jsonl").display().to_string();
-    let (messages, _) = query::show_messages(&store.db, &thread, 0, None, 20, None).unwrap();
-    let empty: Vec<bool> = (messages.iter())
-        .filter_map(|m| match &m.body {
-            query::Body::Message { text, truncated } if text.is_empty() => Some(*truncated),
+    let shown = crate::common::show(&store.db, &format!("{thread}:1-1000")).unwrap();
+    let empty: Vec<bool> = (shown.blocks.iter())
+        .filter_map(|block| match block {
+            query::Block::Event(m) if m.text.is_empty() => Some(m.truncated),
             _ => None,
         })
         .collect();
@@ -488,8 +485,20 @@ fn claude_text_is_synthetic_only_where_the_record_shows_it() {
             ),
             false,
         ),
+        // A plugin's prompt, as the user's and as its own.
         (
-            claude_user(json!("invented words"), json!({"origin": {"kind": "peer"}})),
+            claude_user(
+                json!("invented words"),
+                json!({"promptSource": "system", "isMeta": true,
+            "origin": {"kind": "plugin", "asUser": true}}),
+            ),
+            false,
+        ),
+        (
+            claude_user(
+                json!("invented words"),
+                json!({"origin": {"kind": "plugin"}}),
+            ),
             true,
         ),
         // Two signs.
@@ -517,20 +526,6 @@ fn claude_text_is_synthetic_only_where_the_record_shows_it() {
         (claude_user(json!("<bash-stdout>invented"), json!({})), true),
         (
             claude_user(json!("<task-notification>invented"), json!({})),
-            true,
-        ),
-        (
-            claude_user(
-                json!("Another Claude session sent a message: invented"),
-                json!({}),
-            ),
-            true,
-        ),
-        (
-            claude_user(
-                json!("<teammate-message teammate_id=\"a\">invented"),
-                json!({}),
-            ),
             true,
         ),
         (
@@ -575,19 +570,76 @@ fn claude_text_is_synthetic_only_where_the_record_shows_it() {
 /// Only a subagent's first user-role message can be the task it was given.
 #[test]
 fn claude_task_of_a_subagent_is_not_synthetic() {
-    for task in [
-        "<teammate-message teammate_id=\"a\">invented",
-        "Base directory for this skill: /i",
+    for (task, later) in [
+        ("<teammate-message teammate_id=\"a\">invented", "agent"),
+        ("Base directory for this skill: /i", "program"),
     ] {
         let record = claude_user(
             json!(task),
             json!({"agentId": "agent", "isSidechain": true}),
         );
         let mut reader = transcript(&CLAUDE);
-        assert_eq!(synthetics(&reader.parse(&record).1), [false], "{task}");
+        assert_eq!(authors(&reader.parse(&record).1), ["unmarked"], "{task}");
         let saved = reader.save().unwrap();
         let mut resumed = Transcript::resume(&CLAUDE, &saved).unwrap();
-        assert_eq!(synthetics(&resumed.parse(&record).1), [true], "{task}");
+        assert_eq!(authors(&resumed.parse(&record).1), [later], "{task}");
+    }
+}
+
+/// Whom each text among the items is from.
+fn authors(items: &[Item]) -> Vec<&'static str> {
+    (items.iter())
+        .map(|item| match item {
+            Item::Message {
+                synthetic: true, ..
+            } => "program",
+            Item::Message { .. } => "unmarked",
+            Item::Communication { .. } => "agent",
+            _ => "none",
+        })
+        .collect()
+}
+
+#[test]
+fn claude_text_of_another_agent_is_a_communication() {
+    let peer = json!({"origin": {"kind": "peer"}, "promptSource": "system", "isMeta": true});
+    let queued = |origin: &str, mode: Value| {
+        json!({"type": "attachment", "uuid": "q", "attachment": {"type": "queued_command",
+            "commandMode": mode, "origin": {"kind": origin}, "prompt": "invented words"}})
+    };
+    let teammate = "<teammate-message teammate_id=\"a\">invented</teammate-message>";
+    let cases = [
+        (claude_user(json!("invented words"), peer), vec!["agent"]),
+        (
+            claude_user(
+                json!("invented words"),
+                json!({"origin": {"kind": "coordinator"}, "isMeta": true}),
+            ),
+            vec!["agent"],
+        ),
+        // Older versions name no origin.
+        (claude_user(json!(teammate), json!({})), vec!["agent"]),
+        (
+            claude_user(
+                json!([{"type": "text",
+                    "text": "Another Claude session sent a message:\ninvented"}]),
+                json!({}),
+            ),
+            vec!["agent"],
+        ),
+        // A person's prompt can quote one.
+        (
+            claude_user(json!(teammate), json!({"promptSource": "typed"})),
+            vec!["unmarked"],
+        ),
+        (queued("peer", json!("prompt")), vec!["agent"]),
+        // In a subagent's transcript the attachment names no mode.
+        (queued("coordinator", Value::Null), vec!["agent"]),
+        (queued("unclassified", Value::Null), vec![]),
+        (queued("task-notification", json!("prompt")), vec![]),
+    ];
+    for (record, expected) in cases {
+        assert_eq!(authors(&parse_one(&CLAUDE, &record)), expected, "{record}");
     }
 }
 

@@ -74,9 +74,10 @@ fn incremental_append_truncate_replace_equals_rebuild_and_exact_pointers() {
         assert_eq!(got, snapshot(&clean));
         let matches = sessidx::query::search(
             &mut store.db,
-            "太长",
+            &query::Terms::parse("太长").unwrap(),
             &sessidx::query::Filters::default(),
             20,
+            crate::common::ROOM,
             std::time::Duration::from_secs(2),
         )
         .unwrap()
@@ -242,6 +243,7 @@ fn writer_lock_budget_missing_root_and_scan_cursor_are_visible() {
         &filters,
         1,
         None,
+        crate::common::ROOM,
         Duration::from_secs(2),
     )
     .unwrap();
@@ -253,6 +255,7 @@ fn writer_lock_budget_missing_root_and_scan_cursor_are_visible() {
         &filters,
         20,
         c.continuation.as_ref(),
+        crate::common::ROOM,
         Duration::from_secs(2),
     )
     .unwrap();
@@ -317,9 +320,12 @@ fn an_archived_codex_thread_stays_findable_under_its_new_path() {
         assert_eq!(record["path"], moved.to_str().unwrap());
     }
     let files = run(&["sql", "SELECT path FROM files"], 0);
-    let paths: Vec<_> = files.iter().filter(|r| r["type"] == "row").collect();
+    let paths: Vec<_> = files
+        .iter()
+        .filter(|r| r.get("sessidx").is_none())
+        .collect();
     assert_eq!(paths.len(), 1);
-    assert_eq!(paths[0]["data"]["path"], moved.to_str().unwrap());
+    assert_eq!(paths[0]["path"], moved.to_str().unwrap());
 }
 
 #[test]

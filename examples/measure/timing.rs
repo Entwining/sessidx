@@ -1,6 +1,7 @@
 //! Runs read from their output, the commands kept and timed, and the records
 //! that summarize their runs.
 
+use crate::answer;
 use anyhow::Result;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -21,20 +22,21 @@ pub struct Run {
     stale: bool,
     files_changed: u64,
     records_indexed: u64,
-    /// `end.searched.returned` and `end.searched.bytes`.
-    returned: u64,
-    searched_bytes: u64,
+    /// `end.searched.returned` or `end.rows`, and `end.searched.bytes`, if the
+    /// binary says them.
+    returned: Option<u64>,
+    searched_bytes: Option<u64>,
 }
 
-/// The run read from a finished command's output, or None without an `end` record.
+/// The run read from a finished command's output, or None without an `end`
+/// record.
 pub fn finished(seconds: f64, out: &Output) -> Option<Run> {
     let stdout = std::str::from_utf8(&out.stdout).ok()?.trim_end();
     let (data, last) = stdout.rsplit_once('\n').unwrap_or(("", stdout));
-    let end = serde_json::from_str::<Value>(last)
-        .ok()
-        .filter(|v| v["type"] == "end")?;
+    let (_, end) = answer::read(last)?;
     let refresh = &end["refresh"];
     let searched = &end["searched"];
+    let returned = &searched["returned"];
     Some(Run {
         seconds,
         exit: out.status.code()?,
@@ -43,8 +45,8 @@ pub fn finished(seconds: f64, out: &Output) -> Option<Run> {
         stale: end["stale"] == true,
         files_changed: refresh["files_changed"].as_u64().unwrap_or(0),
         records_indexed: refresh["records"].as_u64().unwrap_or(0),
-        returned: searched["returned"].as_u64().unwrap_or(0),
-        searched_bytes: searched["bytes"].as_u64().unwrap_or(0),
+        returned: returned.as_u64().or(end["rows"].as_u64()),
+        searched_bytes: searched["bytes"].as_u64(),
     })
 }
 
@@ -118,7 +120,7 @@ pub fn timing(condition: &str, verb: &str, binary: &str, per_command: &[Vec<Run>
     let seconds = sorted(&all);
     let (past, within): (Vec<&Run>, Vec<&Run>) = all.iter().partition(|r| past_budget(r));
     let past_seconds: f64 = past.iter().map(|r| r.seconds).sum();
-    let past_bytes: u64 = past.iter().map(|r| r.searched_bytes).sum();
+    let past_bytes: Option<u64> = past.iter().map(|r| r.searched_bytes).sum();
     let count = |f: fn(&Run) -> bool| all.iter().filter(|r| f(r)).count();
     json!({
         "type": "timing",
@@ -131,7 +133,9 @@ pub fn timing(condition: &str, verb: &str, binary: &str, per_command: &[Vec<Run>
         "max_seconds": seconds.last(),
         "p95_seconds_within_budget": rank(&sorted(&within), 0.95),
         "past_budget": past.len(),
-        "past_budget_bytes_per_second": (past_seconds > 0.0).then(|| past_bytes as f64 / past_seconds),
+        "past_budget_bytes_per_second": past_bytes
+            .filter(|_| past_seconds > 0.0)
+            .map(|bytes| bytes as f64 / past_seconds),
         "command_p50_seconds": per_command
             .iter()
             .map(|c| rank(&sorted(&c.iter().collect::<Vec<_>>()), 0.5))
@@ -143,8 +147,8 @@ pub fn timing(condition: &str, verb: &str, binary: &str, per_command: &[Vec<Run>
         "stale": count(|r| r.stale),
         "refreshed": count(|r| r.files_changed > 0),
         "records_indexed": all.iter().map(|r| r.records_indexed).sum::<u64>(),
-        "returned": all.iter().map(|r| r.returned).sum::<u64>(),
-        "searched_bytes": all.iter().map(|r| r.searched_bytes).sum::<u64>(),
+        "returned": all.iter().map(|r| r.returned).sum::<Option<u64>>(),
+        "searched_bytes": all.iter().map(|r| r.searched_bytes).sum::<Option<u64>>(),
     })
 }
 
@@ -189,8 +193,8 @@ mod tests {
             stale: false,
             files_changed: 0,
             records_indexed: 0,
-            returned: 0,
-            searched_bytes: 0,
+            returned: Some(0),
+            searched_bytes: Some(0),
         }
     }
 
@@ -259,8 +263,8 @@ mod tests {
 
     #[test]
     fn timing_pools_every_run_and_partitions_runs_by_exit() {
-        let deadline = |seconds, exit, searched_bytes| Run {
-            searched_bytes,
+        let deadline = |seconds, exit, bytes| Run {
+            searched_bytes: Some(bytes),
             ..run_of(seconds, exit)
         };
         let mut cut = run_of(0.3, 0);
@@ -268,8 +272,8 @@ mod tests {
         cut.stale = true;
         cut.files_changed = 1;
         cut.records_indexed = 20;
-        cut.returned = 7;
-        cut.searched_bytes = 4096;
+        cut.returned = Some(7);
+        cut.searched_bytes = Some(4096);
         let per_command = [
             vec![run_of(0.1, 0), run_of(0.2, 0), cut],
             vec![
@@ -351,14 +355,27 @@ mod tests {
         let refreshed = finished(0.1, &out("{\"type\":\"session\"}\n{\"type\":\"end\",\"complete\":false,\"next\":\"c\",\"refresh\":{\"ms\":2}}\n")).unwrap();
         let other = finished(
             0.1,
-            &out("{\"type\":\"row\"}\n{\"type\":\"end\",\"complete\":true,\"searched\":{\"returned\":1,\"bytes\":300}}\n"),
+            &out("{\"type\":\"hit\"}\n{\"type\":\"end\",\"complete\":true,\"searched\":{\"returned\":1,\"bytes\":300}}\n"),
         )
         .unwrap();
         assert!(!paged.complete);
         assert!(other.complete);
         assert_eq!(paged.data, refreshed.data);
         assert_ne!(paged.data, other.data);
-        assert_eq!((other.returned, other.searched_bytes), (1, 300));
+        assert_eq!((other.returned, other.searched_bytes), (Some(1), Some(300)));
+        let rows = finished(
+            0.1,
+            &out("{\"n\":1}\n{\"sessidx\":\"end\",\"complete\":true,\"rows\":1}\n"),
+        )
+        .unwrap();
+        assert_eq!((rows.returned, rows.complete), (Some(1), true));
+        // What a binary does not say is no zero.
+        assert_eq!(rows.searched_bytes, None);
+        assert_eq!(
+            timing("warm", "sql", "candidate", &[vec![rows]])["searched_bytes"],
+            Value::Null
+        );
+        assert!(finished(0.1, &out("sessidx search: 1 session · complete\n")).is_none());
         assert!(finished(0.1, &out("{\"type\":\"session\"}\n")).is_none());
     }
 }

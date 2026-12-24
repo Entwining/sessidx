@@ -526,9 +526,8 @@ fn a_busy_upgrade_reads_current_views_without_installing_them() {
     let busy = reader.refresh_and_snapshot(&roots, Duration::ZERO).unwrap();
     assert!(busy.writer_busy && busy.stale);
     let target = format!("{}/session.jsonl:1", roots[0].path.display());
-    let (hits, coverage) = sessidx::query::show(&reader.db, &target, 0, 1, None).unwrap();
+    let (hits, _) = crate::common::records(&reader.db, &target, 0).unwrap();
     assert_eq!(hits.len(), 1);
-    assert!(coverage.window.unwrap().next_user.unwrap().ends_with(":4"));
     let users = "SELECT DISTINCT line_no FROM events WHERE role='user' AND synthetic=0";
     let lines = sessidx::counting::sql(&mut reader.db, users, None).unwrap();
     assert_eq!(lines, [serde_json::json!({"line_no":4})]);

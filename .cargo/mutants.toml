@@ -23,9 +23,6 @@ exclude_re = [
   # serde_json's depth limit and re-parsed strings by their escaping growth.
   'src/outcomes\.rs:\d+:\d+: replace > with (==|>=) in structured',
   'src/outcomes\.rs:\d+:\d+: replace \+ with \* in structured',
-  # The pre-redaction append cap only bounds work; output_prefix clips the
-  # redacted text again at the limit and recomputes the truncation flag.
-  'src/normalize\.rs:\d+:\d+: replace - with \+ in output_prefix::append',
   # JavaScript \0 escapes: no recorded cmd literal contains one.
   'src/code_mode\.rs:\d+:\d+: replace match guard !chars\.peek\(\)\.is_some_and\(\|c\| c\.is_ascii_digit\(\)\) with (true|false) in literal',
   'src/code_mode\.rs:\d+:\d+: delete ! in literal',
@@ -97,6 +94,37 @@ exclude_re = [
   # it again, so a log that only grew is compared from its start: more work, the
   # same rows.
   'src/store/files\.rs:\d+:\d+: replace - with \+ in read_record',
+  # A session or a section takes more than the 24 bytes that a page has for each
+  # of 1,000, so its size ends a page before the highest limit does.
+  'src/main\.rs:\d+:\d+: replace (match guard (memory::EndedBy::Limit if )?limit < MAX_LIMIT with true|< with <=) in (more_sessions|memory)$',
+  # The room that a page of JSON Lines keeps for its status, by column. The limit
+  # counts the data alone, which this only makes a little shorter or longer.
+  'src/answer\.rs:\d+:(31: replace \* with \+|50: replace \+ with -) in Page<._>::room_beside$',
+  # The second step of a search then gets a twelfth of the time and not three
+  # quarters, a calibration; a search that this ends early says so.
+  'src/query/search\.rs:\d+:\d+: replace \* with / in search$',
+  # An alternative of one term finds only sessions that hold it in one text, which
+  # are left out as already found: more work, the same sessions.
+  'src/query/search\.rs:\d+:\d+: replace > with >= in across_texts$',
+  # A page that goes on inside the named record looks for neighbors from its line
+  # to the one before it, which is none.
+  'src/query/show\.rs:\d+:\d+: replace < with <= in Page<._>::record$',
+  # A text longer than the room never fits, so whether that is tried first only
+  # changes the work.
+  'src/query/show\.rs:\d+:\d+: replace > with (==|>=) in Page<._>::lengthen$',
+  # A bisection that never ends hangs; the timeout is the detection.
+  'src/query/show\.rs:\d+:\d+: replace (\+ with [-*]|< with <=) in highest$',
+  # A text is cut only when it does not fit whole, so trying it whole again finds
+  # nothing, and four bytes or more always hold a character.
+  'src/query/show\.rs:\d+:39: replace \+ with \* in shrink$',
+  'src/query/show\.rs:\d+:32: replace > with >= in shrink$',
+  # A text of exactly the limit is kept whole by the cut as well.
+  'src/query/show\.rs:\d+:\d+: replace > with >= in Page<._>::view$',
+  # No caller reads how many texts of a range a page shows.
+  'src/query/show\.rs:\d+:\d+: replace \+= with \*= in Page<._>::events$',
+  # A page that starts at a neighbor before the named record starts at the
+  # neighbor's first text, and from there on is all of the named record.
+  'src/query/show\.rs:\d+:\d+: replace match guard place\.line == line with true in Page<._>::record$',
   # Only how many frames are compressed at once changes, never above four: the
   # same pack at another speed.
   'src/archive/container\.rs:\d+:\d+: replace threads -> usize with 1',
@@ -109,6 +137,8 @@ exclude_re = [
   'replace read_record -> io::Result<\(u64, bool\)> with Ok\(\([01], true\)\)',
   'src/archive/container\.rs:\d+:\d+: replace <impl Read for Hashing<R>>::read -> io::Result<usize> with Ok\(1\)',
   'src/archive/opaque\.rs:\d+:\d+: replace <impl Read for Emptying<R>>::read -> io::Result<usize> with Ok\(1\)',
+  # So does a query whose rest never becomes empty.
+  'src/query/terms\.rs:\d+:\d+: replace (quoted|word) -> .* with .*"xyzzy"\)+$',
   # So does a pack written again and again with the session that changed.
   'src/archive\.rs:\d+:\d+: replace != with == in Writing::seal',
   # Sessidx never spawns a process and opens the lock file close-on-exec, so

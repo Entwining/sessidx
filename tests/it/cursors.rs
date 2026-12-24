@@ -1,4 +1,4 @@
-use crate::common::{body, indexed_files, serial, sessidx, stream, three_agents};
+use crate::common::{indexed_files, serial, sessidx, show, stream, texts, three_agents};
 use serde_json::json;
 use sessidx::{
     adapters::{CLAUDE, CODEX},
@@ -14,9 +14,7 @@ fn cli_streams_end_coverage_and_query_bound_cursors() {
     for (args, kind, exit) in [
         (vec!["search", "sharedneedle"], "session", 0),
         (vec!["grep", "sharedneedle", "--agent", "claude"], "hit", 0),
-        (vec!["show", "claude-session"], "record", 0),
-        (vec!["count", "commands"], "count", 0),
-        (vec!["sql", "SELECT 'row' AS type, 1 AS n"], "row", 0),
+        (vec!["show", "claude-session:1-2", "--raw"], "record", 0),
         (vec!["index"], "index", 0),
         (vec!["doctor"], "doctor", 0),
     ] {
@@ -26,15 +24,16 @@ fn cli_streams_end_coverage_and_query_bound_cursors() {
                 .unwrap(),
             exit,
         );
-        assert!(rows[..rows.len() - 1].iter().all(|v| v["type"] == kind));
+        let data = &rows[..rows.len() - 1];
+        assert!(
+            data.iter()
+                .all(|v| v["type"] == kind || v["type"] == "session")
+        );
         let end = rows.last().unwrap();
         assert_eq!(end["complete"], true);
         assert_eq!(end.get("stale"), Some(&json!(false)), "{args:?}");
         if kind == "record" {
-            assert_eq!(rows[0]["record"]["message"]["content"], "sharedneedle");
-        }
-        if kind == "row" {
-            assert_eq!(rows[0]["data"]["type"], "row");
+            assert_eq!(rows[1]["record"]["message"]["content"], "sharedneedle");
         }
     }
     let rows = stream(
@@ -67,108 +66,42 @@ fn cli_streams_end_coverage_and_query_bound_cursors() {
         assert_eq!(end.get("ended_by"), ended_by.map(|e| json!(e)).as_ref());
         assert_eq!(end["complete"], ended_by.is_none());
     }
-    for args in [
-        vec!["grep", "sharedneedle", "--agent", "claude"],
-        vec!["show", "claude-session"],
-    ] {
-        let mut first = args.clone();
-        first.extend(["--limit", "1"]);
-        let rows = stream(
-            &sessidx(&serial, &store.path, &roots, &first)
-                .output()
-                .unwrap(),
-            0,
-        );
-        assert_eq!(rows.last().unwrap()["complete"], false);
-        let cursor = rows.last().unwrap()["next"].as_str().unwrap();
-        let mut second = first.clone();
-        second.extend(["--cursor", cursor]);
-        let page = stream(
-            &sessidx(&serial, &store.path, &roots, &second)
-                .output()
-                .unwrap(),
-            0,
-        );
-        assert_ne!(page[0]["ref"], rows[0]["ref"]);
-        if args[0] == "grep" {
-            second[1] = "changedneedle";
-            stream(
-                &sessidx(&serial, &store.path, &roots, &second)
-                    .output()
-                    .unwrap(),
-                2,
-            );
-        }
-    }
-    stream(
-        &sessidx(&serial, &store.path, &roots, &["grep", "absentneedle"])
-            .output()
-            .unwrap(),
-        2,
-    );
     stream(
         &sessidx(&serial, &store.path, &roots, &["sql", "DELETE FROM files"])
             .output()
             .unwrap(),
         2,
     );
-    let mut final_cursor = String::new();
-    for verb in ["grep", "show"] {
-        let mut args = match verb {
-            "show" => vec!["show", "claude-session"],
-            _ => vec!["grep", "sharedneedle", "--agent", "claude"],
-        };
-        args.extend(["--limit", "1"]);
-        let first = stream(
-            &sessidx(&serial, &store.path, &roots, &args)
+    let run = |args: &[&str], exit| {
+        stream(
+            &sessidx(&serial, &store.path, &roots, args)
                 .output()
                 .unwrap(),
-            0,
-        );
-        let cursor = first.last().unwrap()["next"].as_str().unwrap().to_owned();
-        *args.last_mut().unwrap() = "1000";
-        args.extend(["--cursor", &cursor]);
-        let expected = stream(
-            &sessidx(&serial, &store.path, &roots, &args)
-                .output()
-                .unwrap(),
-            0,
-        );
-        let record = json!({"type":"user","uuid":format!("added-{verb}"),"sessionId":"claude-session","timestamp":"2030-01-01T00:00:00Z","message":{"role":"user","content":"sharedneedle"}});
-        let mut data = fs::read_to_string(&roots[0].path).unwrap();
-        data.push_str(&format!("{record}\n"));
-        fs::write(&roots[0].path, data).unwrap();
-        let appended = stream(
-            &sessidx(&serial, &store.path, &roots, &args)
-                .output()
-                .unwrap(),
-            0,
-        );
-        assert_eq!(
-            &appended[..appended.len() - 1],
-            &expected[..expected.len() - 1]
-        );
-        final_cursor = cursor;
-    }
-    fs::write(&roots[0].path, "{\"type\":\"user\",\"uuid\":\"replacement\",\"sessionId\":\"claude-session\",\"message\":{\"role\":\"user\",\"content\":\"sharedneedle\"}}\n").unwrap();
-    let invalid = stream(
-        &sessidx(
-            &serial,
-            &store.path,
-            &roots,
-            &[
-                "show",
-                "claude-session",
-                "--limit",
-                "1",
-                "--cursor",
-                &final_cursor,
-            ],
+            exit,
         )
-        .output()
-        .unwrap(),
+    };
+    let grep = |word: &'static str, limit| ["grep", word, "--agent", "claude", "--limit", limit];
+    let first = run(&grep("sharedneedle", "1"), 0);
+    assert_eq!(first.last().unwrap()["complete"], false);
+    let cursor = first.last().unwrap()["next"].as_str().unwrap().to_owned();
+    let go_on = [&grep("sharedneedle", "1000")[..], &["--cursor", &cursor]].concat();
+    let expected = run(&go_on, 0);
+    assert_ne!(expected[0]["ref"], first[0]["ref"]);
+    run(
+        &[&grep("changedneedle", "1")[..], &["--cursor", &cursor]].concat(),
         2,
     );
+    let record = json!({"type":"user","uuid":"added","sessionId":"claude-session","timestamp":"2030-01-01T00:00:00Z","message":{"role":"user","content":"sharedneedle"}});
+    let mut data = fs::read_to_string(&roots[0].path).unwrap();
+    data.push_str(&format!("{record}\n"));
+    fs::write(&roots[0].path, data).unwrap();
+    let appended = run(&go_on, 0);
+    assert_eq!(
+        appended[..appended.len() - 1],
+        expected[..expected.len() - 1]
+    );
+    fs::write(&roots[0].path, "{\"type\":\"user\",\"uuid\":\"replacement\",\"sessionId\":\"claude-session\",\"message\":{\"role\":\"user\",\"content\":\"sharedneedle\"}}\n").unwrap();
+    let invalid = run(&go_on, 2);
     assert!(
         invalid[0]["error"]
             .as_str()
@@ -190,12 +123,17 @@ fn cli_streams_end_coverage_and_query_bound_cursors() {
         0,
     );
     let cursor = fresh.last().unwrap()["next"].as_str().unwrap();
-    stream(
+    let index = stream(
         &sessidx(&serial, &store.path, &roots, &["index", "--full"])
             .output()
             .unwrap(),
         0,
     );
+    let records = index[0]["records"].as_u64().unwrap();
+    assert!(records > 1);
+    let searched =
+        json!({"unit": "source_records", "records": records, "bytes": 0, "returned": records});
+    assert_eq!(index[1]["searched"], searched);
     let rebuilt = stream(
         &sessidx(
             &serial,
@@ -312,7 +250,7 @@ fn cursors_survive_changes_to_files_they_already_read() {
     fs::remove_file(root.join("a.jsonl")).unwrap();
     let rest = run(&[&grep[..], &["2", "--cursor", &cursor]].concat(), 0);
     assert_eq!(rest.len(), 2);
-    assert!(rest[0]["ref"].as_str().unwrap().contains("/c.jsonl:"));
+    assert!(rest[0]["ref"].as_str().unwrap().starts_with("c:"));
     assert_eq!(rest[1]["complete"], true);
     let first = run(&[&grep[..], &["1"]].concat(), 0);
     let cursor = first.last().unwrap()["next"].as_str().unwrap().to_owned();
@@ -326,13 +264,7 @@ fn cursors_survive_changes_to_files_they_already_read() {
 /// One page of a lookup in the session `session`, two records long.
 type Page = fn(&mut Store, Option<&Continuation>) -> anyhow::Result<(Vec<Hit>, Coverage)>;
 
-const PAGES: [(&str, Page); 4] = [
-    ("show", |store, from| {
-        query::show(&store.db, "session", 0, 2, from)
-    }),
-    ("show --messages", |store, from| {
-        query::show_messages(&store.db, "session", 0, None, 2, from)
-    }),
+const PAGES: [(&str, Page); 2] = [
     ("grep --session", |store, from| {
         let session = Some("session".into());
         grep(
@@ -363,7 +295,15 @@ fn grep(
     from: Option<&Continuation>,
 ) -> anyhow::Result<(Vec<Hit>, Coverage)> {
     let budget = Duration::from_secs(60);
-    query::scan(&mut store.db, "needle", &filters, 2, from, budget)
+    query::scan(
+        &mut store.db,
+        "needle",
+        &filters,
+        2,
+        from,
+        crate::common::ROOM,
+        budget,
+    )
 }
 
 /// The word after `needle` in each record that has one, on every page from
@@ -388,8 +328,7 @@ fn words(
 fn on_page(hits: &[Hit]) -> Vec<String> {
     hits.iter()
         .filter_map(|hit| {
-            let text = body(hit);
-            let (_, rest) = text.split_once("needle ")?;
+            let (_, rest) = hit.text.split_once("needle ")?;
             let end = rest.find(|c: char| !c.is_alphanumeric());
             Some(rest[..end.unwrap_or(rest.len())].to_owned())
         })
@@ -486,7 +425,7 @@ fn an_id_opens_every_transcript_of_a_thread_in_the_order_they_began() {
         )
     };
     let read = |change: &dyn Fn(&Path)| {
-        PAGES[..3]
+        PAGES[..1]
             .iter()
             .map(move |(_, page)| {
                 let (_dir, mut store, roots) = build();
@@ -501,6 +440,10 @@ fn an_id_opens_every_transcript_of_a_thread_in_the_order_they_began() {
     for read in read(&|_| ()) {
         assert_eq!(read.unwrap(), "a b c d e");
     }
+    let (_dir, store, _) = build();
+    let conversation = texts(&show(&store.db, "session").unwrap());
+    let said = ["a", "b", "c", "d", "e"].map(|word| format!("needle {word}"));
+    assert_eq!(conversation, said);
     // What the thread gains after the first page stays out of the later ones,
     // and what happens to other sessions does not concern them.
     let elsewhere = |root: &Path| {

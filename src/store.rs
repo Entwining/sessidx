@@ -25,13 +25,13 @@ use std::{
 };
 
 pub const MAX_RECORD: usize = 16 * 1024 * 1024;
-pub const SCHEMA_VERSION: i64 = 18;
+pub const SCHEMA_VERSION: i64 = 19;
 /// The version of what every parser shares in how records become rows:
 /// normalization, redaction, outcomes, denials, shell sites, and the rows of
 /// each item. Each adapter has its own beside it. A file indexed by another
 /// version is read again from its first record, so that a parser change reaches
 /// its rows without a rebuild. Rule: docs/formats.md `parser_version`.
-pub const PARSER_VERSION: i64 = 11;
+pub const PARSER_VERSION: i64 = 12;
 
 #[derive(Default, Debug, Serialize)]
 pub struct Refresh {
@@ -79,9 +79,12 @@ impl Refresh {
     /// A stale answer is incomplete, and so is one about an agent whose newest
     /// sessions lost something, however current its rows.
     pub fn incomplete(&self) -> bool {
-        self.stale
-            || self.unsupported_requested
-            || self.sources.iter().any(|s| s.status == Status::Changed)
+        self.stale || self.sources.iter().any(|source| self.withholds(source))
+    }
+
+    /// Whether what is wrong with a source leaves the answer incomplete.
+    pub fn withholds(&self, source: &Trouble) -> bool {
+        source.status != Status::Unsupported || self.unsupported_requested
     }
 }
 

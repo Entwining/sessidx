@@ -14,6 +14,7 @@ pub mod memory;
 pub mod model;
 pub mod normalize;
 pub mod outcomes;
+pub mod output;
 pub mod query;
 pub mod reads;
 pub mod redaction;

@@ -811,9 +811,10 @@ fn call_event_id_and_sessidx_indexes_serve_joins_and_in_flight_lookup() {
     );
     let found = sessidx::query::search(
         &mut store2.db,
-        "uniqueinflighttarget",
+        &sessidx::query::Terms::parse("uniqueinflighttarget").unwrap(),
         &sessidx::query::Filters::default(),
         10,
+        crate::common::ROOM,
         std::time::Duration::from_secs(2),
     )
     .unwrap();
@@ -827,6 +828,7 @@ fn call_event_id_and_sessidx_indexes_serve_joins_and_in_flight_lookup() {
         },
         10,
         None,
+        crate::common::ROOM,
         std::time::Duration::from_secs(2),
     )
     .unwrap();

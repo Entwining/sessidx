@@ -361,22 +361,30 @@ fn opaque_blocks_are_not_materialized_and_normalized_counts_are_preserved() {
         ..Filters::default()
     };
     let budget = std::time::Duration::from_secs(60);
-    let (hits, coverage) =
-        query::scan(&mut store.db, "assistant", &filters, 10, None, budget).unwrap();
+    let (hits, coverage) = query::scan(
+        &mut store.db,
+        "assistant",
+        &filters,
+        10,
+        None,
+        crate::common::ROOM,
+        budget,
+    )
+    .unwrap();
     assert_eq!((hits.len(), coverage.records), (2, 2));
     let after = format!("{}:3", path.display());
-    let (shown, coverage) = query::show(&store.db, &after, 1, 10, None).unwrap();
-    let shown: Vec<_> = shown.iter().map(|hit| &hit.reference).collect();
-    assert_eq!((shown, coverage.unavailable_ranges), (vec![&after], 0));
+    let (shown, coverage) = crate::common::records(&store.db, &after, 1).unwrap();
+    let shown: Vec<_> = shown.iter().map(|hit| hit.reference.as_str()).collect();
+    // The record that is too long stands in its place with why it is not read.
+    let expected = (vec!["large:2", "large:3"], 1);
+    assert_eq!((shown, coverage.unavailable_ranges), expected);
     let reference = format!("{}:2", path.display());
-    let refused = query::show(&store.db, &reference, 0, 10, None)
+    let refused = crate::common::records(&store.db, &reference, 0)
         .err()
         .unwrap();
     assert_eq!(
-        refused.to_string(),
-        format!(
-            "cannot show {reference}: the record has 16777217 bytes, more than the 16777216 that are read of one"
-        )
+        format!("{refused:#}"),
+        "cannot show large:2: the record has 16777217 bytes, more than the 16777216 that are read of one"
     );
 }
 

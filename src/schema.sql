@@ -94,7 +94,8 @@ CREATE TABLE IF NOT EXISTS event_texts (
  event_id INTEGER PRIMARY KEY REFERENCES event_rows(id) ON DELETE CASCADE,
  text TEXT NOT NULL, truncated INTEGER NOT NULL
 ) STRICT;
--- Message/input text already lives in event_texts; FTS retains tokens and positions only.
+-- Message/input text already lives in event_texts; FTS retains tokens and positions only, and
+-- none of the text an agent's program injected. Rule: docs/formats.md `search_injected_text`.
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(text, content='', contentless_delete=1, tokenize='unicode61');
 CREATE TRIGGER IF NOT EXISTS events_delete AFTER DELETE ON event_rows BEGIN DELETE FROM fts WHERE rowid=old.id; END;
 -- The shell command sites of a call. Static sites are not execution counts, and a site has no
@@ -327,4 +328,4 @@ CREATE VIEW IF NOT EXISTS compactions AS
 CREATE VIEW IF NOT EXISTS typed_commands AS
  SELECT typed_commands_row.line_no,typed_commands_row.day,typed_commands_row.command,typed_commands_row.subcommand,
  typed_commands_row.exit_code,typed_commands_row.dir FROM typed_rows typed_commands_row;
-PRAGMA user_version=18;
+PRAGMA user_version=19;

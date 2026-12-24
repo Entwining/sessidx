@@ -96,7 +96,7 @@ fn a_home_that_uses_some_agents_names_no_source() {
         ] {
             let end = home.end(args);
             assert!(end["refresh"].get("sources").is_none(), "{args:?}: {end}");
-            assert_eq!(end["refresh"]["stale"], false, "{args:?}: {end}");
+            assert_eq!(end["stale"], false, "{args:?}: {end}");
         }
     }
 }
@@ -157,7 +157,7 @@ fn an_unused_archive_of_an_agent_asked_for_is_no_trouble() {
     ] {
         let end = home.end(args);
         assert_eq!(named(&end), [], "{end}");
-        assert_eq!(end["refresh"]["stale"], false);
+        assert_eq!(end["stale"], false);
     }
 }
 
@@ -204,7 +204,7 @@ fn what_cannot_be_read_is_named_and_keeps_its_rows() {
         let records = home.run(&["sql", sessions], 0);
         let full = home.run(&["index"], 2);
         mode(shut, restore);
-        assert_eq!(records[0]["data"]["n"], 2, "{shut}");
+        assert_eq!(records[0]["n"], 2, "{shut}");
         let end = records.last().unwrap();
         assert_status(end, false);
         assert_eq!(named(end), one(source, "unreadable"), "{shut}: {end}");
@@ -419,7 +419,7 @@ fn session(home: &Home, name: &str, day: u32, lacks: Lacks, records: usize) {
 fn changed(home: &Home) -> Option<String> {
     let end = home.end(&["sql", "SELECT 1"]);
     // Rows are current: only completeness is lost.
-    assert_eq!(end["refresh"]["stale"], false, "{end}");
+    assert_eq!(end["stale"], false, "{end}");
     let entry = end["refresh"]["sources"].get(0);
     assert_eq!(end["complete"], entry.is_none(), "{end}");
     entry.map(|entry| {

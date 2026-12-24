@@ -526,6 +526,11 @@ pub fn sql(db: &mut Connection, sql: &str, bind_session: Option<&str>) -> Result
             names.iter().collect::<std::collections::HashSet<_>>().len() == names.len(),
             "duplicate SQL column names; alias each column uniquely"
         );
+        // Rule: docs/formats.md `bare_rows`.
+        anyhow::ensure!(
+            !names.iter().any(|name| name == "sessidx"),
+            "a column named sessidx could be taken for a status record; alias it to another name"
+        );
         let params = bind(db, &stmt, bind_session)?;
         // Rule: docs/formats.md `sql_join_views`.
         let mut stmt = if join_views::substitute(db, sql)? {
@@ -656,7 +661,7 @@ fn with_relations(db: &Connection, error: anyhow::Error) -> anyhow::Error {
         })
         .collect();
     anyhow::anyhow!(
-        "{message}. The relations and their columns: {}; fts(text) for MATCH. If a skill taught you this name, it is older than this binary: run `sessidx skill show`",
+        "{message}. The relations and their columns: {}; fts(text) for MATCH. If a skill taught you this name, it is older than this binary: run `sessidx skill show sql`",
         listed.join("; ")
     )
 }

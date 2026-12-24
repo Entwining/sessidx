@@ -6,10 +6,10 @@
 
 use crate::{
     adapters::{Adapter, CLAUDE, CODEX},
-    query::{Cut, PAGE_BYTES, line_len, terms},
+    output::{Print, Room, counted, directory, number, one_line, push_block, time},
+    query::{Cut, Terms},
     redaction::redact,
 };
-use anyhow::Result;
 use serde::Serialize;
 use std::{
     fs, io,
@@ -36,6 +36,19 @@ pub enum Kind {
     RolloutSummary,
 }
 
+impl Kind {
+    fn words(self) -> &'static str {
+        match self {
+            Self::Note => "note",
+            Self::Memory => "memory",
+            Self::Summary => "summary",
+            Self::Consolidated => "consolidated memory",
+            Self::Index => "index of memories",
+            Self::RolloutSummary => "summary of one session",
+        }
+    }
+}
+
 /// How much of a matched section a record shows.
 pub const EXCERPT_BYTES: usize = 1024;
 
@@ -58,6 +71,46 @@ pub struct Hit {
     pub text: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cut: Vec<Cut>,
+}
+
+impl Print for Hit {
+    fn kind(&self) -> &'static str {
+        "memory"
+    }
+
+    fn text(&self, out: &mut String) {
+        *out += &format!(
+            "{}:{}-{} · {} {}",
+            directory(&self.path),
+            self.first_line,
+            self.last_line,
+            self.agent.name,
+            self.kind.words()
+        );
+        if let Some(modified) = &self.modified_at {
+            *out += &format!(" · changed {}", time(modified, None));
+        }
+        let mut marks = ("", "");
+        if let Some(cut) = self.cut.first() {
+            *out += &format!(" · {} of {} bytes", number(cut.kept), number(cut.bytes));
+            if cut.offset > 0 {
+                marks.0 = "…";
+                // The part shown may not hold the heading.
+                if let Some(heading) = &self.heading {
+                    *out += &format!("\n    {}", one_line(heading));
+                }
+            }
+            if cut.offset + cut.kept < cut.bytes {
+                marks.1 = "…";
+            }
+        }
+        out.push('\n');
+        push_block(
+            out,
+            "    ",
+            &format!("{}{}{}", marks.0, self.text.trim_end(), marks.1),
+        );
+    }
 }
 
 /// A directory an agent keeps memory in, the memory files found there, and
@@ -90,6 +143,35 @@ pub struct Found {
     pub files: usize,
 }
 
+impl Found {
+    /// What was not read, each with what to do, and nothing once all was. Rule:
+    /// docs/formats.md `memory_page`.
+    pub fn incomplete(&self) -> Vec<String> {
+        let mut causes = Vec::new();
+        if self.files_left > 0 {
+            causes.push(format!(
+                "the time ran out with {} unread; run this again, or with --agent",
+                counted(self.files_left, "file", "files")
+            ));
+        }
+        let failed = self.unreadable.iter().map(|failed| {
+            format!(
+                "cannot read {}: {}; make it readable and run this again",
+                failed.path, failed.error
+            )
+        });
+        causes.extend(failed.take(3));
+        if self.unreadable.len() > 3 {
+            let others = self.unreadable.len() - 3;
+            causes.push(format!(
+                "{} more cannot be read either",
+                counted(others, "path", "paths")
+            ));
+        }
+        causes
+    }
+}
+
 /// Why a page held fewer sections than were matched, as in `search`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -99,10 +181,10 @@ pub enum EndedBy {
 }
 
 /// Every section of the memory files under `home` of `agents`, or of every
-/// agent, that holds all the terms of `query` once redacted, by kind, then
-/// newest file first. Rule: docs/formats.md `memory_sections`.
-pub fn search(home: &Path, agents: &[&Adapter], query: &str, deadline: Instant) -> Result<Found> {
-    let terms: Vec<String> = terms(query)?.into_iter().map(str::to_lowercase).collect();
+/// agent, that holds the terms once redacted, by kind, then newest file first.
+/// Rule: docs/formats.md `memory_sections`.
+pub fn search(home: &Path, agents: &[&Adapter], terms: &Terms, deadline: Instant) -> Found {
+    let terms = terms.lowercase();
     let mut found = Found::default();
     let mut files = Vec::new();
     let wanted = |agent| agents.is_empty() || agents.contains(&agent);
@@ -184,20 +266,19 @@ pub fn search(home: &Path, agents: &[&Adapter], query: &str, deadline: Instant) 
             }
         }
     }
-    Ok(found)
+    found
 }
 
-/// Cuts `hits` to one page of at most `limit` sections within 24 KiB, and says
-/// why when that left some out. A section larger than a page alone is shown
-/// whole, as a search session is. Rule: docs/formats.md `memory_page`.
-pub fn page(hits: &mut Vec<Hit>, limit: usize) -> Option<EndedBy> {
+/// Cuts `hits` to one page of at most `limit` sections, and says why when that
+/// left some out. Rule: docs/formats.md `memory_page`.
+pub fn page(hits: &mut Vec<Hit>, limit: usize, room: Room) -> Option<EndedBy> {
     let mut bytes = 0;
     for (i, hit) in hits.iter().enumerate() {
         let why = if i == limit {
             EndedBy::Limit
         } else {
-            let line = line_len(hit, "memory");
-            if i > 0 && bytes + line > PAGE_BYTES {
+            let line = room.len(hit);
+            if i > 0 && bytes + line > room.bytes {
                 EndedBy::PageSize
             } else {
                 bytes += line;
@@ -330,22 +411,23 @@ fn is_heading(line: &str) -> bool {
     (1..=6).contains(&hashes) && line[hashes..].starts_with([' ', '\t', '\n', '\r'])
 }
 
-/// The section as a hit when its redacted text holds every term, ignoring
+/// The section as a hit when its redacted text holds the terms, ignoring
 /// case. Matching the redacted text means a search cannot confirm a value that
 /// redaction withholds.
-fn matched(file: &File, section: &Section<'_>, terms: &[String]) -> Option<Hit> {
+fn matched(file: &File, section: &Section<'_>, terms: &Terms) -> Option<Hit> {
     // Redaction only removes text, so a section whose original text lacks a
     // term is not redacted at all.
     let raw = section.text.to_lowercase();
-    if !terms.iter().all(|t| holds(&raw, t)) {
+    if terms.holding(|t| holds(&raw, t)).is_empty() {
         return None;
     }
     let text = redact(section.text);
     let lower = text.to_lowercase();
-    if !terms.iter().all(|t| holds(&lower, t)) {
+    let holding = terms.holding(|t| holds(&lower, t));
+    if holding.is_empty() {
         return None;
     }
-    let (text, cut) = excerpt(text, terms);
+    let (text, cut) = excerpt(text, &holding);
     Some(Hit {
         agent: file.agent,
         kind: file.kind,
@@ -378,8 +460,8 @@ fn holds(text: &str, term: &str) -> bool {
 }
 
 /// At most [`EXCERPT_BYTES`] of a section, from the first line holding the
-/// most terms.
-fn excerpt(text: String, terms: &[String]) -> (String, Vec<Cut>) {
+/// most of the terms by which it matches.
+fn excerpt(text: String, terms: &[&str]) -> (String, Vec<Cut>) {
     if text.len() <= EXCERPT_BYTES {
         return (text, Vec::new());
     }

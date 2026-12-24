@@ -1,11 +1,7 @@
 use serde_json::json;
 use sessidx::adapters::{CLAUDE, CODEX, PI};
 use sessidx::discovery::RootKind;
-use sessidx::{
-    discovery::Root,
-    query::{self, Filters},
-    store::Store,
-};
+use sessidx::{discovery::Root, query::Filters, store::Store};
 use std::{fs, path::Path};
 
 fn lines(records: &[serde_json::Value]) -> String {
@@ -271,7 +267,7 @@ fn a_session_id_shared_by_transcripts_is_refused_with_their_paths() {
             path: claude,
         }],
     );
-    let error = query::show(&store.db, "a3", 0, 20, None)
+    let error = crate::common::records(&store.db, "a3", 0)
         .unwrap_err()
         .to_string();
     assert!(error.contains("names 2 transcripts"), "{error}");
@@ -282,9 +278,9 @@ fn a_session_id_shared_by_transcripts_is_refused_with_their_paths() {
     assert!(filters.sql(&store.db).is_err());
     for path in &paths {
         assert!(error.contains(path.as_str()), "{error}");
-        let (shown, _) = query::show(&store.db, path, 0, 20, None).unwrap();
+        let (shown, _) = crate::common::records(&store.db, path, 0).unwrap();
         assert_eq!(shown.len(), 1);
-        assert_eq!(&shown[0].path, path);
+        assert_eq!(shown[0].reference, format!("{path}:1"));
     }
 }
 

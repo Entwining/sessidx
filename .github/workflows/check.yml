@@ -117,6 +117,6 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
           test "$("$RUNNER_TEMP/package/bin/sessidx" --version)" = "sessidx $version"
           test -s "$RUNNER_TEMP/package/LICENSE-THIRD-PARTY.md"
-          cmp skills/sessidx/SKILL.md "$RUNNER_TEMP/package/share/sessidx/skills/sessidx/SKILL.md"
+          diff -r skills/sessidx "$RUNNER_TEMP/package/share/sessidx/skills/sessidx"
       - name: Test
         run: cargo test --locked
