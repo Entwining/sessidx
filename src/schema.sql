@@ -118,11 +118,22 @@ CREATE INDEX IF NOT EXISTS events_call ON event_rows(call_id) WHERE call_id IS N
 -- Tool calls join forward to their results via call_event_id as results join back by rowid.
 -- Rule: docs/formats.md `call_pairing`.
 CREATE INDEX IF NOT EXISTS events_call_event ON event_rows(call_event_id) WHERE call_event_id IS NOT NULL;
+-- A text of more than 8 KiB, once however many events have it. `digest`, the first 8 bytes of
+-- its SHA-256, only finds the rows to compare with. Rule: docs/formats.md `long_texts`.
+CREATE TABLE IF NOT EXISTS long_texts (
+ id INTEGER PRIMARY KEY, digest BLOB NOT NULL CHECK(length(digest)=8), text TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS long_texts_digest ON long_texts(digest);
+-- `long_id` stands before `text` so that a deletion reads it without the text.
 CREATE TABLE IF NOT EXISTS event_texts (
  event_id INTEGER PRIMARY KEY REFERENCES event_rows(id) ON DELETE CASCADE,
- text TEXT NOT NULL, truncated INTEGER NOT NULL
+ long_id INTEGER REFERENCES long_texts(id), truncated INTEGER NOT NULL,
+ text TEXT CHECK((text IS NULL)=(long_id IS NOT NULL))
 ) STRICT;
--- Message/input text already lives in event_texts; FTS retains tokens and positions only, and
+CREATE INDEX IF NOT EXISTS event_texts_long ON event_texts(long_id) WHERE long_id IS NOT NULL;
+CREATE TRIGGER IF NOT EXISTS event_texts_delete AFTER DELETE ON event_texts WHEN old.long_id IS NOT NULL
+ BEGIN DELETE FROM long_texts WHERE id=old.long_id AND NOT EXISTS(SELECT 1 FROM event_texts WHERE long_id=old.long_id); END;
+-- Message/input text already lives in the tables above; FTS retains tokens and positions only, and
 -- none of the text an agent's program injected. Rule: docs/formats.md `search_injected_text`.
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(text, content='', contentless_delete=1, tokenize='unicode61');
 CREATE TRIGGER IF NOT EXISTS events_delete AFTER DELETE ON event_rows BEGIN DELETE FROM fts WHERE rowid=old.id; END;
@@ -240,11 +251,17 @@ CREATE VIEW IF NOT EXISTS sessions AS
  sessions_row.id AS transcript_id,sessions_row.path,sessions_row.cwd,sessions_row.started_at,sessions_row.min_ts,sessions_row.max_ts,
  (SELECT sessions_file.pack_id IS NOT NULL FROM files sessions_file WHERE sessions_file.id=sessions_row.file_id) AS archived
  FROM transcripts sessions_row;
+-- The text of each event that has one, wherever it is stored. The cast gives the expression
+-- the type of the columns it reads.
+CREATE VIEW IF NOT EXISTS events_text_base AS
+ SELECT events_text.event_id,events_text.truncated,
+ CAST(coalesce(events_text.text,(SELECT events_long_text.text FROM long_texts events_long_text WHERE events_long_text.id=events_text.long_id)) AS TEXT) AS text
+ FROM event_texts events_text;
 CREATE VIEW IF NOT EXISTS events_base AS
  SELECT events_row.id,events_row.transcript_id,events_row.line_no,events_row.ordinal,events_row.ts,events_row.model,
  events_row.role,events_row.synthetic,events_row.kind,events_row.tool,events_row.ok,events_row.ok_source,
  events_row.exit_code,events_row.call_event_id,
- (SELECT events_text.text FROM event_texts events_text WHERE events_text.event_id=events_row.id) AS text,
+ (SELECT events_text.text FROM events_text_base events_text WHERE events_text.event_id=events_row.id) AS text,
  coalesce((SELECT events_text.truncated FROM event_texts events_text WHERE events_text.event_id=events_row.id),0) AS text_truncated,
  events_row.canonical
  FROM event_rows events_row;

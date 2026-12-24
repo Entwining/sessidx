@@ -307,7 +307,21 @@ fn events_read_bodies_only_when_a_query_names_them() {
         "SELECT kind,count(*) FROM events GROUP BY 1",
         "SELECT agent,model,count(*) FROM events WHERE kind='tool_call' GROUP BY 1,2",
     ] {
-        assert!(!plan(sql).contains("events_text"), "{sql}");
+        assert!(!plan(sql).contains("_text"), "{sql}");
     }
-    assert!(plan("SELECT text FROM events").contains("events_text"));
+    let text = plan("SELECT text FROM events");
+    for source in ["events_text", "events_long_text"] {
+        let step = format!("SEARCH {source} USING INTEGER PRIMARY KEY");
+        assert!(text.contains(&step), "{text}");
+    }
+    // What an insertion asks before it adds a long text.
+    let held = plan("SELECT id FROM long_texts WHERE digest=x'00' AND text=''");
+    let step = "SEARCH long_texts USING INDEX long_texts_digest (digest=?)";
+    assert!(held.contains(step), "{held}");
+    // What a deletion asks before it removes a long text.
+    let shared = plan("SELECT 1 FROM event_texts WHERE long_id=1");
+    assert!(shared.contains("INDEX event_texts_long"), "{shared}");
+    let declared = "SELECT type FROM pragma_table_info('events') WHERE name='text'";
+    let declared: String = store.db.query_row(declared, [], |r| r.get(0)).unwrap();
+    assert_eq!(declared, "TEXT");
 }

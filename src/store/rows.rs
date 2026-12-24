@@ -1,16 +1,20 @@
 use crate::{
     adapters::Adapter,
     model::{Denial, Item, Outcome, Pass, Route, Usage, name},
-    normalize::{Digest, output_prefix, stored_time},
+    normalize::{Digest, output_prefix, sha256, stored_time},
     query::Role,
     redaction::{Label, Redacted, spaced_cjk},
     shell::Site,
 };
 use anyhow::Result;
 use jiff::Timestamp;
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// A text of more bytes is stored once for all events that have it. Rule:
+/// docs/formats.md `long_texts`.
+const LONG_TEXT: usize = 8 * 1024;
 
 /// Where a record stands in its decoded log, and the digest of what was read
 /// of it. Rule: docs/formats.md `record_rows`.
@@ -243,8 +247,18 @@ impl<'t> Record<'t> {
         // empty document.
         let text = event.text.as_deref().unwrap_or_default();
         if !text.is_empty() || event.truncated {
-            tx.prepare_cached("INSERT INTO event_texts(event_id,text,truncated) VALUES (?,?,?)")?
-                .execute(params![id, text, event.truncated])?;
+            let long = (text.len() > LONG_TEXT)
+                .then(|| self.long_text(text))
+                .transpose()?;
+            tx.prepare_cached(
+                "INSERT INTO event_texts(event_id,long_id,truncated,text) VALUES (?,?,?,?)",
+            )?
+            .execute(params![
+                id,
+                long,
+                event.truncated,
+                long.is_none().then_some(text)
+            ])?;
         }
         // Rule: docs/formats.md `search_injected_text`.
         if !text.is_empty() && !event.synthetic {
@@ -252,6 +266,23 @@ impl<'t> Record<'t> {
                 .execute(params![id, spaced_cjk(text)])?;
         }
         Ok(id)
+    }
+
+    /// Returns the row of `long_texts` that holds `text`, adding it if none does.
+    fn long_text(&self, text: &str) -> Result<i64> {
+        let digest: [u8; 8] = sha256(text.as_bytes());
+        let held = self
+            .tx
+            .prepare_cached("SELECT id FROM long_texts WHERE digest=? AND text=?")?
+            .query_row(params![digest, text], |r| r.get(0))
+            .optional()?;
+        if let Some(id) = held {
+            return Ok(id);
+        }
+        self.tx
+            .prepare_cached("INSERT INTO long_texts(digest,text) VALUES (?,?)")?
+            .execute(params![digest, text])?;
+        Ok(self.tx.last_insert_rowid())
     }
 
     fn insert_request(

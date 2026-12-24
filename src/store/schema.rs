@@ -1,7 +1,15 @@
 use super::{SCHEMA_VERSION, Store, WriterLock, derived::create_work_tables, packs::Listing};
-use anyhow::Result;
-use rusqlite::Connection;
-use std::{collections::BTreeMap, path::Path};
+use anyhow::{Context, Result};
+use rusqlite::{Connection, ErrorCode};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+/// Bytes in a page of an index this binary creates. Rule: docs/formats.md
+/// `page_size`.
+const PAGE_SIZE: i64 = 16_384;
 
 pub(super) struct Reconciled {
     /// Indexes still differ because this budgeted refresh could not build them.
@@ -14,13 +22,18 @@ impl Store {
     /// Begins the read transaction a query answers from. `BEGIN` alone takes
     /// no snapshot, so it reads the version: called while the writer lock is
     /// held, nothing can change the index between the refresh and the answer.
-    /// Rule: docs/formats.md `query_snapshot`.
+    /// Without the lock, another Sessidx can have changed the version since
+    /// this one opened the index. Rule: docs/formats.md `query_snapshot`.
     ///
     /// A query that lost the writer lock can read a compatible index whose
     /// views predate this binary. Supply current definitions only for this
     /// read transaction. Rule: docs/formats.md `busy_views`.
     pub(super) fn begin_snapshot(&self, refresh: &super::Refresh) -> Result<()> {
-        self.db.execute_batch("BEGIN; PRAGMA user_version;")?;
+        self.db.execute_batch("BEGIN;")?;
+        anyhow::ensure!(
+            schema_version(&self.db, &self.path, false)? != 0,
+            "another command is still creating this index; run this one again"
+        );
         if refresh.writer_busy {
             let have = definitions(&self.db, "view")?;
             for (name, sql) in definitions(&expected_schema()?, "view")? {
@@ -71,29 +84,30 @@ impl Store {
     }
 
     /// A reset has the new index know the packs that `packs` says the old one
-    /// had read.
+    /// had read. Without a budget, an index that holds no file yet gets its
+    /// page size.
     pub(super) fn initialize(
         &mut self,
         _lock: &WriterLock,
         reset: bool,
         packs: Option<&Listing>,
+        budgeted: bool,
     ) -> Result<()> {
-        // Checkpointing every 10,000 pages instead of SQLite's default 1,000
-        // built the maintainer's logs 7-13% faster, with the WAL peaking near
-        // 100 MiB instead of 80 MiB.
-        self.db.execute_batch(
-            "PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8192; PRAGMA wal_autocheckpoint=10000;",
-        )?;
+        self.db
+            .execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;")?;
         let version = schema_version(&self.db, &self.path, reset)?;
         if version == 0 {
-            self.db.execute_batch("PRAGMA journal_mode=WAL;")?;
+            self.db.execute_batch(&format!(
+                "PRAGMA page_size={PAGE_SIZE}; PRAGMA journal_mode=WAL;"
+            ))?;
             // All of it or nothing, so that a database with objects and
             // without our `files` table is never one of ours.
             let tx = self.db.transaction()?;
             tx.execute_batch(include_str!("../schema.sql"))?;
             tx.commit()?;
         }
-        if reset && version != 0 {
+        let emptied = reset && version != 0;
+        if emptied {
             // With foreign keys on, each DROP TABLE first deletes its rows,
             // firing triggers on tables that may already be gone.
             self.db.execute_batch("PRAGMA foreign_keys=OFF;")?;
@@ -115,10 +129,70 @@ impl Store {
             }
             tx.commit()?;
             self.db.execute_batch("PRAGMA foreign_keys=ON;")?;
-            self.db.execute_batch("VACUUM;")?;
         }
+        self.lay_out(emptied, budgeted).context(
+            "the index file is not ready; resolve the cause, then run `sessidx index`, which goes on from here",
+        )?;
+        // After any change of the page size, for which SQLite would keep the
+        // number of pages it had worked out for the old one.
+        self.db.execute_batch("PRAGMA cache_size=-8192;")?;
+        // Checkpointing every 40 MB instead of SQLite's default 1,000 pages, then
+        // of 4 KiB, built the maintainer's logs 7-13% faster, with the WAL peaking
+        // near 100 MiB instead of 80 MiB.
+        self.db.pragma_update(
+            None,
+            "wal_autocheckpoint",
+            40_960_000 / page_size(&self.db)?,
+        )?;
         create_work_tables(&self.db)
     }
+
+    /// Gives the file its page size and WAL mode, and compacts it if a reset
+    /// `emptied` it. What is left to do shows in the file, so a later refresh
+    /// goes on after a stop. Rule: docs/formats.md `page_size`.
+    fn lay_out(&self, emptied: bool, budgeted: bool) -> Result<()> {
+        let resize = !budgeted
+            && page_size(&self.db)? != PAGE_SIZE
+            && self
+                .db
+                .query_row("SELECT NOT EXISTS(SELECT 1 FROM files)", [], |r| r.get(0))?;
+        let resized = resize && self.resize_pages()?;
+        // Read to its end, where the change commits. SQLite keeps another mode
+        // without an error only where the file system has no shared memory.
+        self.db
+            .prepare("PRAGMA journal_mode=WAL")?
+            .query_map([], |_| Ok(()))?
+            .collect::<rusqlite::Result<()>>()?;
+        if emptied && !resized {
+            self.db.execute_batch("VACUUM;")?;
+        }
+        Ok(())
+    }
+
+    /// Compacts an empty index into pages of [`PAGE_SIZE`], or returns false
+    /// when another connection stays open for two seconds: SQLite changes the
+    /// size only outside WAL mode, which it leaves only for the last connection,
+    /// without waiting for the others. Rule: docs/formats.md `page_size`.
+    fn resize_pages(&self) -> Result<bool> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let resized = self.db.execute_batch(&format!(
+                "PRAGMA journal_mode=DELETE; PRAGMA page_size={PAGE_SIZE}; VACUUM;"
+            ));
+            match resized {
+                Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {}
+                done => return Ok(done.map(|()| true)?),
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn page_size(db: &Connection) -> Result<i64> {
+    Ok(db.query_row("PRAGMA page_size", [], |r| r.get(0))?)
 }
 
 /// The database's schema version: 0 for a new one, this binary's, or when

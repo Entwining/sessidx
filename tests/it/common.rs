@@ -373,7 +373,8 @@ pub fn snapshot(store: &Store) -> Vec<String> {
         ("path,agent,session_id,parent_session_id,session_kind,cwd,started_at,min_ts,max_ts,parse_errors".into(), "transcripts".into()),
         ("t.path,x.line_no,x.ts_ms,x.byte_off,x.byte_len,hex(x.digest)".into(), of_record("records")),
         ("t.path,e.line_no,e.ordinal,e.ts,e.role,e.synthetic,e.kind,e.model,e.tool,hex(e.native_id),hex(e.call_id),e.ok,e.ok_source,e.exit_code,e.canonical,(SELECT json_array(ct.path,c.line_no,c.ordinal) FROM event_rows c JOIN transcripts ct ON ct.id=c.transcript_id WHERE c.id=e.call_event_id)".into(), EVENT.into()),
-        ("t.path,e.line_no,e.ordinal,x.text,x.truncated".into(), of_event("event_texts")),
+        ("t.path,e.line_no,e.ordinal,x.text,x.truncated".into(), of_event("events_text_base")),
+        ("x.text".into(), "long_texts x".into()),
         ("t.path,e.line_no,e.ordinal,x.term,x.\"offset\"".into(), format!("temp.words x JOIN {EVENT} WHERE e.id=x.doc")),
         ("t.path,e.line_no,e.ordinal,x.site,x.program,x.argv_json,x.parsed".into(), of_event("command_rows")),
         ("t.path,e.line_no,e.ordinal,x.source,x.class,x.producer,x.reason_id".into(), of_event("denial_rows")),
@@ -476,7 +477,7 @@ pub fn denials(items: &[Item]) -> impl Iterator<Item = &Denial> {
 /// The indexed text of a search hit's event, of which the hit shows an excerpt.
 pub fn stored(db: &rusqlite::Connection, hit: &query::Hit) -> String {
     db.query_row(
-        "SELECT text FROM event_texts WHERE event_id=?",
+        "SELECT text FROM events_text_base WHERE event_id=?",
         [hit.event_id],
         |r| r.get(0),
     )
