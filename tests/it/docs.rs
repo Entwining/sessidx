@@ -120,8 +120,16 @@ fn formats_rows_name_existing_fixtures_and_tests() {
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|x| x == "rs"))
         .map(|p| p.strip_prefix(root).unwrap().to_string_lossy().into_owned())
-        // The rules of a module that only a connection of its own can test.
-        .chain(["src/clone/tests.rs".to_owned()])
+        // Rules that only code inside their module can test.
+        .chain(
+            [
+                "src/clone/tests.rs",
+                "src/archive/tests.rs",
+                "src/archive/container/tests.rs",
+                "src/archive/opaque/tests.rs",
+            ]
+            .map(str::to_owned),
+        )
         .collect();
     for name in &tests {
         assert!(

@@ -12,12 +12,13 @@ This is the contract that callers, including the bundled agent skill, rely on: w
 | `memory 'TERMS'` | Find what Claude Code and Codex keep in their memory files now |
 | `doctor` | Report every source, parse errors, and the unknown part of each counted population |
 | `index --full` | Rebuild the index from the raw logs on purpose |
+| `archive pack` | Copy session logs idle for 90 days into compressed packs |
 
 ## Output and exit codes
 
-Every command emits JSON Lines on stdout, except help/version text, the help that `sessidx` with no arguments prints, which exits 2, and the skill that `skill show` prints. Data records carry `type`: `session` for search (with `hits`), `hit` for grep, `record` for show (`message` with `--messages`), `count`, `row` for SQL (columns inside `data`, preserving a column named `type`), `memory`, `index`, `doctor`, or `link` for skill install. Select data before using `jq` and pass the `begin` and `end` records through, for example `jq -c 'if .type == "record" then .record.message else . end'`.
+Every command emits JSON Lines on stdout, except help/version text, the help that `sessidx` with no arguments prints, which exits 2, and the skill that `skill show` prints. Data records carry `type`: `session` for search (with `hits`), `hit` for grep, `record` for show (`message` with `--messages`), `count`, `row` for SQL (columns inside `data`, preserving a column named `type`), `memory`, `index`, `doctor`, `pack` for `archive`, or `link` for skill install. Select data before using `jq` and pass the `begin` and `end` records through, for example `jq -c 'if .type == "record" then .record.message else . end'`.
 
-One final `end` record contains `complete`, `stale`, `next`, `searched`, `unavailable_ranges`, and refresh coverage in `refresh`. A result limit, the page size, a deadline, an unavailable range, or a stale refresh makes `complete=false`; parse errors and deferred tails are reported in `refresh` without changing it. `stale` is `false` when the command's refresh reached every source before it answered, `true` when it did not, and `null` in an error's `end` and in those of `memory` and `skill install`, which run no refresh; none has `refresh`.
+One final `end` record contains `complete`, `stale`, `next`, `searched`, `unavailable_ranges`, and refresh coverage in `refresh`. A result limit, the page size, a deadline, an unavailable range, or a stale refresh makes `complete=false`; parse errors and deferred tails are reported in `refresh` without changing it. `stale` is `false` when the command's refresh reached every source before it answered, `true` when it did not, and `null` in an error's `end` and in those of `memory`, `archive`, and `skill install`, which run no refresh; none has `refresh`.
 
 A `search`, `memory`, `grep`, or `show` page starts with `begin` and finishes with `end`. Both carry the same top-level `complete`, `stale`, and `returned`. The last equals `end.searched.returned` and counts data records on this page before any filtering by the caller. For `grep` and `show` both carry `more`, true when `end.next` is non-null. Only `end` carries the cursor. For `search` and `memory` both carry `matched_sessions` or `matched_sections`, respectively, and any `ended_by` in place of `more`. An error has no `begin`.
 
@@ -32,6 +33,7 @@ The data lines of a `search`, `grep`, or `show` page total at most 24 KiB, so th
 - `memory_sections` (`memory`): Markdown sections read; `searched.bytes` and `searched.files` are the bytes and files read.
 - `source_records` (`index`).
 - `diagnostic` (`doctor`), which counts none.
+- `archive_members` (`archive`): the files in the packs written or verified, or the files restored; `searched.bytes` is their decoded size and `searched.returned` the number of packs.
 - `skill_paths` (`skill install`): the two skill paths linked, even when they are one link.
 
 `refresh` reports:
@@ -186,6 +188,24 @@ Each file is split before every Markdown heading outside a code fence, and a sec
 ### doctor
 
 `doctor` names each count after the rows it counts, next to the population it belongs to: `files` and `incomplete_files`, `records` and `parse_errors` (records that did not parse, and compressed content that did not decode), `sessions` and `sessions_with_unknown_kind`, `events` and `canonical_events`, `tool_events` and `tool_events_without_model` (stored tool calls and results, inherited copies included; `count --by model` reports the canonical ones without a model as `unknown`), `shell_calls` and `shell_calls_unparsed`, and `denials` and `denials_with_unknown_reason`. A session count is not a human-conversation denominator.
+
+### archive
+
+`archive` keeps copies of old session logs, **unredacted**, in `~/.local/share/sessidx/archive/` (`--archive PATH` selects another directory). It never changes or removes an original, and no other command reads the archive: a session whose original is deleted can be restored, not searched. It covers Claude Code, Codex, and Pi.
+
+A session is archived whole, with its subagents' transcripts and the files beside them such as `tool-results`, once the newest of its files was last written 90 days ago. A Claude Code project's `memory` directory is not session history and stays out. A `.jsonl.zst` rollout of Codex is stored decoded, under its `.jsonl` name.
+
+A transcript in a pack is **not a byte-for-byte copy**: the encrypted or signed reasoning that a model's vendor sends with a reply, and that only its API reads, is replaced by an empty string. These are `signature` of a `thinking` block (Claude Code), `encrypted_content` of a `reasoning` item, also inside a `compacted` record (Codex), and `thinkingSignature` of a `thinking` block (Pi, whose readable part stands in `thinking` too). Every other byte is the original's, so a record keeps its line number, and readable reasoning, other encrypted values, and the files beside a transcript are kept. An agent cannot continue a restored session as it is, since the vendor gets its reasoning back empty.
+
+- `archive pack` writes the files that the archive does not hold yet, or that changed since, as one new pack, such as `2026-12-001.tar.zst`, named by the month in UTC and a number. A pack gets that name only after it was read back and every file found to be its original with only those values emptied, so a run that is cut off leaves none. A file that changed since it was archived is archived again whole, and the earlier copy stays. Only one `archive pack` runs at a time. Its `pack` record states `pack`, `sessions`, `members` (files), `bytes` (decoded, as stored), `pack_bytes`, and `emptied`, the `values` left out and the `bytes` they had, absent where there were none; a run with nothing to add writes none and exits 0. Its `end` adds:
+  - `recent_sessions`: sessions not old enough.
+  - `archived_files`: files of older sessions that the archive already holds.
+  - `left`: what kept an old enough session out, a file or directory that could not be read or that changed meanwhile, as `{"path":...,"reason":...}`. It makes `complete` false and the exit code 2, and the next run tries again. The whole session stays out, except that a Codex or Pi transcript whose first record cannot be read is left alone, since nothing says which session it belongs to. A link to files of another session below the same root keeps nothing out: they are archived with that session, and the manifest notes the link.
+  - `not_covered`: the other agents whose directory exists here.
+- `archive verify` reads every pack whole and compares it with its manifest, which needs no original. A damaged pack has `error` in its record and makes the exit code 2.
+- `archive restore TARGET --to DIR` writes the files of one session or pack below `DIR`, which must be empty or not exist and must not be inside an agent's session directory. `TARGET` is the ID of a main session, the original path of any file of a session, or a pack's file name. A session gets the latest copy of each file. A damaged pack stops the restoring of sessions, since it may hold a later copy; whole packs can still be restored by name. Where values were left out, the `pack` record has `emptied`, and a `notice` that says what this means.
+
+A pack is a pax `tar` in zstd frames, so `zstd -dc PACK | tar -x` restores it without Sessidx, and `zstd -dc PACK | tar -t` lists it. Files are named by agent, the root's last directory, and the path below it, such as `codex/sessions/2026/09/01/rollout-….jsonl`. The last one, `sessidx-manifest.json`, states the directory each root was, the name of the `rules` by which values were left out, `reasoning-1` for those above, and each file's `path`, main `session`, whether it is a `transcript`, `offset` in the decoded pack, `length` and `sha256` as stored, and `modified` time. `links` names, for each link between two sessions, its path and the path of what it led to. Where values were left out, `emptied` has their number (`values`), their `bytes`, and the `length` and `sha256` of the `original`, decoded; without it the stored bytes are the original's.
 
 ### skill
 
