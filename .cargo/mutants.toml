@@ -67,6 +67,7 @@ exclude_re = [
   'src/query/grep\.rs:\d+:\d+: replace \* with (\+|/)$',
   'src/query/grep\.rs:\d+:\d+: replace SelectedFile::is_compressed -> bool with (true|false)',
   'src/query/grep\.rs:\d+:\d+: delete ! in SelectedFile::is_compressed',
+  'src/query/grep\.rs:\d+:\d+: replace && with \|\| in SelectedFile::is_compressed',
   # Treating a database as compressed stats each transcript's nonexistent
   # path and serializes its chunks. Its records still come from the clone.
   'src/query/grep\.rs:\d+:\d+: delete match arm Some\(crate::adapters::Find::Database\(_\)\) in SelectedFile::is_compressed',
@@ -125,6 +126,12 @@ exclude_re = [
   # A page that starts at a neighbor before the named record starts at the
   # neighbor's first text, and from there on is all of the named record.
   'src/query/show\.rs:\d+:\d+: replace match guard place\.line == line with true in Page<._>::record$',
+  # A comparison that goes on, writes the places that a record has, or reads the
+  # log again, where nothing asks for it: more work, the same rows.
+  'src/store/files\.rs:\d+:\d+: replace > with >= in Known::start',
+  # A damaged frame that a comparison met just before its time ran out: the
+  # answer is stale either way, and the next refresh names the pack.
+  'src/store/files\.rs:\d+:\d+: replace match guard indexed\.is_err\(\) with true in Store::index_member',
   # Only how many frames are compressed at once changes, never above four: the
   # same pack at another speed.
   'src/archive/container\.rs:\d+:\d+: replace threads -> usize with 1',
@@ -137,6 +144,8 @@ exclude_re = [
   'replace read_record -> io::Result<\(u64, bool\)> with Ok\(\([01], true\)\)',
   'src/archive/container\.rs:\d+:\d+: replace <impl Read for Hashing<R>>::read -> io::Result<usize> with Ok\(1\)',
   'src/archive/opaque\.rs:\d+:\d+: replace <impl Read for Emptying<R>>::read -> io::Result<usize> with Ok\(1\)',
+  "src/store/files\\.rs:\\d+:\\d+: replace <impl Read for MemberBytes<'_>>::read -> io::Result<usize> with Ok\\(1\\)",
+  "src/store/files\\.rs:\\d+:\\d+: replace \\+= with \\*= in <impl Read for MemberBytes<'_>>::read",
   # So does a query whose rest never becomes empty.
   'src/query/terms\.rs:\d+:\d+: replace (quoted|word) -> .* with .*"xyzzy"\)+$',
   # So does a pack written again and again with the session that changed.

@@ -22,7 +22,7 @@ One JSON object per row, with the columns as its keys, between two status lines:
 
 | Relation | One row is | Columns of its own |
 | --- | --- | --- |
-| `sessions` | a transcript: a session as stored in one file | `agent`, `session_id`, `parent_session_id`, `session_kind`, `transcript_id`, `path`, `cwd`, `started_at`, `min_ts`, `max_ts` |
+| `sessions` | a transcript: a session as stored in one file | `agent`, `session_id`, `parent_session_id`, `session_kind`, `transcript_id`, `path`, `cwd`, `started_at`, `min_ts`, `max_ts`, `archived` |
 | `events` | a message, a tool call or a tool result | `id`, `ordinal`, `role`, `synthetic`, `kind`, `tool`, `ok`, `ok_source`, `exit_code`, `call_event_id`, `text`, `text_truncated`, `canonical` |
 | `commands` | a command in a shell call, by its syntax | `event_id`, `site`, `program`, `argv_json`, `ok`, `canonical` |
 | `denials` | a tool result that says the call was denied | `event_id`, `call_event_id`, `source`, `class`, `producer`, `reason_id`, `ok`, `canonical` |
@@ -37,6 +37,7 @@ All but `sessions` and `typed_commands` also have `agent`, `session_id`, `sessio
 ## What the columns mean
 
 - One session ID can name several transcripts: join by `transcript_id`, and count conversations with `count(DISTINCT session_id)`; a reference is then `path || ':' || line_no`.
+- `archived = 1` means that the file at `path` is gone and only `sessidx show` and `sessidx grep` read the log.
 - `cwd` is where the session started. `max_ts` is its latest indexed record, not proof that it ended.
 - `kind` is `message`, `tool_call`, `tool_result`, `communication` (a message from another agent, with `role = 'unknown'`), `server_tool_call`, `server_tool_result` or `tool_output`.
 - What a person may have typed is `kind = 'message' AND role = 'user' AND synthetic = 0 AND session_kind = 'main'`; a program that drives the agent, such as `claude -p`, writes the same. `synthetic = 1` is text that the agent's own program put into the user's role. Pi and `agy` mark none.

@@ -20,7 +20,8 @@ use std::{
 };
 use walkdir::{DirEntry, WalkDir};
 
-const AGENTS: [&Adapter; 3] = [&CLAUDE, &CODEX, &PI];
+/// The agents whose logs are archived.
+pub const AGENTS: [&Adapter; 3] = [&CLAUDE, &CODEX, &PI];
 
 #[derive(Clone, Debug)]
 pub struct Original {

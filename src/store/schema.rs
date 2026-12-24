@@ -1,4 +1,4 @@
-use super::{SCHEMA_VERSION, Store, WriterLock, derived::create_work_tables};
+use super::{SCHEMA_VERSION, Store, WriterLock, derived::create_work_tables, packs::Listing};
 use anyhow::Result;
 use rusqlite::Connection;
 use std::{collections::BTreeMap, path::Path};
@@ -70,7 +70,14 @@ impl Store {
         })
     }
 
-    pub(super) fn initialize(&mut self, _lock: &WriterLock, reset: bool) -> Result<()> {
+    /// A reset has the new index know the packs that `packs` says the old one
+    /// had read.
+    pub(super) fn initialize(
+        &mut self,
+        _lock: &WriterLock,
+        reset: bool,
+        packs: Option<&Listing>,
+    ) -> Result<()> {
         // Checkpointing every 10,000 pages instead of SQLite's default 1,000
         // built the maintainer's logs 7-13% faster, with the WAL peaking near
         // 100 MiB instead of 80 MiB.
@@ -103,6 +110,9 @@ impl Store {
                 tx.execute_batch(&format!("DROP {kind} IF EXISTS \"{name}\";"))?;
             }
             tx.execute_batch(include_str!("../schema.sql"))?;
+            if let Some(packs) = packs {
+                packs.keep(&tx)?;
+            }
             tx.commit()?;
             self.db.execute_batch("PRAGMA foreign_keys=ON;")?;
             self.db.execute_batch("VACUUM;")?;

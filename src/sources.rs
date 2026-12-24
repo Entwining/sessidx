@@ -3,7 +3,9 @@
 
 use crate::{
     adapters::{ADAPTERS, Adapter},
+    archive::AGENTS,
     discovery::{Presence, Root, RootKind},
+    output::quoted,
 };
 use anyhow::Result;
 use rusqlite::Connection;
@@ -42,6 +44,97 @@ pub struct Observed {
     pub held: bool,
     /// What its listing says all of the newest sessions lack.
     pub sign: Option<&'static str>,
+}
+
+/// What a refresh saw of the archive.
+#[derive(Clone, Debug)]
+pub struct Archive {
+    pub path: PathBuf,
+    /// It was named with `--archive`.
+    pub given: bool,
+    pub presence: Presence,
+    /// The index has read packs of it.
+    pub held: bool,
+}
+
+const ARCHIVE: &str = "archive";
+
+impl Archive {
+    /// What is wrong with it, if anything is that an answer to `asked` could
+    /// rest on: `files` are those that could not be read. Rule:
+    /// docs/formats.md `pack_trouble`.
+    pub fn trouble(&self, files: &[(PathBuf, Status, String)], asked: &Asked) -> Option<Trouble> {
+        if !AGENTS.iter().any(|a| asked.about(RootKind::Agent(a))) {
+            return None;
+        }
+        const KEPT: &str = "sessions that only it holds are searched as last read, and their records cannot be printed";
+        let path = self.path.display();
+        let (status, reason) = match &self.presence {
+            Presence::Unchecked(error) => (
+                Status::Unreadable,
+                format!(
+                    "cannot read {error}, so sessions that only a pack holds may be missing; make it readable and run this again"
+                ),
+            ),
+            Presence::Missing if self.held => (
+                Status::Missing,
+                format!(
+                    "{path} is gone: {KEPT}; restore or mount it, or name the directory that has the packs now with --archive. If they were removed for good, `index --full` with --archive and a directory of those that remain drops them"
+                ),
+            ),
+            Presence::Missing if self.given => (
+                Status::Missing,
+                format!(
+                    "nothing is at {path}, given as --archive; correct the path or leave --archive out"
+                ),
+            ),
+            Presence::Missing => return None,
+            Presence::Present => {
+                let mut under: Vec<_> =
+                    (files.iter().filter(|(f, ..)| f.starts_with(&self.path))).collect();
+                under.sort_by_key(|(f, ..)| f);
+                let (pack, status, error) = under.first()?;
+                let pack = match under.len() {
+                    1 => pack.display().to_string(),
+                    n => format!("{n} packs, the first {}", pack.display()),
+                };
+                match status {
+                    Status::Missing => (
+                        Status::Missing,
+                        format!(
+                            "gone from the archive: {pack} ({error}); {KEPT}; put back what is gone. If it was removed for good, `index --full` with --archive {} drops what nothing else holds",
+                            quoted(&path.to_string())
+                        ),
+                    ),
+                    // It says what to do.
+                    Status::Unsupported => {
+                        (Status::Unreadable, format!("cannot read {pack}: {error}"))
+                    }
+                    _ => (
+                        Status::Unreadable,
+                        format!(
+                            "cannot read {pack}: {error}, so sessions that only a pack holds may be missing; make it readable or, if `{}` calls it damaged, put a sound copy in its place",
+                            self.verify()
+                        ),
+                    ),
+                }
+            }
+        };
+        Some(Trouble {
+            source: ARCHIVE,
+            path: path.to_string(),
+            status,
+            reason,
+        })
+    }
+}
+
+impl Archive {
+    /// The command that says which packs are damaged.
+    fn verify(&self) -> String {
+        let path = self.path.to_string_lossy();
+        format!("sessidx archive verify --archive {}", quoted(&path))
+    }
 }
 
 /// What a command asked, which decides the sources its answer names.
@@ -194,7 +287,7 @@ pub fn troubles(
                 path: first.root.path.display().to_string(),
                 status: Status::Missing,
                 reason: format!(
-                    "nothing is at {}, where {} keeps its history by default, so none was searched. If it is kept elsewhere, pass --root {}=DIR for each of its directories, which replaces every default root",
+                    "nothing is at {}, where {} keeps its history by default, so no log was read there. If it is kept elsewhere, pass --root {}=DIR for each of its directories, which replaces every default root",
                     paths.join(" or "),
                     agent.product,
                     agent.name
@@ -328,18 +421,41 @@ pub fn report(
     observed: &[Observed],
     files: &[(PathBuf, Status, String)],
     changed: &[Trouble],
+    archive: Option<&Archive>,
     given: bool,
 ) -> Result<Vec<SourceReport>> {
     let indexed: Vec<(PathBuf, i64, Option<String>)> = db
         .prepare(
             "SELECT f.path,count(t.id),
                     coalesce(max(t.max_ts),(SELECT max(day) FROM typed_rows r WHERE r.file_id=f.id))
-             FROM files f LEFT JOIN transcripts t ON t.file_id=f.id GROUP BY f.id",
+             FROM files f LEFT JOIN transcripts t ON t.file_id=f.id WHERE f.pack_id IS NULL GROUP BY f.id",
         )?
         .query_map([], |r| {
             Ok((PathBuf::from(r.get::<_, String>(0)?), r.get(1)?, r.get(2)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
+    let archive = archive
+        .map(|seen| -> Result<_> {
+            let trouble = seen.trouble(files, &Asked::default());
+            let (sessions, newest) = db.query_row(
+                "SELECT count(*),max(t.max_ts) FROM transcripts t JOIN files f ON f.id=t.file_id WHERE f.pack_id IS NOT NULL",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok(SourceReport {
+                source: ARCHIVE,
+                product: "packs of old logs",
+                level: None,
+                path: seen.path.display().to_string(),
+                status: status(trouble.as_ref(), &seen.presence),
+                reason: trouble.map(|t| t.reason),
+                files: db.query_row("SELECT count(*) FROM packs", [], |r| r.get(0))?,
+                sessions,
+                newest,
+                not_recorded: &[],
+            })
+        })
+        .transpose()?;
     Ok(observed
         .iter()
         .map(|seen| {
@@ -362,11 +478,7 @@ pub fn report(
                 product,
                 level,
                 path,
-                status: match (&trouble, &seen.presence) {
-                    (Some(t), _) => serde_json::json!(t.status),
-                    (None, Presence::Missing) => "not_found".into(),
-                    (None, _) => "ok".into(),
-                },
+                status: status(trouble.as_ref(), &seen.presence),
                 reason: trouble.map(|t| t.reason),
                 files: under.len() as i64,
                 sessions: under.iter().map(|(_, sessions, _)| sessions).sum(),
@@ -374,7 +486,16 @@ pub fn report(
                 not_recorded,
             }
         })
+        .chain(archive)
         .collect())
+}
+
+fn status(trouble: Option<&Trouble>, presence: &Presence) -> serde_json::Value {
+    match (trouble, presence) {
+        (Some(t), _) => serde_json::json!(t.status),
+        (None, Presence::Missing) => "not_found".into(),
+        (None, _) => "ok".into(),
+    }
 }
 
 /// What of `read`, the relations and columns an answer took, an agent that the

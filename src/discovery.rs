@@ -106,7 +106,7 @@ pub struct Discovered {
 /// search, leaves it unchecked, since it may still hold what was indexed; so
 /// does a directory below it that cannot be listed.
 /// Rule: docs/formats.md `root_unchecked`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Presence {
     Present,
     Missing,

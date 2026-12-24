@@ -9,7 +9,7 @@ use crate::{
     normalize::stored_time,
     output::{Print, Room, push_block},
     redaction::spaced_cjk,
-    store::compaction_due,
+    store::{COMPACT, compaction_due},
 };
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -297,9 +297,9 @@ pub fn search(
 /// docs/formats.md `search_deadline`.
 fn out_of_time(db: &Connection, budget: Duration) -> Result<anyhow::Error> {
     let recovery = if compaction_due(db)? {
-        "most of the index was written since it was last compacted, which slows reads that are not cached; run `sessidx index` to compact it, then search again"
+        format!("{COMPACT}, then search again")
     } else {
-        "search again, since a first read that is not cached is slower; if it exceeds the limit again, add distinctive terms"
+        "search again, since a first read that is not cached is slower; if it exceeds the limit again, add distinctive terms".to_owned()
     };
     Ok(anyhow::anyhow!(
         "search exceeded {} seconds; {recovery}",

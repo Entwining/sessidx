@@ -1,4 +1,4 @@
-use super::page::SELECTOR;
+use super::page::{SELECTOR, is_false};
 use crate::output::{counted, directory, first_chars, one_line, span};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
@@ -16,6 +16,10 @@ pub struct Head {
     pub session_kind: String,
     pub parent_session_id: Option<String>,
     pub path: String,
+    /// The agent's file is gone, and a pack holds the log. Rule:
+    /// docs/formats.md `session_archived`.
+    #[serde(skip_serializing_if = "is_false")]
+    pub archived: bool,
     pub cwd: Option<String>,
     /// The times of its first and its last record.
     pub started_at: Option<String>,
@@ -38,11 +42,14 @@ pub(super) const USER_MESSAGES: &str =
 pub(super) const ASSISTANT_MESSAGES: &str = "(SELECT coalesce(sum(events),0) FROM daily_counts WHERE transcript_id=?1 AND kind='message' AND role='assistant')";
 const AGENT_MESSAGES: &str = "(SELECT coalesce(sum(events),0) FROM daily_counts WHERE transcript_id=?1 AND kind='communication')";
 
+/// Whether a pack holds the log of the transcript `s`.
+pub(super) const ARCHIVED: &str = "(SELECT pack_id IS NOT NULL FROM files WHERE id=s.file_id)";
+
 impl Head {
     pub(super) fn read(db: &Connection, transcript: i64) -> Result<Self> {
         let mut head = db
             .prepare_cached(&format!(
-                "SELECT s.agent,s.session_id,s.session_kind,s.parent_session_id,s.path,s.cwd,s.started_at,s.max_ts,{USER_MESSAGES}+{ASSISTANT_MESSAGES}+{AGENT_MESSAGES},{SELECTOR}
+                "SELECT s.agent,s.session_id,s.session_kind,s.parent_session_id,s.path,s.cwd,s.started_at,s.max_ts,{USER_MESSAGES}+{ASSISTANT_MESSAGES}+{AGENT_MESSAGES},{SELECTOR},{ARCHIVED}
                  FROM transcripts s WHERE s.id=?1"
             ))?
             .query_row([transcript], |r| {
@@ -52,6 +59,7 @@ impl Head {
                     session_kind: r.get(2)?,
                     parent_session_id: r.get(3)?,
                     path: r.get(4)?,
+                    archived: r.get(10)?,
                     cwd: r.get::<_, Option<String>>(5)?.filter(|cwd| !cwd.is_empty()),
                     started_at: r.get(6)?,
                     max_ts: r.get(7)?,

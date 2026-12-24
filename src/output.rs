@@ -199,6 +199,9 @@ pub struct Invocation {
     options: Vec<(String, Option<String>)>,
 }
 
+/// The options that say which index a command reads and what of.
+const INDEX: [&str; 3] = ["--db", "--root", "--archive"];
+
 /// The options without a value.
 const SWITCHES: [&str; 3] = ["--json", "--full", "--raw"];
 
@@ -250,11 +253,27 @@ impl Invocation {
         self
     }
 
-    /// The same options for another command, of which it takes only `kept`.
+    /// `text`, which can say to run `sessidx index`, with the options that make
+    /// that maintain the index this command reads. Their values stay out: an
+    /// error is redacted, which can take a path for a credential. Rule:
+    /// docs/formats.md `next_command`.
+    pub fn same_index(&self, text: &str) -> String {
+        let given = |name: &&str| self.options.iter().any(|(option, _)| option == name);
+        let given: Vec<&str> = INDEX.into_iter().filter(given).collect();
+        if given.is_empty() || !text.contains("sessidx index") {
+            return text.to_owned();
+        }
+        format!(
+            "{text}; give `sessidx index` the same {} as this command",
+            given.join(", ")
+        )
+    }
+
+    /// Another command over the same index, which takes `kept` of the options.
     pub fn verb(mut self, verb: &str, kept: &[&str]) -> Self {
         verb.clone_into(&mut self.verb);
         self.options
-            .retain(|(option, _)| kept.contains(&&**option) || option == "--db");
+            .retain(|(option, _)| kept.contains(&&**option) || INDEX.contains(&&**option));
         self
     }
 }

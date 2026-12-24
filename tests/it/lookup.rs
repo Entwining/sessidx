@@ -1715,7 +1715,7 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
             .db
             .execute_batch(
                 "CREATE TEMP VIEW files AS
-                 SELECT id,mutate_on_range2(dev) AS dev,inode FROM main.files",
+                 SELECT id,mutate_on_range2(dev) AS dev,inode,pack_id FROM main.files",
             )
             .unwrap();
         let (hits, cov) = records(&store.db, label, 0).unwrap();

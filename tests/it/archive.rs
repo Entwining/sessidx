@@ -31,8 +31,16 @@ fn a_pack_is_private_reported_and_restored_by_plain_zstd_and_tar() {
         source: RootKind::Agent(&CLAUDE),
         path: projects,
     }];
+    let archive = dir.path().join("archive");
+    let own = ["--archive", archive.to_str().unwrap()];
     let run = |args: &[&str], exit| {
         let args = [&["archive"], args].concat();
+        let own = if args.contains(&"--archive") {
+            &[][..]
+        } else {
+            &own
+        };
+        let args = [&args, own].concat();
         stream(
             &sessidx(&serial, &db, &roots, &args).output().unwrap(),
             exit,
@@ -48,7 +56,6 @@ fn a_pack_is_private_reported_and_restored_by_plain_zstd_and_tar() {
     assert_eq!(packed[1]["recent_sessions"], 0);
     assert_eq!(packed[1]["searched"]["records"], 1);
     assert_eq!(packed[1]["searched"]["bytes"], TEXT.len());
-    let archive = dir.path().join(".local/share/sessidx/archive");
     let pack = packed[0]["pack"].as_str().unwrap();
     assert!(pack.starts_with(archive.to_str().unwrap()));
     let mode = |path: &str| fs::metadata(path).unwrap().permissions().mode() & 0o777;
@@ -90,7 +97,8 @@ fn a_pack_is_private_reported_and_restored_by_plain_zstd_and_tar() {
     };
     let both = [roots[0].clone(), agy];
     let pack = |roots: &[Root], exit| {
-        let mut command = sessidx(&serial, &db, roots, &["archive", "pack"]);
+        let args = [&["archive", "pack"], &own[..]].concat();
+        let mut command = sessidx(&serial, &db, roots, &args);
         stream(&command.output().unwrap(), exit)
     };
     let left = pack(&both, 2);

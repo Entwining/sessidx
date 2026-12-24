@@ -32,7 +32,7 @@ After an upgrade changes how logs are parsed, query refreshes reindex the earlie
 
 ## Keep history searchable
 
-When an agent deletes an old session file, Sessidx drops its rows too. The session is no longer searchable. [`sessidx archive pack`](cli.md#archive) keeps compressed copies of logs idle for 90 days, which can be restored but are neither searched nor continued by the agent.
+When an agent deletes an old session file, Sessidx drops its rows too, and the session is no longer searchable, unless [`sessidx archive pack`](cli.md#archive) copied it before. That command keeps compressed copies of logs idle for 90 days, which stay searchable and can be restored, but which the agent cannot continue.
 
 Claude Code deletes transcripts older than [`cleanupPeriodDays`](https://code.claude.com/docs/en/claude-directory#cleaned-up-automatically), 30 days by default. Raise it to keep a longer searchable history. Transcripts of sessions you started in Claude Desktop or Cowork, or most recently continued there, are kept at any age by default.
 

@@ -1,4 +1,4 @@
-use super::resume::Continuation;
+use super::{ranges::Unreadable, resume::Continuation};
 use crate::{
     normalize::stored_time,
     output::{Print, number, push_block, time},
@@ -167,6 +167,8 @@ pub struct Coverage {
     pub unavailable_ranges: usize,
     /// Why the first of them could not be read.
     pub unavailable_reason: Option<String>,
+    /// The source that this first cause lies in, if it is a whole one.
+    pub unavailable_source: Option<std::path::PathBuf>,
     /// Source errors found by a page after its refresh.
     pub unreadable: std::collections::BTreeMap<std::path::PathBuf, String>,
     pub records: usize,
@@ -178,10 +180,21 @@ pub struct Coverage {
 impl Coverage {
     /// Counts a record whose log could not be read.
     pub(super) fn unavailable(&mut self, reason: &anyhow::Error) {
+        let source = self.source_of(reason);
+        if self.unavailable_reason.is_none() {
+            self.unavailable_reason = Some(redact(&format!("{reason:#}")));
+            self.unavailable_source = source;
+        }
         self.unavailable_ranges += 1;
         self.incomplete = true;
-        self.unavailable_reason
-            .get_or_insert_with(|| redact(&format!("{reason:#}")));
+    }
+
+    /// Notes the source that an error of the answer lies in, if it is a whole
+    /// one, and returns its file. Rule: docs/formats.md `source_read`.
+    pub(super) fn source_of(&mut self, error: &anyhow::Error) -> Option<std::path::PathBuf> {
+        let Unreadable { file, reason, .. } = error.downcast_ref()?;
+        (self.unreadable.entry(file.clone())).or_insert_with(|| reason.clone());
+        Some(file.clone())
     }
 }
 

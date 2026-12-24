@@ -2,16 +2,20 @@ mod derived;
 mod directories;
 mod files;
 mod lock;
+mod packs;
 mod rollups;
 mod rows;
 mod schema;
 
 use crate::discovery::{self, DiscoveredFile, Presence, Root, RootKind};
-use crate::sources::{Asked, Observed, Status, Trouble, troubles};
+use crate::sources::{Archive, Asked, Observed, Status, Trouble, troubles};
 use anyhow::{Context, Result};
 use derived::{delete_file, settle};
-use files::{FileCoverage, FileMeta};
+pub(crate) use files::Look;
+use files::{FileCoverage, FileMeta, IndexedFile};
 pub use lock::WriterLock;
+pub(crate) use packs::open_known;
+use packs::{Listing, replace_moved};
 pub use rollups::{DAILY_COUNTS, PROGRAM_COUNTS, Rollup};
 use rusqlite::{Connection, config::DbConfig};
 use schema::schema_version;
@@ -52,17 +56,31 @@ pub struct Refresh {
     pub observed: Vec<Observed>,
     #[serde(skip)]
     pub problems: Vec<(PathBuf, Status, String)>,
+    /// What was seen of the archive, if this index reads one.
+    #[serde(skip)]
+    pub archive: Option<Archive>,
     /// The agents whose form changed, as [`crate::sources::changed`] found
     /// them in this snapshot.
     #[serde(skip)]
     pub changed: Vec<Trouble>,
+    /// The path of the source whose trouble a page already gives as the cause of
+    /// the records that it lacks.
+    #[serde(skip)]
+    pub told: Option<String>,
 }
 
 impl Refresh {
     /// Names the sources in trouble for a caller who asked `asked`, and says
     /// whether the answer is stale.
     pub fn answer(&mut self, asked: &Asked) {
-        let (mut sources, counted) = troubles(&self.observed, &self.problems, asked);
+        let (mut sources, mut counted) = troubles(&self.observed, &self.problems, asked);
+        // What a pack holds could be part of any answer about its agents.
+        if let Some(archive) = &self.archive
+            && let Some(trouble) = archive.trouble(&self.problems, asked)
+        {
+            counted = true;
+            sources.push(trouble);
+        }
         // A root has one entry, and what was not read says more than what
         // its rows lack.
         for changed in &self.changed {
@@ -95,11 +113,31 @@ impl Refresh {
         self.continuation
             .get_or_insert_with(|| path.to_string_lossy().into_owned());
     }
+
+    /// Counts what was read of the log at `path`, and returns why it could not
+    /// be read.
+    fn add(&mut self, path: &Path, indexed: IndexedFile) -> Option<String> {
+        self.files_changed += usize::from(indexed.changed);
+        self.records += indexed.records;
+        if indexed.coverage == FileCoverage::BudgetExhausted {
+            self.leave(path);
+        }
+        indexed.reason
+    }
+}
+
+/// Where the packs lie that a store reads. Rule: docs/formats.md `packed_log`.
+pub struct ArchiveDir {
+    pub path: PathBuf,
+    /// It was named with `--archive`.
+    pub given: bool,
 }
 
 pub struct Store {
     pub db: Connection,
     pub path: PathBuf,
+    /// `None` reads no archive but the one the index already reads.
+    pub archive: Option<ArchiveDir>,
 }
 
 impl Store {
@@ -140,6 +178,7 @@ impl Store {
         Ok(Self {
             db,
             path: path.into(),
+            archive: None,
         })
     }
 
@@ -216,24 +255,14 @@ impl Store {
         // user does not have; one that did (moved, unmounted) leaves its rows
         // unverified. A root that could not be checked may hold anything.
         let observed = observe(&self.path, roots, presence, signs, held);
-        let unverified = observed.iter().find(|seen| match seen.presence {
-            Presence::Present => false,
-            Presence::Missing => seen.held,
-            Presence::Unchecked(_) => true,
-        });
-        // A rebuild would drop the rows that keep later refreshes stale.
-        if let (true, Some(seen)) = (reset, unverified) {
-            let (source, path) = (seen.root.source.name(), seen.root.path.display());
-            match &seen.presence {
-                Presence::Unchecked(error) => anyhow::bail!(
-                    "the {source} root cannot be checked: cannot read {error}; make it readable, or pass --root for each root that remains"
-                ),
-                _ => anyhow::bail!(
-                    "{source} root {path} is missing but holds indexed records; restore it, or pass --root for each root that remains"
-                ),
-            }
+        let mut packs = self.list_packs()?;
+        if reset {
+            refuse_reset(&observed, packs.as_ref())?;
         }
-        self.initialize(lock, reset)?;
+        self.initialize(lock, reset, packs.as_ref())?;
+        if reset {
+            packs = self.list_packs()?;
+        }
         // A refresh that cannot build a changed index writes nothing, because
         // the writer's upserts name unique indexes as their conflict targets;
         // it reports the work left like a spent budget, and `index` builds
@@ -279,19 +308,30 @@ impl Store {
             files.extend(found);
         }
         vanished.sort_by_key(|(id, _)| *id);
-        let (stale_files, files) = partition_stale_parser(files, &existing);
-        self.index_files(files, &existing, deadline, &mut report)?;
+        let (stale_files, current) = partition_stale_parser(&files, &existing);
+        self.index_files(&current, &existing, deadline, &mut report)?;
+        let whole = match &packs {
+            Some(packs) => {
+                packs.report(&mut report);
+                self.read_manifests(packs, deadline, &mut report)?
+            }
+            None => true,
+        };
         // Rows of vanished files go after new records, which lookups need
         // first, and within the same budget, because each deletion is a
         // transaction that cannot be interrupted. Rule: docs/formats.md
         // `refresh_budget`.
-        self.delete_files(vanished, &existing, deadline, &mut report)?;
-        self.index_files(stale_files, &existing, deadline, &mut report)?;
+        let source = |path: &str| existing[path].source.clone();
+        let gone = self.keep_packed(&mut vanished, source, whole)?;
+        self.delete_files(gone, &existing, deadline, &mut report)?;
+        self.index_files(&stale_files, &existing, deadline, &mut report)?;
+        self.settle_packs(&vanished, deadline, &mut report)?;
         self.fill_directories(roots, deadline)?;
         if budget.is_none() {
             self.maintenance(reconciled.changed_indexes)?;
         }
         report.parse_errors = parse_errors(&self.db)?;
+        report.deferred_tails = deferred_tails(&self.db)?;
         report.observed = observed;
         report.answer(&Asked::default());
         Ok(report)
@@ -300,16 +340,18 @@ impl Store {
     fn busy_refresh(&self, roots: &[Root]) -> Result<Refresh> {
         // Nothing is indexed without the lock, but the report still
         // describes the roots and the committed index.
-        let parse_errors = if schema_version(&self.db, &self.path, true)? == SCHEMA_VERSION {
-            parse_errors(&self.db)?
+        let current = schema_version(&self.db, &self.path, true)? == SCHEMA_VERSION;
+        let (parse_errors, deferred_tails) = if current {
+            (parse_errors(&self.db)?, deferred_tails(&self.db)?)
         } else {
-            0
+            (0, 0)
         };
         let paths = self.load_existing(true)?.1;
         let held = |root: &Path| paths.iter().any(|path| Path::new(path).starts_with(root));
         let mut report = Refresh {
             writer_busy: true,
             parse_errors,
+            deferred_tails,
             observed: observe(
                 &self.path,
                 roots,
@@ -319,6 +361,9 @@ impl Store {
             ),
             ..Refresh::default()
         };
+        if let Some(packs) = self.list_packs()? {
+            packs.report(&mut report);
+        }
         report.answer(&Asked::default());
         Ok(report)
     }
@@ -335,14 +380,20 @@ impl Store {
         // A rebuild may open an older schema whose `files` table lacks newer
         // columns, so it reads only `path` to check missing roots.
         if reset {
+            // What is in a pack is under no root.
+            let live = if self.db.column_exists(None, "files", "pack_id")? {
+                "SELECT path FROM files WHERE pack_id IS NULL"
+            } else {
+                "SELECT path FROM files"
+            };
             let paths = self
                 .db
-                .prepare("SELECT path FROM files")?
+                .prepare(live)?
                 .query_map([], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             return Ok((HashMap::new(), paths));
         }
-        Ok((FileMeta::load_all(&self.db)?, Vec::new()))
+        Ok((FileMeta::load_live(&self.db)?, Vec::new()))
     }
 
     /// Compacts the database when due and refreshes planner statistics on
@@ -393,18 +444,22 @@ impl Store {
                 report.leave(Path::new(&path));
                 break;
             }
-            let tx = self.db.transaction()?;
-            delete_file(&tx, id)?;
-            settle(&tx, None)?;
-            tx.commit()?;
+            self.delete_file(id)?;
         }
         Ok(())
+    }
+
+    fn delete_file(&mut self, id: i64) -> Result<()> {
+        let tx = self.db.transaction()?;
+        delete_file(&tx, id)?;
+        settle(&tx, None)?;
+        Ok(tx.commit()?)
     }
 
     /// Indexes `files` in order until the deadline, recording where it stopped.
     fn index_files(
         &mut self,
-        files: Vec<DiscoveredFile>,
+        files: &[&DiscoveredFile],
         existing: &HashMap<String, FileMeta>,
         deadline: Option<Instant>,
         report: &mut Refresh,
@@ -414,7 +469,16 @@ impl Store {
                 report.leave(&file.path);
                 break;
             }
-            let cached = existing.get(file.path.to_string_lossy().as_ref());
+            let path = file.path.to_string_lossy();
+            // One that is back in place of its copy in a pack.
+            let packed = match existing.get(path.as_ref()) {
+                Some(_) => None,
+                None => {
+                    replace_moved(&self.db, file.source.name(), &file.path)?;
+                    FileMeta::named(&self.db, &path)?
+                }
+            };
+            let cached = existing.get(path.as_ref()).or(packed.as_ref());
             let Some(result) = self.index_file(
                 file.source,
                 &file.path,
@@ -429,26 +493,38 @@ impl Store {
                 report.leave(&file.path);
                 continue;
             };
-            if let Some(error) = result.reason {
-                let status = if result.coverage == FileCoverage::Unsupported {
+            let coverage = result.coverage;
+            if let Some(error) = report.add(&file.path, result) {
+                let status = if coverage == FileCoverage::Unsupported {
                     Status::Unsupported
                 } else {
                     Status::Unreadable
                 };
                 report.problems.push((file.path.clone(), status, error));
             }
-            report.files_changed += usize::from(result.changed);
-            report.records += result.records;
-            if result.coverage == FileCoverage::DeferredTail {
-                report.deferred_tails += 1;
-            }
-            if result.coverage == FileCoverage::BudgetExhausted {
-                report.leave(&file.path);
+            if coverage == FileCoverage::BudgetExhausted {
                 break;
             }
         }
         Ok(())
     }
+}
+
+/// Refuses a rebuild that would drop the rows that keep later refreshes stale.
+fn refuse_reset(observed: &[Observed], packs: Option<&Listing>) -> Result<()> {
+    for seen in observed {
+        let (source, path) = (seen.root.source.name(), seen.root.path.display());
+        match &seen.presence {
+            Presence::Unchecked(error) => anyhow::bail!(
+                "the {source} root cannot be checked: cannot read {error}; make it readable, or pass --root for each root that remains"
+            ),
+            Presence::Missing if seen.held => anyhow::bail!(
+                "{source} root {path} is missing but holds indexed records; restore it, or pass --root for each root that remains"
+            ),
+            _ => {}
+        }
+    }
+    packs.map_or(Ok(()), Listing::refuse_reset)
 }
 
 /// Pairs each root with what was seen of it. A shell log is one file the user
@@ -489,16 +565,16 @@ fn observe(
 /// Splits out files indexed by an older parser version so they reindex after
 /// new records and deletions, most recently changed first. Rule:
 /// docs/formats.md `parser_version`.
-fn partition_stale_parser(
-    files: Vec<DiscoveredFile>,
+fn partition_stale_parser<'f>(
+    files: &'f [DiscoveredFile],
     existing: &HashMap<String, FileMeta>,
-) -> (Vec<DiscoveredFile>, Vec<DiscoveredFile>) {
+) -> (Vec<&'f DiscoveredFile>, Vec<&'f DiscoveredFile>) {
     let current =
         |m: &FileMeta| RootKind::named(&m.source).is_some_and(|k| k.version() == m.parser);
     if existing.values().all(current) {
-        return (Vec::new(), files);
+        return (Vec::new(), files.iter().collect());
     }
-    let (mut stale, current): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| {
+    let (mut stale, current): (Vec<_>, Vec<_>) = files.iter().partition(|f| {
         existing
             .get(f.path.to_string_lossy().as_ref())
             .is_some_and(|meta| meta.parser != f.source.version())
@@ -553,11 +629,24 @@ pub fn has_statistics(db: &Connection) -> Result<bool> {
 
 fn parse_errors(db: &Connection) -> Result<u64> {
     Ok(db.query_row(
-        "SELECT coalesce(sum(parse_errors),0)+(SELECT coalesce(sum(parse_errors),0) FROM transcripts WHERE parse_errors>0) FROM files",
+        "SELECT coalesce(sum(parse_errors),0)+(SELECT coalesce(sum(parse_errors),0) FROM transcripts WHERE parse_errors>0) FROM files WHERE parse_errors>0",
         [],
         |r| r.get(0),
     )?)
 }
+
+/// The files whose last line has no end, live or in a pack. Rule:
+/// docs/formats.md `deferred_tail`.
+fn deferred_tails(db: &Connection) -> Result<usize> {
+    Ok(db.query_row(
+        "SELECT count(*) FROM files WHERE status='deferred_tail'",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// What an answer that ran out of time says when [`compaction_due`].
+pub const COMPACT: &str = "most of the index was written since it was last compacted, which slows reads that are not cached; run `sessidx index` to compact it";
 
 /// Whether more than half of the indexed records were written since the index
 /// was last compacted. Rule: docs/formats.md `index_compaction`.

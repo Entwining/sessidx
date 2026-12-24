@@ -8,6 +8,7 @@ mod tests;
 use super::{Digest, MANIFEST, Manifest, Member};
 use anyhow::{Context, Result, ensure};
 use jiff::Timestamp;
+use serde::Deserialize;
 use std::{
     collections::VecDeque,
     fs::File,
@@ -15,6 +16,7 @@ use std::{
     mem,
     os::unix::fs::FileExt,
     path::Path,
+    sync::Arc,
     thread::{self, JoinHandle},
 };
 use tar::{EntryType, Header};
@@ -28,6 +30,10 @@ const LEVEL: i32 = 12;
 /// A match may lie anywhere in the frame before it. `zstd -d` decodes up to 27
 /// without being told to use more memory.
 const WINDOW_LOG: u32 = FRAME.ilog2();
+
+/// The most a reader decodes at once. A writer may cut larger frames than
+/// [`FRAME`], but not larger than this.
+const LARGEST: u32 = 256 << 20;
 
 /// The magic numbers and sizes of zstd's `contrib/seekable_format`.
 const SKIPPABLE: u32 = 0x184D_2A5E;
@@ -269,34 +275,67 @@ impl Frame {
     }
 }
 
+/// What this Sessidx cannot read of a pack because a newer one wrote it, which
+/// nothing but an upgrade changes.
+#[derive(Debug)]
+pub struct Newer(pub String);
+
+impl std::fmt::Display for Newer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a newer Sessidx wrote it, with {}; update Sessidx",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for Newer {}
+
 pub struct Pack {
-    file: File,
-    frames: Vec<Frame>,
+    file: Arc<File>,
+    frames: Arc<[Frame]>,
     pub manifest: Manifest,
+}
+
+#[derive(Deserialize)]
+struct Versioned {
+    version: u32,
 }
 
 impl Pack {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::read(path).with_context(|| format!("{} is not a whole pack", path.display()))
+        Self::read(path).map_err(|e| {
+            let what = if e.is::<Newer>() {
+                "cannot be read"
+            } else {
+                "is not a whole pack"
+            };
+            e.context(format!("{} {what}", path.display()))
+        })
     }
 
     fn read(path: &Path) -> Result<Self> {
-        let file = File::open(path)?;
+        let file = Arc::new(File::open(path)?);
         let frames = frames(&file)?;
         let last = frames.last().context("it holds no frame")?;
-        let bytes = decode(&file, last)?;
-        let mut tar = tar::Archive::new(bytes.as_slice());
-        let entry = tar.entries()?.next().context("its last frame is empty")??;
+        let mut decoder = Decoder::new(std::slice::from_ref(last));
+        decoder.decode(&file, last)?;
+        let mut tar = tar::Archive::new(decoder.data.as_slice());
+        let mut entry = tar.entries()?.next().context("its last frame is empty")??;
         ensure!(
             entry.path_bytes() == MANIFEST.as_bytes(),
             "its last member is not {MANIFEST}"
         );
-        let manifest: Manifest = serde_json::from_reader(entry)?;
+        let mut text = Vec::new();
+        entry.read_to_end(&mut text)?;
+        // Alone, since another version can have other fields.
+        let Versioned { version } = serde_json::from_slice(&text)?;
         ensure!(
-            manifest.version == super::VERSION,
-            "its manifest has version {}, which this Sessidx does not read; update Sessidx",
-            manifest.version
+            version == super::VERSION,
+            Newer(format!("version {version} of the manifest"))
         );
+        let manifest = serde_json::from_slice(&text)?;
         Ok(Self {
             file,
             frames,
@@ -304,12 +343,8 @@ impl Pack {
         })
     }
 
-    pub fn reader(&self) -> Reader<'_> {
-        Reader {
-            pack: self,
-            position: 0,
-            frame: None,
-        }
+    pub fn reader(&self) -> Reader {
+        Reader::new(self.file.clone(), self.frames.clone())
     }
 
     /// Reads the whole pack as `tar` does and compares it with its manifest.
@@ -340,7 +375,7 @@ impl Pack {
     }
 }
 
-fn frames(file: &File) -> Result<Vec<Frame>> {
+fn frames(file: &File) -> Result<Arc<[Frame]>> {
     let length = file.metadata()?.len();
     let tail = |size: usize| -> Result<Vec<u8>> {
         let at = length.checked_sub(size as u64).context("it is cut short")?;
@@ -361,7 +396,7 @@ fn frames(file: &File) -> Result<Vec<Frame>> {
         "its frame table is damaged"
     );
     let (mut at, mut start) = (0, 0);
-    let frames = table[8..8 + entries]
+    let frames: Arc<[Frame]> = table[8..8 + entries]
         .as_chunks::<8>()
         .0
         .iter()
@@ -381,49 +416,105 @@ fn frames(file: &File) -> Result<Vec<Frame>> {
         at + table.len() as u64 == length,
         "its frames do not fill the file"
     );
+    ensure!(
+        frames.iter().all(|frame| frame.decoded <= LARGEST),
+        Newer("larger frames".into())
+    );
     Ok(frames)
 }
 
-fn decode(file: &File, frame: &Frame) -> io::Result<Vec<u8>> {
-    let mut compressed = vec![0; frame.compressed as usize];
-    file.read_exact_at(&mut compressed, frame.at)?;
-    let data = zstd::bulk::decompress(&compressed, frame.decoded as usize)?;
-    if data.len() != frame.decoded as usize {
-        return Err(io::Error::other("a frame is not as long as its table says"));
+/// Decodes one frame after another into the same memory, allocated once for the
+/// largest. A new buffer for each would add up: macOS keeps a freed one of this
+/// size and hands it out again only for the same size.
+struct Decoder {
+    zstd: zstd::bulk::Decompressor<'static>,
+    compressed: Vec<u8>,
+    data: Vec<u8>,
+}
+
+impl Decoder {
+    fn new(frames: &[Frame]) -> Self {
+        let largest = |size: fn(&Frame) -> u32| {
+            Vec::with_capacity(frames.iter().map(size).max().unwrap_or(0) as usize)
+        };
+        Self {
+            zstd: Default::default(),
+            compressed: largest(|frame| frame.compressed),
+            data: largest(|frame| frame.decoded),
+        }
     }
-    Ok(data)
+
+    /// Replaces `data` with what `frame` holds.
+    fn decode(&mut self, file: &File, frame: &Frame) -> io::Result<()> {
+        self.compressed.resize(frame.compressed as usize, 0);
+        file.read_exact_at(&mut self.compressed, frame.at)?;
+        self.data.clear();
+        self.zstd
+            .decompress_to_buffer(&self.compressed, &mut self.data)?;
+        if self.data.len() != frame.decoded as usize {
+            return Err(io::Error::other("a frame is not as long as its table says"));
+        }
+        Ok(())
+    }
 }
 
-pub struct Reader<'a> {
-    pack: &'a Pack,
+/// Reads the decoded pack, holding one frame of it at a time.
+pub struct Reader {
+    file: Arc<File>,
+    frames: Arc<[Frame]>,
     position: u64,
-    /// The frame decoded last, by its index.
-    frame: Option<(usize, Vec<u8>)>,
+    decoder: Decoder,
+    /// The index of the frame decoded last, and why it does not decode if so,
+    /// so that a damaged one is not decoded again for each of its records.
+    decoded: Option<(usize, Result<(), String>)>,
 }
 
-impl Reader<'_> {
+impl Reader {
+    /// Opens a pack by its frame table alone, for a caller that knows where in
+    /// it to read.
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = Arc::new(File::open(path)?);
+        let frames = frames(&file)?;
+        Ok(Self::new(file, frames))
+    }
+
+    fn new(file: Arc<File>, frames: Arc<[Frame]>) -> Self {
+        Self {
+            decoder: Decoder::new(&frames),
+            file,
+            frames,
+            position: 0,
+            decoded: None,
+        }
+    }
+
     /// The bytes of one member, for which only the frames that hold them are
     /// decoded.
     pub fn member(&mut self, member: &Member) -> impl Read {
-        self.position = member.offset;
-        self.take(member.digest.length)
+        self.range(member.offset, member.digest.length)
+    }
+
+    pub fn range(&mut self, offset: u64, length: u64) -> impl Read {
+        self.position = offset;
+        self.take(length)
     }
 }
 
-impl Read for Reader<'_> {
+impl Read for Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let frames = &self.pack.frames;
-        let index = frames.partition_point(|f| f.end() <= self.position);
-        let Some(frame) = frames.get(index) else {
+        let index = self.frames.partition_point(|f| f.end() <= self.position);
+        let Some(frame) = self.frames.get(index) else {
             return Ok(0);
         };
-        if self.frame.as_ref().is_none_or(|(i, _)| *i != index) {
-            // Freed first, so that two frames are never held.
-            self.frame = None;
-            self.frame = Some((index, decode(&self.pack.file, frame)?));
+        if self.decoded.as_ref().is_none_or(|(i, _)| *i != index) {
+            let decoded = self.decoder.decode(&self.file, frame);
+            self.decoded = Some((index, decoded.map_err(|e| e.to_string())));
         }
-        let (_, data) = self.frame.as_ref().expect("decoded above");
-        let read = (&data[(self.position - frame.start) as usize..]).read(buf)?;
+        if let Some((_, Err(e))) = &self.decoded {
+            return Err(io::Error::other(e.clone()));
+        }
+        let mut data = &self.decoder.data[(self.position - frame.start) as usize..];
+        let read = data.read(buf)?;
         self.position += read as u64;
         Ok(read)
     }

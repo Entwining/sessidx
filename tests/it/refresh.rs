@@ -288,6 +288,7 @@ fn a_missing_root_is_stale_only_when_it_held_indexed_files() {
     assert!(store.refresh(&roots, false, None).unwrap().stale);
     store.refresh(&[], true, None).unwrap();
     assert!(!store.refresh(&roots, false, None).unwrap().stale);
+    store.refresh(&roots, true, None).unwrap();
 }
 
 #[test]

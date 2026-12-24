@@ -270,7 +270,8 @@ fn doctor_lists_every_source_well_or_not() {
             ])
         })
         .collect();
-    // One entry for each default root of each agent, then the shell log.
+    // One entry for each default root of each agent, then the shell log and
+    // the archive.
     let held = home.path(".codex/sessions");
     let mut expected = Vec::new();
     for adapter in ADAPTERS {
@@ -292,16 +293,9 @@ fn doctor_lists_every_source_well_or_not() {
             ]));
         }
     }
-    expected.push(json!([
-        "shell",
-        "shell log",
-        null,
-        "not_found",
-        0,
-        0,
-        false,
-        []
-    ]));
+    for (source, product) in [("shell", "shell log"), ("archive", "packs of old logs")] {
+        expected.push(json!([source, product, null, "not_found", 0, 0, false, []]));
+    }
     assert_eq!(sources, expected);
     let ok = records[0]["sources"]
         .as_array()

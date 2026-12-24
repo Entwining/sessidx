@@ -1,7 +1,7 @@
 use super::{
     Filters, IN_FLIGHT_LOOKUP, Role,
     page::{Coverage, Cut, Hit, RECORDS, record, record_columns},
-    ranges::{CachedSource, Databases, display_range, read_verified_into},
+    ranges::{CachedSource, Packed, Shared, display_range, read_verified_into},
     resume::{Continuation, Reach},
     search::{EXCERPT_BYTES, match_window},
     session_transcripts, with_deadline,
@@ -42,18 +42,25 @@ struct SelectedFile {
     agent: String,
     dev: u64,
     inode: u64,
+    pack: Option<Packed>,
     last: i64,
     compressed: Option<bool>,
 }
 
 impl SelectedFile {
     fn is_compressed(&mut self) -> bool {
-        *self.compressed.get_or_insert_with(|| {
-            match crate::adapters::named(&self.agent).map(|a| &a.find) {
-                Some(crate::adapters::Find::Database(_)) => false,
-                _ => !Path::new(&self.path).exists(),
-            }
-        })
+        let compressed = self
+            .compressed
+            .unwrap_or_else(|| !self.shared() && !Path::new(&self.path).exists());
+        *self.compressed.insert(compressed)
+    }
+
+    /// Whether its records are read from a source it shares with other
+    /// sessions, on the one thread that has it open.
+    fn shared(&self) -> bool {
+        self.pack.is_some()
+            || crate::adapters::named(&self.agent)
+                .is_some_and(|a| matches!(a.find, crate::adapters::Find::Database(_)))
     }
 }
 
@@ -66,16 +73,20 @@ struct RangeRow {
 }
 
 impl RangeRow {
-    fn load(&mut self, file: &SelectedFile, db: &mut Databases) {
-        if self.byte_off.is_none() {
-            self.text = Some(db.read(
+    fn load(&mut self, file: &SelectedFile, shared: &mut Shared) {
+        self.text = Some(match (file.pack, self.byte_off) {
+            (Some(pack), Some(offset)) => {
+                shared.read_packed(pack, offset, self.byte_len, self.digest)
+            }
+            (None, Some(_)) => return,
+            (_, None) => shared.read(
                 &file.agent,
                 &file.path,
                 self.line,
                 self.byte_len,
                 self.digest,
-            ));
-        }
+            ),
+        });
     }
 
     fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
@@ -125,7 +136,7 @@ struct ChunkOutcome {
 }
 
 struct ScanState {
-    databases: Databases,
+    shared: Shared,
     next: Place,
     hits: Vec<Hit>,
     coverage: Coverage,
@@ -160,7 +171,7 @@ pub fn scan(
     };
     let reach = Reach::new(db, from)?;
     let mut state = ScanState {
-        databases: Databases::new(db, deadline),
+        shared: Shared::new(db, deadline)?,
         next: match (from, &session) {
             (Some(from), _) => from.at,
             (None, Some(session)) => (session[0], 0),
@@ -211,7 +222,6 @@ pub fn scan(
         }
         state.coverage.continuation = Some(reach.go_on(session.as_deref(), state.next));
     }
-    state.coverage.unreadable = state.databases.unreadable;
     Ok((state.hits, state.coverage))
 }
 
@@ -281,7 +291,7 @@ fn scan_files(
             };
             serial_left -= 1;
             let mut row = RangeRow::read(row)?;
-            row.load(file, &mut state.databases);
+            row.load(file, &mut state.shared);
             read_pos = (file.transcript_id, row.line + 1);
             let outcome = eval_row(file, row, pattern, &mut source, &mut buf)?;
             if commit_row(file.transcript_id, outcome, state, display)? {
@@ -323,14 +333,14 @@ fn scan_files(
             return Ok(true);
         }
         for chunk in &mut batch {
-            if !chunk.rows.first().is_some_and(|row| row.byte_off.is_none()) {
+            if !chunk.file.shared() {
                 continue;
             }
             for row in &mut chunk.rows {
                 if Instant::now() >= deadline {
                     return Ok(true);
                 }
-                row.load(&chunk.file, &mut state.databases);
+                row.load(&chunk.file, &mut state.shared);
             }
         }
         let outcomes = run_chunk_batch(batch, pattern, deadline)?;
@@ -494,23 +504,26 @@ fn eval_row(
     source: &mut Option<CachedSource>,
     buf: &mut Vec<u8>,
 ) -> Result<RowOutcome> {
-    let read = if let Some(offset) = row.byte_off {
+    let read = if file.shared() {
+        match row.text {
+            Some(Ok(text)) => {
+                *buf = text;
+                Ok(buf.as_slice())
+            }
+            Some(Err(e)) => Err(e),
+            None => Err(anyhow::anyhow!("the record was not read")),
+        }
+    } else {
         read_verified_into(
             &file.path,
             (file.dev, file.inode),
             row.digest,
-            offset,
+            row.byte_off.context("a log's record has no offset")?,
             row.byte_len,
             source,
             buf,
         )
         .map(|()| buf.as_slice())
-    } else {
-        match &row.text {
-            Some(Ok(text)) => Ok(text.as_slice()),
-            Some(Err(e)) => Err(anyhow::anyhow!("{e:#}")),
-            None => Err(anyhow::anyhow!("the record was not read")),
-        }
     };
     let hit = if let Ok(bytes) = read
         && matches_bytes(pattern, bytes)
@@ -670,7 +683,7 @@ fn selected_files(
     }
     let mut files = db
         .prepare(&format!(
-            "SELECT s.id,s.path,s.agent,f.dev,f.inode FROM transcripts s JOIN files f ON f.id=s.file_id WHERE {} ORDER BY s.id",
+            "SELECT s.id,s.path,s.agent,f.dev,f.inode,m.pack_id,m.byte_off FROM transcripts s JOIN files f ON f.id=s.file_id LEFT JOIN pack_members m ON m.path=s.path AND m.pack_id=f.pack_id WHERE {} ORDER BY s.id",
             conditions.join(" AND ")
         ))?
         .query_map(params_from_iter(args), |r| {
@@ -681,6 +694,7 @@ fn selected_files(
                 agent: r.get(2)?,
                 dev: r.get(3)?,
                 inode: r.get(4)?,
+                pack: r.get::<_, Option<i64>>(5)?.zip(r.get(6)?),
                 last: reach.of(transcript_id),
                 compressed: None,
             })

@@ -25,6 +25,7 @@ mod messages;
 mod opencode;
 mod outcomes;
 mod output_prefix;
+mod packs;
 mod pages;
 mod privacy;
 mod reading;
