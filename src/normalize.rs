@@ -95,21 +95,28 @@ pub const OUTPUT_PREFIX_BYTES: usize = 2048;
 /// The redacted prefix of a tool's output that the index stores, and whether
 /// the output was longer.
 pub fn output_prefix(output: &Value) -> (Option<Redacted>, bool) {
-    use self::OUTPUT_PREFIX_BYTES as LIMIT;
-    fn append(v: &Value, text: &mut String, truncated: &mut bool) {
+    let (mut redacted, mut truncated) = output_text(output, OUTPUT_PREFIX_BYTES);
+    truncated |= redacted.truncate(OUTPUT_PREFIX_BYTES);
+    ((!redacted.is_empty()).then_some(redacted), truncated)
+}
+
+/// The redacted text of a tool's output, read up to `limit` bytes, and whether
+/// there was more.
+pub fn output_text(output: &Value, limit: usize) -> (Redacted, bool) {
+    fn append(v: &Value, text: &mut String, truncated: &mut bool, limit: usize) {
         if *truncated {
             return;
         }
         match v {
             Value::String(s) if !s.is_empty() => {
                 if !text.is_empty() {
-                    if text.len() == LIMIT {
+                    if text.len() == limit {
                         *truncated = true;
                         return;
                     }
                     text.push('\n');
                 }
-                let mut end = s.floor_char_boundary(LIMIT - text.len());
+                let mut end = s.floor_char_boundary(limit - text.len());
                 // Rule: docs/formats.md `prefix_run_boundary`.
                 if s[end..].starts_with(is_run_char) {
                     end = s[..end].trim_end_matches(is_run_char).len();
@@ -119,7 +126,7 @@ pub fn output_prefix(output: &Value) -> (Option<Redacted>, bool) {
             }
             Value::Array(a) => {
                 for v in a {
-                    append(v, text, truncated);
+                    append(v, text, truncated, limit);
                     if *truncated {
                         break;
                     }
@@ -131,21 +138,19 @@ pub fn output_prefix(output: &Value) -> (Option<Redacted>, bool) {
                     .or_else(|| m.get("content"))
                     .or_else(|| m.get("output"))
                 {
-                    append(v, text, truncated);
+                    append(v, text, truncated, limit);
                 } else {
-                    append(&Value::String(v.to_string()), text, truncated);
+                    append(&Value::String(v.to_string()), text, truncated, limit);
                 }
             }
             _ => {}
         }
     }
     // Tool output and UTF-8 clipping: tests/it/output_prefix.rs::tool_output_prefix_is_bounded_and_raw_tail_remains_reachable.
-    let mut text = String::with_capacity(LIMIT);
+    let mut text = String::new();
     let mut truncated = false;
-    append(output, &mut text, &mut truncated);
-    let mut redacted = Redacted::new(&text);
-    truncated |= redacted.truncate(LIMIT);
-    ((!redacted.is_empty()).then_some(redacted), truncated)
+    append(output, &mut text, &mut truncated, limit);
+    (Redacted::new(&text), truncated)
 }
 
 // Pi thinkingSignature and opaque image/thinking blocks: tests/fixtures/opaque.jsonl.

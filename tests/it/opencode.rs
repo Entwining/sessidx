@@ -1,7 +1,9 @@
 //! OpenCode 2 sessions built from the SQL dumps in `tests/fixtures/stores/opencode`,
 //! in memory for the reader and in a temporary WAL database for the CLI.
 
-use crate::common::{parse_one, serial, sessidx, stream, transcript};
+use crate::common::{
+    ROOM, conversation_pages, framed, parse_one, serial, sessidx, stream, text, transcript,
+};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use sessidx::adapters::{Database, Find, Item, OPENCODE};
@@ -592,6 +594,78 @@ fn home(sql: &str) -> (tempfile::TempDir, Connection, Store, [Root; 1]) {
     (dir, db, store, [root])
 }
 
+/// The report of a background command answers a call that earlier records hold,
+/// so the record alone does not give its whole output. Rule: docs/formats.md
+/// `record_reading`.
+#[test]
+fn an_output_that_its_record_alone_does_not_give_stays_marked_as_cut() {
+    let lock = serial();
+    let long = "quince ".repeat(500);
+    let dump = DUMP.replace("quince-ready\\n\\n</", &format!("{long}\\n</"));
+    let (_dir, _db, store, roots) = home(&dump);
+    let (named, range) = (format!("{MAIN}:82"), format!("{MAIN}:82-83"));
+    for args in [&["show", &named][..], &["show", &range, "--full"]] {
+        let (page, _) = text(&lock, &store.path, &roots, args);
+        let (status, _) = framed(&page);
+        let cause = "INCOMPLETE: 1 record could not be read whole from the log, the first because: only earlier records say that it holds an output, so the beginning of that is here; show its reference with --raw for all of it";
+        assert!(status.ends_with(cause), "{status}");
+        assert!(page.contains(" · the first 2,"), "{page}");
+        // The message beside it holds all of it.
+        assert!(page.matches("quince ").count() > 500, "{page}");
+    }
+}
+
+/// A reply is one record, which can go on after its calls. Rule:
+/// docs/formats.md `display_page`.
+#[test]
+fn a_page_does_not_end_inside_a_reply() {
+    let (_dir, db, mut store, roots) = home(DUMP);
+    let session = "ses_d630726dfffeSXTqZ1byimIgZ9";
+    let added = db.execute(
+        "UPDATE session_message SET data=json_insert(data,'$.content[#]',json('{\"type\":\"text\",\"text\":\"After the calls.\"}')) WHERE session_id=? AND seq=1",
+        [session],
+    );
+    assert_eq!(added.unwrap(), 1);
+    store.refresh(&roots, false, None).unwrap();
+    let (_, parts) = conversation_pages(&store, session);
+    let reply = parts.iter().filter(|part| part.starts_with(":1 "));
+    assert_eq!(reply.count(), 3, "{parts:?}");
+}
+
+/// Rule: docs/formats.md `show_views`.
+#[test]
+fn opencode_numbers_start_where_its_records_do() {
+    let lock = serial();
+    let (_dir, _db, store, roots) = home(DUMP);
+    for (session, first) in [(MAIN, 4), ("ses_d630726dfffeSXTqZ1byimIgZ9", 0)] {
+        let (page, _) = text(&lock, &store.path, &roots, &["show", session]);
+        let (status, _) = framed(&page);
+        let lines = format!(", lines {first} to ");
+        assert!(status.contains(&lines), "{status}");
+    }
+}
+
+/// Rule: docs/formats.md `grep_records_left`.
+#[test]
+fn opencode_records_left_count_the_one_at_line_zero() {
+    let (_dir, _db, mut store, roots) = home(DUMP);
+    store.refresh(&roots, false, None).unwrap();
+    let id = "ses_d630726dfffeSXTqZ1byimIgZ9";
+    let held = scalar(
+        &store,
+        &format!(
+            "SELECT count(*) FROM records WHERE transcript_id=(SELECT id FROM transcripts WHERE session_id='{id}')"
+        ),
+    );
+    let filters = Filters {
+        session: Some(id.into()),
+        ..Filters::default()
+    };
+    let (_, coverage) =
+        query::scan(&mut store.db, "x", &filters, 1, None, ROOM, Duration::ZERO).unwrap();
+    assert_eq!(coverage.records_left, usize::try_from(held).ok());
+}
+
 fn scalar(store: &Store, sql: &str) -> i64 {
     store.db.query_row(sql, [], |r| r.get(0)).unwrap()
 }
@@ -628,10 +702,11 @@ fn opencode_references_and_private_tables() {
     };
     let transcript = format!("{}#{MAIN}", path.display());
     let reference = format!("{transcript}:4");
+    let named = format!("{MAIN}:4");
     for selector in [&transcript, &reference] {
         for args in [
-            vec!["show", selector, "--around", "0"],
-            vec!["show", "--messages", selector, "--around", "0"],
+            vec!["show", &reference],
+            vec!["show", &reference, "--raw"],
             vec!["search", "kumquat", "--session", selector],
             vec!["grep", "kumquat", "--session", selector],
         ] {
@@ -642,10 +717,10 @@ fn opencode_references_and_private_tables() {
                         .as_array()
                         .unwrap()
                         .iter()
-                        .any(|h| h["ref"] == reference)
+                        .any(|h| h["ref"] == named)
                 );
             } else {
-                assert_eq!(rows[0]["ref"], reference, "{args:?}");
+                assert_eq!(rows[0]["ref"], named, "{args:?}");
             }
             assert_eq!(rows.last().unwrap()["complete"], true);
         }
@@ -658,7 +733,7 @@ fn opencode_references_and_private_tables() {
             ],
             0,
         );
-        assert_eq!(sql[0]["data"]["path"], transcript);
+        assert_eq!(sql[0]["path"], transcript);
     }
     let counts = run(&["count", "commands", "--session", &reference, "--by"], 0);
     assert_eq!(counts.last().unwrap()["complete"], true);
@@ -716,8 +791,8 @@ fn opencode_reads_after_a_checkpoint() {
         })
     };
     let writer = checkpoint();
-    let (shown, _) = query::show(&store.db, &reference, 0, 1, None).unwrap();
-    assert_eq!(shown[0].reference, reference);
+    let (shown, _) = crate::common::records(&store.db, &reference, 0).unwrap();
+    assert_eq!(shown[0].reference, format!("{MAIN}:4"));
     writer.join().unwrap();
 
     let writer = checkpoint();
@@ -731,10 +806,11 @@ fn opencode_reads_after_a_checkpoint() {
         &filters,
         50,
         None,
+        crate::common::ROOM,
         sessidx::BUDGET,
     )
     .unwrap();
-    assert_eq!(hits[0].reference, reference);
+    assert_eq!(hits[0].reference, format!("{MAIN}:4"));
     assert!(!coverage.incomplete);
     writer.join().unwrap();
 }
@@ -761,10 +837,8 @@ fn opencode_changes_keep_the_prefix_and_remove_undone_records() {
             .collect()
     };
     let before = prefix(&store);
-    let (last, _) = query::show(&store.db, &reference, 0, 1, None).unwrap();
-    assert_eq!(last[0].reference, reference);
-    let (_, page) = query::show(&store.db, &path, 0, 1, None).unwrap();
-    let cursor = page.continuation.unwrap();
+    let (last, _) = crate::common::records(&store.db, &reference, 0).unwrap();
+    assert_eq!(last[0].reference, format!("{MAIN}:100"));
     db.execute("UPDATE session_message SET type='user',data='{\"text\":\"apricot\"}' WHERE session_id=? AND seq=100",[MAIN]).unwrap();
     let bump = || {
         db.execute(
@@ -775,7 +849,7 @@ fn opencode_changes_keep_the_prefix_and_remove_undone_records() {
     };
     bump();
     assert!(
-        query::show(&store.db, &reference, 0, 1, None)
+        crate::common::records(&store.db, &reference, 0)
             .unwrap_err()
             .to_string()
             .contains("cannot show")
@@ -790,6 +864,7 @@ fn opencode_changes_keep_the_prefix_and_remove_undone_records() {
         &filters,
         50,
         None,
+        crate::common::ROOM,
         sessidx::BUDGET,
     )
     .unwrap();
@@ -797,15 +872,15 @@ fn opencode_changes_keep_the_prefix_and_remove_undone_records() {
     assert!(coverage.unreadable.is_empty());
     assert_eq!(store.refresh(&roots, false, None).unwrap().records, 1);
     assert_eq!(before, prefix(&store));
-    let (rest, _) = query::show(&store.db, &path, 0, 100, Some(&cursor)).unwrap();
-    assert_eq!(rest.len(), 16);
-    assert_eq!(rest.last().unwrap().reference, reference);
+    let (rest, _) = crate::common::records(&store.db, &path, 0).unwrap();
+    assert_eq!(rest.len(), 17);
+    assert_eq!(rest.last().unwrap().reference, format!("{MAIN}:100"));
     db.execute(
         "UPDATE session_message SET data='{\"text\":\"peaches\"}' WHERE session_id=? AND seq=100",
         [MAIN],
     )
     .unwrap();
-    assert!(query::show(&store.db, &reference, 0, 1, None).is_err());
+    assert!(crate::common::records(&store.db, &reference, 0).is_err());
     for line in [100, 7] {
         db.execute(
             "DELETE FROM session_message WHERE session_id=? AND seq=?",
@@ -814,20 +889,19 @@ fn opencode_changes_keep_the_prefix_and_remove_undone_records() {
         .unwrap();
         bump();
         store.refresh(&roots, false, None).unwrap();
-        let err = query::show(&store.db, &format!("{path}:{line}"), 0, 1, None).unwrap_err();
+        let err = crate::common::records(&store.db, &format!("{path}:{line}"), 0).unwrap_err();
         assert!(err.to_string().contains(&format!("no record {line}")));
-        assert!(query::session_binding(&store.db, &format!("{path}:{line}")).is_err());
     }
-    let (around, _) = query::show(&store.db, &format!("{path}:19"), 1, 50, None).unwrap();
+    let (around, _) = crate::common::records(&store.db, &format!("{path}:19"), 1).unwrap();
     assert_eq!(
-        around.iter().map(|h| h.position.1).collect::<Vec<_>>(),
+        around.iter().map(|h| h.line_no).collect::<Vec<_>>(),
         [4, 19, 33]
     );
     db.execute("DELETE FROM session_v2 WHERE id=?", [MAIN])
         .unwrap();
     store.refresh(&roots, false, None).unwrap();
     assert!(
-        query::show(&store.db, &reference, 0, 1, None)
+        crate::common::records(&store.db, &reference, 0)
             .unwrap_err()
             .to_string()
             .contains("no indexed transcript")
@@ -886,14 +960,14 @@ fn opencode_migrations_damage_and_missing_counters() {
     let path = format!("{}#{MAIN}", roots[0].path.join(DB.file).display());
     for seq in [19, 62] {
         assert!(
-            query::show(&store.db, &format!("{path}:{seq}"), 0, 1, None)
+            crate::common::records(&store.db, &format!("{path}:{seq}"), 0)
                 .unwrap_err()
                 .to_string()
                 .contains("did not parse")
         );
     }
     assert_eq!(
-        query::show(&store.db, &path, 0, 100, None).unwrap().0.len(),
+        crate::common::records(&store.db, &path, 0).unwrap().0.len(),
         16
     );
     db.execute_batch("DROP TABLE session; DROP TABLE session_part")
@@ -1201,7 +1275,7 @@ fn opencode_page_damage_is_a_source_error() {
     let transcript = format!("{}#{MAIN}", file.display());
     for args in [
         vec!["grep", "quince", "--since", "2020-01-01"],
-        vec!["show", &transcript],
+        vec!["show", &transcript, "--raw"],
         vec!["search", "quince"],
         vec!["grep", "quince", "--since", "2020-01-01"],
     ] {
@@ -1237,7 +1311,7 @@ fn opencode_page_damage_is_a_source_error() {
     );
     let rows = run(&["search", "quince", "--agent", "claude"], 0);
     assert_eq!(rows.last().unwrap()["complete"], true);
-    let rows = run(&["show", &reference, "--around", "0"], 2);
+    let rows = run(&["show", &reference, "--raw"], 2);
     let message = rows.last().unwrap()["error"].as_str().unwrap();
     assert!(
         message.contains("unreadable")

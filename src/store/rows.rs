@@ -246,7 +246,8 @@ impl<'t> Record<'t> {
             tx.prepare_cached("INSERT INTO event_texts(event_id,text,truncated) VALUES (?,?,?)")?
                 .execute(params![id, text, event.truncated])?;
         }
-        if !text.is_empty() {
+        // Rule: docs/formats.md `search_injected_text`.
+        if !text.is_empty() && !event.synthetic {
             tx.prepare_cached("INSERT INTO fts(rowid,text) VALUES (?,?)")?
                 .execute(params![id, spaced_cjk(text)])?;
         }

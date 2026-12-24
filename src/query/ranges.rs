@@ -185,7 +185,7 @@ pub(super) fn display_range(agent: &str, bytes: &[u8]) -> Result<Option<Json>> {
         }
         Err(_) if adapters::named(agent).is_some_and(|a| (a.record)(bytes).is_err()) => Ok(None),
         Err(e) => Err(e).context(
-            "source record does not parse whole; show --messages prints its indexed messages",
+            "source record does not parse whole; show without --raw prints its indexed text",
         ),
     }
 }

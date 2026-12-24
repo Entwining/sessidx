@@ -1,12 +1,12 @@
 use super::{
     Filters, IN_FLIGHT_LOOKUP, Role,
-    page::{Body, Coverage, Cut, Hit, PAGE_BYTES, RECORD_COLUMNS, RECORDS, line_len, record},
+    page::{Coverage, Cut, Hit, RECORDS, record, record_columns},
     ranges::{CachedSource, Databases, display_range, read_verified_into},
     resume::{Continuation, Reach},
     search::{EXCERPT_BYTES, match_window},
     session_transcripts, with_deadline,
 };
-use crate::{model::name, store::MAX_RECORD};
+use crate::{model::name, output::Room, store::MAX_RECORD};
 use anyhow::{Context, Result};
 use regex::Regex;
 use rusqlite::{Connection, params_from_iter, types::Value};
@@ -22,6 +22,9 @@ use std::{
 const SERIAL_PREFIX_ROWS: usize = 64;
 
 const GREP_WORKERS: usize = 4;
+
+/// How long a scan that ran out of time may count what it left.
+const COUNT_BUDGET: Duration = Duration::from_millis(250);
 
 /// Upper bound on rows and logical source bytes loaded into one parallel chunk,
 /// keeping SQLite reads bounded and cursor progress moving under the deadline.
@@ -57,7 +60,7 @@ impl SelectedFile {
 struct RangeRow {
     line: i64,
     byte_off: Option<u64>,
-    text: Option<Vec<u8>>,
+    text: Option<Result<Vec<u8>>>,
     byte_len: u64,
     digest: [u8; 8],
 }
@@ -65,15 +68,13 @@ struct RangeRow {
 impl RangeRow {
     fn load(&mut self, file: &SelectedFile, db: &mut Databases) {
         if self.byte_off.is_none() {
-            self.text = db
-                .read(
-                    &file.agent,
-                    &file.path,
-                    self.line,
-                    self.byte_len,
-                    self.digest,
-                )
-                .ok();
+            self.text = Some(db.read(
+                &file.agent,
+                &file.path,
+                self.line,
+                self.byte_len,
+                self.digest,
+            ));
         }
     }
 
@@ -101,9 +102,17 @@ struct WorkChunk {
 
 struct RowOutcome {
     line: i64,
-    /// How many bytes were read, or `None` for a range that is unavailable.
-    bytes: Option<u64>,
-    hit: Option<(Body, Vec<Cut>)>,
+    /// How many bytes were read, or why the range is unavailable.
+    bytes: Result<u64>,
+    hit: Option<Excerpt>,
+}
+
+/// What a hit shows of its record's redacted JSON text.
+struct Excerpt {
+    text: String,
+    cut: Vec<Cut>,
+    /// Whether the match stands in the redacted text.
+    located: bool,
 }
 
 struct ChunkOutcome {
@@ -122,6 +131,9 @@ struct ScanState {
     coverage: Coverage,
     used: usize,
     limit: usize,
+    room: Room,
+    /// `--limit` or the page ended the scan, and not the time.
+    full: bool,
 }
 
 /// Matches `pattern` against the source ranges of the selected records from
@@ -135,12 +147,9 @@ pub fn scan(
     filters: &Filters,
     limit: usize,
     from: Option<&Continuation>,
+    room: Room,
     budget: Duration,
 ) -> Result<(Vec<Hit>, Coverage)> {
-    anyhow::ensure!(
-        filters.narrowed(),
-        "grep requires a narrowing filter: add --since, --until, --cwd, --session, or --agent"
-    );
     let deadline = Instant::now() + budget;
     let session = match &filters.session {
         Some(selector) => {
@@ -153,7 +162,7 @@ pub fn scan(
     let mut state = ScanState {
         databases: Databases::new(db, deadline),
         next: match (from, &session) {
-            (Some(from), _) => (from.at.0, from.at.1),
+            (Some(from), _) => from.at,
             (None, Some(session)) => (session[0], 0),
             (None, None) => (0, 0),
         },
@@ -161,6 +170,8 @@ pub fn scan(
         coverage: Coverage::default(),
         used: 0,
         limit,
+        room,
+        full: false,
     };
     let stopped = with_deadline(db, deadline, |db| -> Result<bool> {
         let pattern = Regex::new(pattern).context("invalid grep regex")?;
@@ -175,7 +186,8 @@ pub fn scan(
         // Only matches need display metadata. Both statements share the
         // caller's snapshot. Rule: docs/formats.md `grep_traversal`.
         let mut display = db.prepare(&format!(
-            "SELECT {RECORD_COLUMNS} FROM {RECORDS} WHERE r.transcript_id=? AND r.line_no=?"
+            "SELECT {} FROM {RECORDS} WHERE r.transcript_id=? AND r.line_no=?",
+            record_columns()
         ))?;
         scan_files(
             &mut stmt,
@@ -189,13 +201,54 @@ pub fn scan(
     })?
     .unwrap_or(true);
     if stopped {
-        let (transcript, line) = state.next;
         state.coverage.incomplete = true;
-        state.coverage.continuation =
-            Some(reach.go_on(db, session.as_deref(), (transcript, line, 0), None)?);
+        if !state.full {
+            state.coverage.out_of_time = true;
+            let stop = Instant::now() + COUNT_BUDGET;
+            state.coverage.records_left = with_deadline(db, stop, |db| {
+                records_left(db, filters, session.as_deref(), state.next, &reach)
+            })?;
+        }
+        state.coverage.continuation = Some(reach.go_on(session.as_deref(), state.next));
     }
     state.coverage.unreadable = state.databases.unreadable;
     Ok((state.hits, state.coverage))
+}
+
+/// How many records of the selected transcripts stand from `next` on, among
+/// them those that a time or a role leaves out. Rule: docs/formats.md
+/// `grep_records_left`.
+fn records_left(
+    db: &Connection,
+    filters: &Filters,
+    session: Option<&[i64]>,
+    next: Place,
+    reach: &Reach,
+) -> Result<usize> {
+    // OpenCode 2 numbers records from 0, the other agents from 1.
+    let mut count = db.prepare(
+        "SELECT (SELECT max(line_no) FROM records WHERE transcript_id=?1 AND line_no<=?3)
+           -(SELECT min(line_no) FROM records WHERE transcript_id=?1 AND line_no>=?2)+1",
+    )?;
+    let place = |id: i64| match session {
+        Some(session) => session.iter().position(|t| *t == id).map(|n| n as i64),
+        None => Some(id),
+    };
+    let mut left = 0;
+    for file in selected_files(db, filters, session, next.0, reach)? {
+        if place(file.transcript_id) < place(next.0) {
+            continue;
+        }
+        let first = if file.transcript_id == next.0 {
+            next.1
+        } else {
+            0
+        };
+        let records: Option<i64> =
+            count.query_row([file.transcript_id, first, file.last], |row| row.get(0))?;
+        left += usize::try_from(records.unwrap_or(0)).unwrap_or(0);
+    }
+    Ok(left)
 }
 
 fn scan_files(
@@ -230,7 +283,7 @@ fn scan_files(
             let mut row = RangeRow::read(row)?;
             row.load(file, &mut state.databases);
             read_pos = (file.transcript_id, row.line + 1);
-            let outcome = eval_row(file, &row, pattern, &mut source, &mut buf)?;
+            let outcome = eval_row(file, row, pattern, &mut source, &mut buf)?;
             if commit_row(file.transcript_id, outcome, state, display)? {
                 return Ok(true);
             }
@@ -408,7 +461,7 @@ fn scan_chunk(chunk: WorkChunk, pattern: &Regex, deadline: Instant) -> ChunkOutc
             stopped_early = true;
             break;
         }
-        match eval_row(&chunk.file, &row, pattern, &mut source, &mut buf) {
+        match eval_row(&chunk.file, row, pattern, &mut source, &mut buf) {
             Ok(outcome) => rows.push(outcome),
             Err(e) => {
                 error = Some(e);
@@ -436,7 +489,7 @@ fn scan_chunk(chunk: WorkChunk, pattern: &Regex, deadline: Instant) -> ChunkOutc
 /// Rule: docs/formats.md `record_rows`.
 fn eval_row(
     file: &SelectedFile,
-    row: &RangeRow,
+    row: RangeRow,
     pattern: &Regex,
     source: &mut Option<CachedSource>,
     buf: &mut Vec<u8>,
@@ -451,12 +504,15 @@ fn eval_row(
             source,
             buf,
         )
-        .ok()
         .map(|()| buf.as_slice())
     } else {
-        row.text.as_deref()
+        match &row.text {
+            Some(Ok(text)) => Ok(text.as_slice()),
+            Some(Err(e)) => Err(anyhow::anyhow!("{e:#}")),
+            None => Err(anyhow::anyhow!("the record was not read")),
+        }
     };
-    let hit = if let Some(bytes) = read
+    let hit = if let Ok(bytes) = read
         && matches_bytes(pattern, bytes)
     {
         display_range(&file.agent, bytes)
@@ -481,15 +537,14 @@ fn commit_row(
     display: &mut rusqlite::Statement<'_>,
 ) -> Result<bool> {
     let RowOutcome { line, bytes, hit } = outcome;
-    if let Some((body, cut)) = hit {
-        if state.hits.len() >= state.limit {
-            return Ok(true);
-        }
+    if let Some(excerpt) = hit {
         let mut item = display.query_row([transcript_id, line], record)?;
-        item.body = body;
-        item.cut = cut;
-        let size = line_len(&item, "hit");
-        if !state.hits.is_empty() && state.used + size > PAGE_BYTES {
+        item.text = excerpt.text;
+        item.cut = excerpt.cut;
+        item.match_located = excerpt.located;
+        let size = state.room.len(&item);
+        if !state.hits.is_empty() && state.used + size > state.room.bytes {
+            state.full = true;
             return Ok(true);
         }
         state.used += size;
@@ -497,12 +552,12 @@ fn commit_row(
     }
     state.next = (transcript_id, line + 1);
     state.coverage.records += 1;
-    state.coverage.bytes += bytes.unwrap_or(0);
-    if bytes.is_none() {
-        state.coverage.unavailable_ranges += 1;
-        state.coverage.incomplete = true;
+    match bytes {
+        Ok(bytes) => state.coverage.bytes += bytes,
+        Err(e) => state.coverage.unavailable(&e),
     }
-    Ok(state.hits.len() >= state.limit)
+    state.full = state.hits.len() >= state.limit;
+    Ok(state.full)
 }
 
 fn matches_bytes(pattern: &Regex, bytes: &[u8]) -> bool {
@@ -516,10 +571,10 @@ fn matches_bytes(pattern: &Regex, bytes: &[u8]) -> bool {
 /// [`EXCERPT_BYTES`], and otherwise the window around the first match of
 /// `pattern` in it, or its prefix when redaction or re-serialization left no
 /// match there. Rule: docs/formats.md `grep_excerpt`.
-fn excerpt(display: String, pattern: &Regex) -> (Body, Vec<Cut>) {
+fn excerpt(display: String, pattern: &Regex) -> Excerpt {
     let mut cut = Vec::new();
     let found = pattern.find(&display).map(|m| m.range());
-    let match_located = found.is_some();
+    let located = found.is_some();
     let text = if display.len() <= EXCERPT_BYTES {
         display
     } else {
@@ -534,13 +589,7 @@ fn excerpt(display: String, pattern: &Regex) -> (Body, Vec<Cut>) {
         }];
         display[window].to_owned()
     };
-    (
-        Body::Excerpt {
-            text,
-            match_located,
-        },
-        cut,
-    )
+    Excerpt { text, cut, located }
 }
 
 impl SelectedFile {

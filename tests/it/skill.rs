@@ -2,6 +2,8 @@ use crate::common::{serial, sessidx, shell, stream};
 use std::{fs, os::unix::fs::symlink, path::Path, process::Output};
 
 const SKILL: &str = include_str!("../../skills/sessidx/SKILL.md");
+const SQL: &str = include_str!("../../skills/sessidx/references/sql.md");
+const COUNTING: &str = include_str!("../../skills/sessidx/references/counting.md");
 
 /// A package prefix laid out as Homebrew links one: `bin/sessidx` a link to
 /// the built binary, and the skill under `share/`. Linux reports a running
@@ -34,17 +36,19 @@ fn install(binary: &Path, home: &Path) -> Output {
 fn skill_show_prints_the_shipped_skill() {
     let dir = tempfile::tempdir().unwrap();
     let guard = serial();
-    let out = sessidx(
-        &guard,
-        &dir.path().join("index.db"),
-        &[],
-        &["skill", "show"],
-    )
-    .current_dir(dir.path())
-    .output()
-    .unwrap();
-    assert_eq!(out.status.code(), Some(0));
-    assert_eq!(String::from_utf8(out.stdout).unwrap(), SKILL);
+    let pages: [(&[&str], &str); 3] = [
+        (&["skill", "show"], SKILL),
+        (&["skill", "show", "sql"], SQL),
+        (&["skill", "show", "counting"], COUNTING),
+    ];
+    for (args, page) in pages {
+        let out = sessidx(&guard, &dir.path().join("index.db"), &[], args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), page);
+    }
 }
 
 #[test]

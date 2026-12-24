@@ -1,6 +1,7 @@
 //! What the Antigravity CLI reader does with records that no store holds, and
 //! how it finds conversations; the store its program wrote is read by `stores`.
 
+use crate::common::{show, texts};
 use serde_json::{Value, json};
 use sessidx::adapters::{AGY, CLAUDE, Transcript};
 use sessidx::discovery::{Root, RootKind};
@@ -12,6 +13,7 @@ use sessidx::store::{Refresh, Store};
 use std::{
     collections::BTreeSet,
     fs,
+    io::Write,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
@@ -328,6 +330,38 @@ fn agy_reads_a_root_that_is_a_symbolic_link() {
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
     refresh(&mut store, &link);
     assert_eq!(indexed(&store), BTreeSet::from(["a".to_owned()]));
+}
+
+/// The report of a background command names its session, by which the record
+/// read again is told from other messages. Rule: docs/formats.md
+/// `record_reading`.
+#[test]
+fn agy_shows_the_whole_output_of_a_finished_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("antigravity-cli");
+    conversation(&root, "a", true, 1);
+    let output = "line of output\n".repeat(400) + "the tail";
+    let report = format!(
+        "<SYSTEM_MESSAGE>\n[Message] sender=a/task-2 priority=LOW \
+         content=Task id \"a/task-2\" finished with result:\n{output}\n</SYSTEM_MESSAGE>"
+    );
+    let call = json!({"tool_calls": [{"name": "run_command", "args": {"CommandLine": "true"}}]});
+    let log = root.join("brain/a/.system_generated/logs/transcript_full.jsonl");
+    let mut log = fs::File::options().append(true).open(log).unwrap();
+    for record in [
+        step(1, "PLANNER_RESPONSE", call),
+        step(3, "SYSTEM_MESSAGE", json!({"content": report})),
+    ] {
+        writeln!(log, "{record}").unwrap();
+    }
+    let mut store = Store::open(&dir.path().join("index.db")).unwrap();
+    refresh(&mut store, &root);
+    let reading = show(&store.db, "a:3").unwrap();
+    assert!(!reading.coverage.incomplete);
+    let [text] = &texts(&reading)[..] else {
+        panic!("not one text");
+    };
+    assert!(text.ends_with(&output), "{text}");
 }
 
 #[test]

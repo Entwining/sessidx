@@ -20,12 +20,16 @@
 //! that holds one, with its `source` (`diff`, `untracked`, `message`, or
 //! `file`), its `location`, and its `kind` (`session_id` or `home`), then a
 //! `leaks` record with the number of session IDs checked and of lines found.
-//! It exits 1 when it finds any.
+//! It exits 1 when it finds any, and fails when the index gives no session ID,
+//! because nothing would then be checked for one.
+
+#[path = "../shared/answer.rs"]
+mod answer;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use regex::Regex;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -53,7 +57,7 @@ struct Line {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let ids = session_ids(&args.sessidx)?;
+    let ids = session_ids(|sql| run(&args.sessidx, &["sql", sql]))?;
     let home = std::env::home_dir().context("home directory unknown")?;
     let home = home.to_str().context("home directory is not UTF-8")?;
 
@@ -167,37 +171,33 @@ fn numbered(source: &'static str, name: &str, text: &str) -> Vec<Line> {
         .collect()
 }
 
-/// Every session ID in the default index, read a page at a time because
-/// `sql` refuses more than 10,000 rows.
-fn session_ids(sessidx: &OsString) -> Result<HashSet<String>> {
+/// Every session ID in the index that `sql` queries, read a page at a time
+/// because `sessidx sql` refuses more than 10,000 rows.
+fn session_ids(sql: impl Fn(&str) -> Result<String>) -> Result<HashSet<String>> {
     let mut ids = HashSet::new();
     let mut last = String::new();
     loop {
-        let sql = format!(
+        let out = sql(&format!(
             "SELECT DISTINCT session_id FROM sessions WHERE session_id > '{last}' \
              ORDER BY session_id LIMIT 5000"
-        );
-        let out = run(sessidx, &["sql", &sql])?;
-        let records: Vec<Value> = out
-            .lines()
-            .map(serde_json::from_str)
-            .collect::<Result<_, _>>()?;
-        let end = records
-            .last()
-            .filter(|r| r["type"] == "end")
-            .context("no end record")?;
+        ))?;
+        let (rows, end) = answer::read(&out).context("no end record")?;
         ensure!(
             end["error"].is_null() && end["complete"] == true,
             "sessidx sql failed: {end}"
         );
-        let page: Vec<String> = records
+        let page: Vec<String> = rows
             .iter()
-            .filter_map(|r| r["data"]["session_id"].as_str().map(str::to_owned))
+            .filter_map(|r| r["session_id"].as_str().map(str::to_owned))
             .collect();
         let Some(tail) = page.last() else { break };
         last = tail.clone();
         ids.extend(page);
     }
+    ensure!(
+        !ids.is_empty(),
+        "the index holds no session ID, so nothing was checked"
+    );
     Ok(ids)
 }
 
@@ -235,6 +235,22 @@ mod tests {
             .collect();
         let expected = [("x.rs:4", "one"), ("x.rs:5", "two"), ("x.rs:12", "new")];
         assert_eq!(found, expected.map(|(a, b)| (a.to_owned(), b.to_owned())));
+    }
+
+    #[test]
+    fn session_ids_come_from_every_page_and_none_at_all_is_a_failure() {
+        let answer = |sql: &str| {
+            let rows = match sql {
+                sql if sql.contains("> ''") => "{\"session_id\":\"a\"}\n",
+                sql if sql.contains("> 'a'") => "{\"session_id\":\"b\"}\n",
+                _ => "",
+            };
+            Ok(format!("{rows}{{\"sessidx\":\"end\",\"complete\":true}}\n"))
+        };
+        let ids = HashSet::from(["a".to_owned(), "b".to_owned()]);
+        assert_eq!(session_ids(answer).unwrap(), ids);
+        let none = "{\"sessidx\":\"end\",\"complete\":true}\n";
+        assert!(session_ids(|_| Ok(none.to_owned())).is_err());
     }
 
     #[test]

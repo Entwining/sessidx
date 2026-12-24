@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 
-pub const VERSION: i64 = 1;
+pub const VERSION: i64 = 2;
 
 pub const CLAUDE: Adapter = Adapter {
     name: "claude",
@@ -49,6 +49,12 @@ pub const WORDING: Wording = Wording {
 /// How the two texts start that Claude Code gives a subagent as its task.
 const TASK_WRAPPERS: [&str; 2] = ["<teammate-message", "Base directory for this skill:"];
 
+/// How a message from another agent starts in a record that names no origin.
+const AGENT_WRAPPERS: [&str; 2] = [
+    "<teammate-message",
+    "Another Claude session sent a message:",
+];
+
 /// How the other texts start that Claude Code writes into the user's role
 /// without another sign, and that nobody's words follow.
 const WRAPPERS: [&str; 6] = [
@@ -57,7 +63,7 @@ const WRAPPERS: [&str; 6] = [
     "<local-command-stderr>",
     "<bash-stdout>",
     "<task-notification>",
-    "Another Claude session sent a message:",
+    "Base directory for this skill:",
 ];
 
 /// Claude Code writes a workflow run's journal of agent starts and results
@@ -92,9 +98,9 @@ impl Records for Memory {
             return vec![output];
         }
         if typ == "attachment"
-            && let Some(prompt) = queued_prompt(v)
+            && let Some(text) = queued(v)
         {
-            return vec![prompt];
+            return vec![text];
         }
         // Claude compaction boundaries: tests/fixtures/usage-claude.jsonl.
         if typ == "system" && v["subtype"] == "compact_boundary" {
@@ -140,16 +146,27 @@ impl Records for Memory {
             return Vec::new();
         }
         let mut items = message(v, typ, model.as_ref());
-        if let Some(Item::Message {
-            role: Role::User,
-            synthetic,
-            text,
-            ..
-        }) = items.first_mut()
+        if let Some(item) = items.first_mut()
+            && let Item::Message {
+                role: Role::User,
+                synthetic,
+                text,
+                id,
+                ..
+            } = item
         {
             let first_of_subagent = s.session_kind == SessionKind::Subagent && !self.prompted;
-            *synthetic = from_program(v, text, first_of_subagent);
             self.prompted = true;
+            match author(v, text, first_of_subagent) {
+                Author::Unmarked => {}
+                Author::Program => *synthetic = true,
+                Author::Agent => {
+                    *item = Item::Communication {
+                        text: text.clone(),
+                        id: *id,
+                    }
+                }
+            }
         }
         for b in content.as_array().into_iter().flatten() {
             let bt = b["type"].as_str().unwrap_or("");
@@ -237,26 +254,32 @@ fn diagnostics(v: &Value) -> Option<Item> {
     })
 }
 
-/// A prompt the user typed while the agent was busy. Rule: docs/formats.md
-/// `claude_queued_prompt`.
-fn queued_prompt(v: &Value) -> Option<Item> {
+/// A prompt of the user or a message of another agent that arrived while the
+/// agent was busy. Rules: docs/formats.md `claude_queued_prompt` and
+/// `claude_agent_message`.
+fn queued(v: &Value) -> Option<Item> {
     let a = &v["attachment"];
-    if a["type"] != "queued_command"
-        || a["commandMode"] != "prompt"
-        || a.pointer("/origin/kind")
-            .is_some_and(|kind| kind != "human")
-    {
+    if a["type"] != "queued_command" {
         return None;
     }
     let text = message_text(&a["prompt"]);
-    (!text.is_empty()).then(|| Item::Message {
-        role: Role::User,
-        synthetic: false,
-        text: Redacted::new(&text),
-        truncated: false,
-        id: native_id(a, "source_uuid").or_else(|| native_id(v, "uuid")),
-        model: None,
-    })
+    if text.is_empty() {
+        return None;
+    }
+    let text = Redacted::new(&text);
+    let id = native_id(a, "source_uuid").or_else(|| native_id(v, "uuid"));
+    match stated_author(&a["origin"]) {
+        Some(Author::Agent) => Some(Item::Communication { text, id }),
+        None | Some(Author::Unmarked) if a["commandMode"] == "prompt" => Some(Item::Message {
+            role: Role::User,
+            synthetic: false,
+            text,
+            truncated: false,
+            id,
+            model: None,
+        }),
+        _ => None,
+    }
 }
 
 /// The text of a `user` or `assistant` record, and the request and error its
@@ -323,32 +346,53 @@ fn message(v: &Value, typ: &str, model: Option<&Label>) -> Vec<Item> {
     items
 }
 
-/// Whether the record shows that Claude Code put this text into the user's
-/// role; the first evidence that applies decides. Rule: docs/formats.md
-/// `claude_synthetic`.
-fn from_program(v: &Value, text: &str, first_of_subagent: bool) -> bool {
-    if first_of_subagent && TASK_WRAPPERS.iter().any(|head| text.starts_with(head)) {
-        return false;
+/// Whom a record shows to have written a text in the user's role.
+enum Author {
+    /// Another agent. Rule: docs/formats.md `claude_agent_message`.
+    Agent,
+    /// Claude Code itself. Rule: docs/formats.md `claude_synthetic`.
+    Program,
+    /// A person, or a program in a person's place.
+    Unmarked,
+}
+
+/// What the `origin` of a text says.
+fn stated_author(origin: &Value) -> Option<Author> {
+    Some(match origin["kind"].as_str()? {
+        "peer" | "coordinator" => Author::Agent,
+        "human" => Author::Unmarked,
+        "plugin" if origin["asUser"] == true => Author::Unmarked,
+        _ => Author::Program,
+    })
+}
+
+/// Who wrote a user-role text; the first evidence that applies decides.
+fn author(v: &Value, text: &str, first_of_subagent: bool) -> Author {
+    let opens = |heads: &[&str], block: &str| heads.iter().any(|head| block.starts_with(head));
+    if first_of_subagent && opens(&TASK_WRAPPERS, text) {
+        return Author::Unmarked;
+    }
+    if let Some(author) = stated_author(&v["origin"]) {
+        return author;
     }
     match v["promptSource"].as_str() {
-        Some("system") => return true,
-        Some("typed" | "queued" | "sdk") => return false,
+        Some("system") => return Author::Program,
+        Some("typed" | "queued" | "sdk") => return Author::Unmarked,
         _ => {}
     }
-    if let Some(kind) = v.pointer("/origin/kind") {
-        return kind != "human";
+    let every_block_opens = |heads: &[&str]| match v["message"]["content"].as_array() {
+        Some(blocks) => (blocks.iter())
+            .filter(|b| b["type"] == "text")
+            .all(|b| b["text"].as_str().is_some_and(|block| opens(heads, block))),
+        None => opens(heads, text),
+    };
+    if every_block_opens(&AGENT_WRAPPERS) {
+        Author::Agent
+    } else if v["isMeta"] == true || text == "Tool loaded." || every_block_opens(&WRAPPERS) {
+        Author::Program
+    } else {
+        Author::Unmarked
     }
-    let wrapped =
-        |block: &str| (TASK_WRAPPERS.iter().chain(&WRAPPERS)).any(|head| block.starts_with(head));
-    let content = &v["message"]["content"];
-    v["isMeta"] == true
-        || text == "Tool loaded."
-        || match content.as_array() {
-            Some(blocks) => (blocks.iter())
-                .filter(|b| b["type"] == "text")
-                .all(|b| b["text"].as_str().is_some_and(wrapped)),
-            None => wrapped(text),
-        }
 }
 
 fn tool_use(b: &Value, bt: &str) -> Item {

@@ -79,7 +79,7 @@ pub fn workload(
 }
 
 /// The position in `VERBS` of an invocation's verb: its first word after the
-/// global options `--db` and `--root`.
+/// global options `--db`, `--root` and `--json`.
 fn verb(words: &[String]) -> Option<usize> {
     let mut words = words.iter();
     while let Some(w) = words.next() {
@@ -88,6 +88,7 @@ fn verb(words: &[String]) -> Option<usize> {
             "--db" | "--root" => {
                 words.next();
             }
+            "--json" => {}
             _ if w.starts_with("--db=") || w.starts_with("--root=") => {}
             _ => return VERBS.iter().position(|v| *v == w),
         }
@@ -215,6 +216,7 @@ mod tests {
         assert_eq!(verb(&words(&["'search'", "x"])), Some(0));
         assert_eq!(verb(&words(&["--db", "x.db", "grep", "y"])), Some(1));
         assert_eq!(verb(&words(&["--root=claude=/x", "show", "y"])), Some(2));
+        assert_eq!(verb(&words(&["--json", "grep", "y"])), Some(1));
         assert_eq!(verb(&words(&["--version"])), None);
         assert_eq!(verb(&words(&["index"])), None);
     }

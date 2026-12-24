@@ -1,4 +1,4 @@
-use crate::common::{serial, sessidx, stream};
+use crate::common::{framed, more, serial, sessidx, stream, text};
 use serde_json::Value;
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
@@ -156,6 +156,22 @@ fn memory_reads_current_stores_by_kind_and_falls_back_to_v1() {
     assert_eq!(summary["last_line"], 6);
     assert!(summary["modified_at"].as_str().unwrap().ends_with('Z'));
 
+    let (page, _) = text(&serial(), &h.join("index.db"), &[], &["memory", "widgetry"]);
+    let kinds: Vec<&str> = (page.lines())
+        .filter_map(|line| Some(line.split_once(" · ")?.1.split_once(" · changed ")?.0))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "codex note",
+            "claude memory",
+            "codex summary",
+            "claude index of memories",
+            "codex summary of one session",
+            "codex summary of one session"
+        ]
+    );
+
     // One agent's store alone, when the other's sections fill the page.
     let codex = memory(h, &["widgetry", "--agent", "codex", "--limit", "1"], 0);
     assert_eq!(names(&codex), ["notes/2026-01-02-widgetry.md"]);
@@ -300,27 +316,24 @@ fn memory_terms_match_redacted_words_within_one_section() {
     assert_eq!(hits(&fenced)[0]["last_line"], 14);
     // Chinese matches as written, inside a longer run.
     assert_eq!(hits(&memory(h, &["原始对话"], 0))[0]["heading"], "# 中文");
-    let error = memory(h, &["token OR guard"], 2);
-    assert!(
-        error[0]["error"]
-            .as_str()
-            .unwrap()
-            .contains("run one search per alternative")
-    );
+    // Rule: docs/formats.md `search_grammar`.
+    let either = memory(h, &["deploy token OR guard"], 0);
+    let headings: Vec<_> = hits(&either).iter().map(|h| &h["heading"]).collect();
+    assert_eq!(headings, ["# Access", "# Denials"]);
 }
 
 #[test]
 fn memory_pages_end_by_limit_or_size_and_cut_long_sections() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();
-    let mut text = String::new();
+    let mut sections = String::new();
     for i in 0..60 {
-        text.push_str(&format!(
+        sections.push_str(&format!(
             "## Topic {i}\n\nGizmo fact {i}. {}\n\n",
             "Filler words. ".repeat(40)
         ));
     }
-    write(&h.join(".claude/projects/-p/memory/many.md"), &text);
+    write(&h.join(".claude/projects/-p/memory/many.md"), &sections);
     let limited = memory(h, &["gizmo", "--limit", "2"], 0);
     assert_eq!(hits(&limited).len(), 2);
     assert_eq!(end(&limited)["ended_by"], "limit");
@@ -347,6 +360,62 @@ fn memory_pages_end_by_limit_or_size_and_cut_long_sections() {
     assert!(page <= 24 * 1024, "{page}");
     assert!(hits(&full).len() > 2);
 
+    // The text says what shows more, and what was not read.
+    let read = |args: &[&str]| {
+        let args = [&["memory", "gizmo OR gadget"], args].concat();
+        text(&serial(), &h.join("index.db"), &[], &args).0
+    };
+    let page = read(&["--limit", "3"]);
+    let (status, _) = framed(&page);
+    assert!(status.starts_with(
+        "sessidx memory: 3 of 60 sections in 1 memory file · read as gizmo OR gadget · more: "
+    ));
+    assert!(more(status).unwrap().ends_with(" --limit 6"), "{status}");
+    let page = read(&["--limit", "1000"]);
+    let full = more(framed(&page).0).unwrap();
+    assert_eq!(
+        full,
+        "the page is full, so add a term or narrow with --agent"
+    );
+    // A long query stands in the reading, the other reading, and the way on,
+    // and as many sections as fit beside them do.
+    let others = format!(" OR {}", "another".repeat(6)).repeat(60);
+    let long = format!("gadget pool OR gizmo{others}");
+    let read_long = |limit: usize| {
+        let args = ["memory", &long, "--limit", &limit.to_string()];
+        text(&serial(), &h.join("index.db"), &[], &args).0
+    };
+    let page = read_long(1000);
+    let here = framed(&page).0.strip_prefix("sessidx memory: ").unwrap();
+    let fit: usize = here.split_once(" of 60 ").unwrap().0.parse().unwrap();
+    let page = read_long(fit);
+    assert!(more(framed(&page).0).unwrap().contains(" --limit "));
+    assert!(page.len() <= 24 * 1024, "{}", page.len());
+    for i in 0..5 {
+        let path = h.join(format!(".claude/projects/-p/memory/closed{i}.md"));
+        write(&path, "gizmo");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o0)).unwrap();
+    }
+    let page = read(&["--limit", "2"]);
+    let (_, lacks) = framed(&page)
+        .0
+        .split_once(" · INCOMPLETE: cannot read ")
+        .unwrap();
+    assert_eq!(
+        lacks
+            .matches("; make it readable and run this again")
+            .count(),
+        3
+    );
+    assert!(
+        lacks.contains(" | 2 paths more cannot be read either · more: "),
+        "{lacks}"
+    );
+    for i in 0..2 {
+        fs::remove_file(h.join(format!(".claude/projects/-p/memory/closed{i}.md"))).unwrap();
+    }
+    assert!(!read(&["--limit", "2"]).contains(" cannot be read either"));
+
     // The first of two lines holding every term starts the excerpt.
     let long = format!(
         "# Long\n\n{}The gizmo rule is here.\n{}The gizmo rule again.\n{}",
@@ -365,6 +434,20 @@ fn memory_pages_end_by_limit_or_size_and_cut_long_sections() {
     assert_eq!(hit["cut"][0]["offset"], long.find("The gizmo").unwrap());
     assert_eq!(hit["cut"][0]["kept"], 1024);
 
+    // Only an end that was cut has the mark, and the heading stands above a
+    // part without it.
+    let page = read(&[]);
+    assert!(page.contains("\n    # Long\n    …The gizmo rule is here.\n"));
+    assert!(framed(&page).1.iter().any(|line| line.ends_with('…')));
+    let args = ["memory", "long"];
+    let (page, _) = crate::common::text(&serial(), &h.join("index.db"), &[], &args);
+    assert!(page.contains("\n    # Long\n") && !page.contains("…# Long"));
+
+    // It counts the terms of what the section holds, not of the other
+    // alternative.
+    let other = memory(h, &["lead absent OR gizmo"], 0);
+    assert_eq!(hits(&other)[0]["cut"], hit["cut"]);
+
     // A match near the end shows the section's last 1,024 bytes.
     let tail = format!(
         "# Tail\n\n{}The gizmo rule ends it.\n",
@@ -376,6 +459,8 @@ fn memory_pages_end_by_limit_or_size_and_cut_long_sections() {
     assert!(text.ends_with("The gizmo rule ends it.\n"), "{text}");
     assert_eq!(hit["cut"][0]["offset"], tail.len() - 1024);
     assert_eq!(hit["cut"][0]["kept"], 1024);
+    let page = read(&[]);
+    assert!(page.contains("\n    The gizmo rule ends it.\n"), "{page}");
 }
 
 #[test]
@@ -397,14 +482,22 @@ fn memory_pages_stay_whole_at_24_kib_and_a_deadline_leaves_files_unread() {
     let rest = 24 * 1024 - line(&first) - line(&hit(String::new()));
     let mut hits = vec![first, hit("b".repeat(rest))];
     assert_eq!(hits.iter().map(line).sum::<usize>(), 24 * 1024);
-    assert_eq!(memory::page(&mut hits, 20), None);
+    assert_eq!(memory::page(&mut hits, 20, crate::common::ROOM), None);
     assert_eq!(hits.len(), 2);
     hits[1].text.push('b');
-    assert_eq!(memory::page(&mut hits, 20), Some(EndedBy::PageSize));
+    assert_eq!(
+        memory::page(&mut hits, 20, crate::common::ROOM),
+        Some(EndedBy::PageSize)
+    );
     assert_eq!(hits.len(), 1);
 
     let home = home();
-    let late = memory::search(home.path(), &[], "widgetry", std::time::Instant::now()).unwrap();
+    let terms = sessidx::query::Terms::parse("widgetry").unwrap();
+    let late = memory::search(home.path(), &[], &terms, std::time::Instant::now());
     assert!(late.hits.is_empty());
     assert_eq!(late.files_left, 6);
+    assert_eq!(
+        late.incomplete(),
+        ["the time ran out with 6 files unread; run this again, or with --agent"]
+    );
 }

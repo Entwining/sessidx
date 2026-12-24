@@ -1,4 +1,6 @@
-use crate::common::{body, indexed, indexed_files, search_hits, serial, sessidx, stored, stream};
+use crate::common::{
+    indexed, indexed_files, search, search_hits, serial, sessidx, stored, stream, text,
+};
 use sessidx::adapters::{CLAUDE, CODEX, PI};
 use sessidx::{
     counting,
@@ -177,7 +179,9 @@ fn synthetic_secret_canaries_absent_from_storage_and_lookup_outputs() {
             "--limit",
             "1000",
         ],
-        vec!["show", "canary-session", "--limit", "1000"],
+        vec!["show", "canary-session", "--full"],
+        vec!["show", "canary-session", "--raw"],
+        vec!["show", "canary-session:1-1000"],
         vec!["grep", "needle"],
         vec!["count", "commands"],
         vec!["count", "failures"],
@@ -189,11 +193,7 @@ fn synthetic_secret_canaries_absent_from_storage_and_lookup_outputs() {
         let output = sessidx(&serial, &store.path, &roots, &args)
             .output()
             .unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(if args == ["grep", "needle"] { 2 } else { 0 }),
-            "{args:?}"
-        );
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
         outputs.extend_from_slice(&output.stdout);
         outputs.extend_from_slice(&output.stderr);
     }
@@ -225,11 +225,11 @@ fn adversarial_hex_fragments_basic_and_passphrase_canaries_are_removed() {
     );
     let data=serde_json::json!({"type":"user","uuid":"privacy-user","sessionId":"privacy","message":{"role":"user","content":text}}).to_string()+"\n"+&serde_json::json!({"type":"assistant","uuid":"privacy-input","sessionId":"privacy","message":{"role":"assistant","content":[{"type":"tool_use","id":"privacy-call","name":"Bash","input":{"command":"printf needle","part_one":values["part_one"],"part_two":values["part_two"]}}]}}).to_string()+"\n";
     let (dir, store, _) = indexed_files(&CLAUDE, &[("privacy", &data)]);
-    let output = query::show(&store.db, "privacy", 0, 20, None)
+    let output = crate::common::records(&store.db, "privacy", 0)
         .unwrap()
         .0
         .into_iter()
-        .map(|h| body(&h))
+        .map(|h| h.text)
         .collect::<Vec<_>>()
         .join("\n");
     assert!(output.contains("needle"), "{output}");
@@ -256,8 +256,11 @@ fn grep_keeps_a_hit_whose_match_redaction_removed_and_marks_it() {
     let line = |uuid: &str, content: String| {
         serde_json::json!({"type":"user","uuid":uuid,"sessionId":"redacted","timestamp":"2026-10-01T00:00:00Z","message":{"role":"user","content":content}}).to_string() + "\n"
     };
+    // The text is written anew, without the space that this record has.
+    let spaced = line("spaced", "needle".into()).replace("\"timestamp\":", "\"timestamp\": ");
     let data = line("short", format!("needle {secret}"))
-        + &line("long", format!("needle {secret} {}", "pad ".repeat(200)));
+        + &line("long", format!("needle {secret} {}", "pad ".repeat(200)))
+        + &spaced;
     let (_dir, store, roots) = indexed_files(&CLAUDE, &[("redacted", &data)]);
     let out = sessidx(
         &serial,
@@ -281,13 +284,22 @@ fn grep_keeps_a_hit_whose_match_redaction_removed_and_marks_it() {
     }
     assert!(rows[0].get("cut").is_none());
     // The longer record shows its prefix.
-    let text = rows[1]["text"].as_str().unwrap();
+    let shown = rows[1]["text"].as_str().unwrap();
     let cut = &rows[1]["cut"][0];
     assert_eq!(cut["field"], "/text");
     assert_eq!(cut["offset"], 0);
-    assert_eq!(cut["kept"], text.len());
-    assert!(text.len() > query::EXCERPT_BYTES - 4 && text.len() <= query::EXCERPT_BYTES);
+    assert_eq!(cut["kept"], shown.len());
+    assert!(shown.len() > query::EXCERPT_BYTES - 4 && shown.len() <= query::EXCERPT_BYTES);
     assert!(cut["bytes"].as_u64().unwrap() > query::EXCERPT_BYTES as u64);
+    // Neither cause is told from the other.
+    let label = " · matched in the log, not in the text shown";
+    for (pattern, hits, elsewhere) in [(secret, 2, 2), ("\"timestamp\": ", 1, 1), ("needle", 3, 0)]
+    {
+        let args = ["grep", pattern, "--session", "redacted"];
+        let (page, _) = text(&serial, &store.path, &roots, &args);
+        assert_eq!(page.matches("\nredacted:").count(), hits, "{page}");
+        assert_eq!(page.matches(label).count(), elsewhere, "{page}");
+    }
 }
 
 #[test]
@@ -422,16 +434,9 @@ fn body_identifiers_are_searchable_and_credential_context_stays_redacted() {
         args["schema_properties"],
         "0123456789abcdef1032547698badcfe89abcdef"
     );
-    assert!(
-        search_hits(
-            &mut store.db,
-            "identifierinput 0xabcdef0123456789abcdef0123456789abcdef01",
-            &Filters::default(),
-            20
-        )
-        .unwrap()
-        .is_empty()
-    );
+    let withheld = "identifierinput 0xabcdef0123456789abcdef0123456789abcdef01";
+    let found = search(&mut store.db, withheld, &Filters::default(), 20).unwrap();
+    assert_eq!(found.ranked.matched_across, Some(found.sessions.len()));
     assert!(stored.contains("0123456789abcdef1032547698badcfe89abcdef"));
     assert!(!stored.contains("0xabcdef0123456789abcdef0123456789abcdef01"));
     assert!(!stored.contains("vR9xT6qA2nL8cP4hY0sD7fG3jK5mB1wZ"));
@@ -481,7 +486,7 @@ fn pi_sections_share_the_native_message_and_are_redacted() {
     for term in ["contentneedle", "sectionneedle", "TypeSafe", "sectiontail"] {
         let hits = search_hits(&mut store.db, term, &Filters::default(), 20).unwrap();
         assert_eq!(hits.len(), 1, "{term}");
-        assert_eq!(hits[0].role, "system");
+        assert_eq!(hits[0].what.role, "system");
     }
     let messages: i64 = store
         .db
@@ -509,11 +514,12 @@ fn scan_matches_original_ranges_before_redacting_display() {
         },
         20,
         None,
+        crate::common::ROOM,
         Duration::from_secs(2),
     )
     .unwrap();
     assert_eq!(hits.len(), 1);
-    assert!(!body(&hits[0]).contains(token));
+    assert!(!hits[0].text.contains(token));
     assert!(!c.incomplete);
 }
 
@@ -663,15 +669,13 @@ fn names_decide_whether_a_value_is_a_credential_an_identifier_or_text() {
         .unwrap(),
         0,
     );
-    let row = &rows[0]["data"];
+    let row = &rows[0];
     assert_eq!(row["session_id"], "session-q7Zx9Lm2Pw4Rt8Vb");
     let stored: serde_json::Value =
         serde_json::from_str(row["token=abc"].as_str().unwrap()).unwrap();
     assert_eq!(stored, expected);
-    let (shown, _) = query::show(&store.db, "session-q7Zx9Lm2Pw4Rt8Vb", 0, 20, None).unwrap();
-    let query::Body::Record { record } = &shown[0].body else {
-        panic!("show returns source records");
-    };
+    let (shown, _) = crate::common::records(&store.db, "session-q7Zx9Lm2Pw4Rt8Vb", 0).unwrap();
+    let record: serde_json::Value = serde_json::from_str(&shown[0].text).unwrap();
     assert_eq!(record["message"]["content"][0]["input"], expected);
     let argv: String = store
         .db

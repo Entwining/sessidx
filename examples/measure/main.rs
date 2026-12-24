@@ -74,7 +74,8 @@
 //!   answer was not complete, a page with a cursor to continue included, since
 //!   `grep` returns one both at its limit and at its deadline; the stale runs;
 //!   the runs that refreshed something, with the records they indexed; and
-//!   the records returned and source bytes searched, summed over the runs. A
+//!   the records returned and source bytes searched, summed over the runs, or
+//!   null where the binary does not say, as `sql` and `count` name no bytes. A
 //!   binary whose pages return more cannot be compared by seconds per run
 //!   alone: a `grep` page of excerpts holds more hits than one of whole
 //!   records, so it reads further before it fills. Runs that took at least the
@@ -101,6 +102,8 @@
 //!   ran.
 //! - `end`: the load average and the run's seconds.
 
+#[path = "../shared/answer.rs"]
+mod answer;
 mod timing;
 mod workload;
 
@@ -157,6 +160,20 @@ struct Binary {
     name: &'static str,
     path: PathBuf,
     db: PathBuf,
+    /// It prints text without `--json`, which has fewer numbers.
+    json: bool,
+}
+
+impl Binary {
+    fn new(name: &'static str, path: &Path, db: PathBuf) -> Result<Self> {
+        let takes_json = command(path).args(["--json", "--version"]).output()?;
+        Ok(Self {
+            name,
+            path: path.to_owned(),
+            db,
+            json: takes_json.status.success(),
+        })
+    }
 }
 
 fn main() -> Result<()> {
@@ -175,17 +192,17 @@ fn main() -> Result<()> {
     let mut appended = 0;
     append(&transcript, &mut appended, 1)?;
 
-    let mut binaries = vec![Binary {
-        name: "candidate",
-        path: args.candidate.clone(),
-        db: args.scratch.join("candidate.db"),
-    }];
+    let mut binaries = vec![Binary::new(
+        "candidate",
+        &args.candidate,
+        args.scratch.join("candidate.db"),
+    )?];
     if let Some(path) = &args.baseline {
-        binaries.push(Binary {
-            name: "baseline",
-            path: path.clone(),
-            db: args.scratch.join("baseline.db"),
-        });
+        binaries.push(Binary::new(
+            "baseline",
+            path,
+            args.scratch.join("baseline.db"),
+        )?);
     }
     let (roots, left_out) = shared_roots(&binaries, roots(&args.roots, &synthetic)?)?;
     let started = Instant::now();
@@ -391,6 +408,15 @@ fn invocation(binary: &Binary, roots: &[String], args: &[String]) -> Vec<OsStrin
         argv.extend(["--root".into(), r.into()]);
     }
     argv.extend(args.iter().map(Into::into));
+    let prints_text = |verb| ["search", "grep", "show", "memory"].contains(&verb);
+    if binary.json
+        && args.first().is_some_and(|verb| prints_text(verb))
+        && !(args.iter().take_while(|arg| *arg != "--")).any(|arg| arg == "--json")
+    {
+        // Behind the verb, since a `--` can end the options.
+        let verb = argv.len() - args.len();
+        argv.insert(verb + 1, "--json".into());
+    }
     argv
 }
 
@@ -453,6 +479,7 @@ fn upgrade(
         name: "upgraded",
         path: candidate.path.clone(),
         db: scratch.join("upgraded.db"),
+        json: candidate.json,
     };
     // A byte copy: rewriting an APFS clone in place scatters its blocks.
     for suffix in ["", "-wal"] {
@@ -488,7 +515,7 @@ fn upgrade_query(binary: &Binary, roots: &[String]) -> Result<(Value, Option<&'s
         ))
         .output()?;
     let seconds = start.elapsed().as_secs_f64();
-    let end = record(&String::from_utf8_lossy(&out.stdout), "end")?;
+    let (_, end) = answer::read(&String::from_utf8_lossy(&out.stdout)).context("no end record")?;
     let recovery = recovery(&end);
     Ok((
         json!({
@@ -626,6 +653,7 @@ mod tests {
             name,
             path: path.into(),
             db: "unused.db".into(),
+            json: true,
         };
         let old = binary("baseline", "tests/fixtures/claude-only.sh");
         let new = binary("candidate", "/usr/bin/true");
@@ -645,11 +673,33 @@ mod tests {
     }
 
     #[test]
+    fn a_binary_that_prints_text_is_asked_for_json() {
+        let binary = |json| Binary {
+            name: "candidate",
+            path: "unused".into(),
+            db: "x.db".into(),
+            json,
+        };
+        let given = |binary: &Binary, args: &str| -> String {
+            let args: Vec<String> = args.split(' ').map(str::to_owned).collect();
+            let argv = invocation(binary, &[], &args);
+            argv[2..].join(OsStr::new(" ")).into_string().unwrap()
+        };
+        let new = binary(true);
+        assert_eq!(given(&new, "grep -- -x"), "grep --json -- -x");
+        assert_eq!(given(&new, "show s --json"), "show s --json");
+        assert_eq!(given(&new, "grep -- --json"), "grep --json -- --json");
+        assert_eq!(given(&new, "sql q"), "sql q");
+        assert_eq!(given(&binary(false), "grep x"), "grep x");
+    }
+
+    #[test]
     fn a_run_without_an_end_record_reports_how_the_binary_exited() {
         let binary = Binary {
             name: "candidate",
             path: "/usr/bin/false".into(),
             db: "unused.db".into(),
+            json: true,
         };
         let error = run(&binary, &[], &[]).err().unwrap().to_string();
         assert!(error.contains("exit status: 1"), "{error}");

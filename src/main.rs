@@ -1,8 +1,15 @@
 #![warn(clippy::unwrap_used)]
 
+mod answer;
+
+use answer::{More, Page, Summary, emit, merge, rows, searched, status};
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand, builder::RangedU64ValueParser};
-use serde::{Deserialize, Serialize};
+use clap::{
+    Parser, Subcommand,
+    builder::RangedU64ValueParser,
+    error::{ContextKind, ContextValue, ErrorKind},
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sessidx::{
     adapters::{self, Adapter},
@@ -10,9 +17,9 @@ use sessidx::{
     counting::{self, By, Metric},
     discovery::{self, Root, RootKind},
     memory,
-    query::{self, Continuation, Coverage, Filters},
+    output::{Format, Invocation, counted, number},
+    query::{self, Ask, Block, Coverage, EndedBy, Filters, Terms, shown},
     reads,
-    redaction::redact,
     sources::{self, Asked},
     store::{Refresh, Store},
 };
@@ -28,7 +35,7 @@ use std::{
 #[command(
     version,
     about = format!("Local session index for {}", products()),
-    after_help = "Examples:\n  sessidx search 'instruction hash'\n  sessidx grep 'Script error:' --agent codex\n  sessidx show /path/to/session.jsonl:42\n  sessidx count commands --program rg\n  sessidx sql 'SELECT role,count(*) FROM events GROUP BY role'\n  sessidx memory 'review preference'\n  sessidx index\n  sessidx doctor"
+    after_help = "Examples:\n  sessidx search 'instruction hash'\n  sessidx grep 'Script error:' --agent codex\n  sessidx show SESSION:42\n  sessidx count commands --program rg\n  sessidx sql 'SELECT role,count(*) FROM events GROUP BY role'\n  sessidx memory 'review preference'\n  sessidx index\n  sessidx doctor"
 )]
 struct Cli {
     /// Index database to use instead of ~/.cache/sessidx/index.db
@@ -36,6 +43,9 @@ struct Cli {
     db: Option<PathBuf>,
     #[arg(long = "root", global = true, value_name = "SOURCE=PATH", value_parser = root, help = format!("Session directory of an agent ({}), or the shell log file (shell), to read instead of the defaults; repeat for each root", adapters::names()))]
     roots: Vec<Root>,
+    /// Print JSON Lines from search, grep, show, and memory, which print text; the other commands always do
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -92,57 +102,42 @@ impl Roots {
     }
 }
 
-#[derive(clap::Args)]
-struct Page {
-    /// Maximum results per page, 1-1000; a page also ends within 24 KiB
-    #[arg(long, default_value_t = 20, value_parser = RangedU64ValueParser::<usize>::new().range(1..=1000))]
-    limit: usize,
-    /// Continue from the previous end record's `next` with the same command and filters
-    #[arg(long)]
-    cursor: Option<String>,
+/// How many sessions, hits, or sections a page holds unless `--limit` says.
+const LIMIT: usize = 20;
+const MAX_LIMIT: usize = 1000;
+
+fn limit() -> RangedU64ValueParser<usize> {
+    RangedU64ValueParser::new().range(1..=MAX_LIMIT as u64)
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Ranked full-text lookup
+    /// Find sessions by words, best match first, or list the newest
     Search {
-        /// Terms joined with AND, where a bare OR, AND, or NOT is an error; quote a phrase to keep its word order
-        query: String,
+        /// Words and "quoted phrases" that a session holds, in one message or across several; OR separates alternatives, so A B OR C is (A and B) or C, and A (B OR C) is A with either; without any, the newest sessions
+        #[arg(value_name = "TERMS")]
+        query: Option<String>,
         #[command(flatten)]
         filters: Filters,
-        /// Maximum sessions, 1-1000; the result also ends within 24 KiB
-        #[arg(long, default_value_t = 20, value_parser = RangedU64ValueParser::<usize>::new().range(1..=1000))]
+        /// Maximum sessions, 1-1000; the page also ends within 24 KiB
+        #[arg(long, default_value_t = LIMIT, value_parser = limit())]
         limit: usize,
     },
-    /// Regex match over original indexed source ranges; requires narrowing
+    /// Find every record that a regex matches, in the original logs
     Grep {
         /// Regular expression matched against the original source bytes
         pattern: String,
         #[command(flatten)]
         filters: Filters,
-        #[command(flatten)]
-        page: Page,
-    },
-    /// Expand a hit ref or session ID to source records, or to stored redacted messages with --messages
-    Show {
-        /// A hit's ref (path:line), a session ID, a transcript path, or a codex://threads/ID link
-        target: String,
-        /// Records to include on each side of a path:line target
-        #[arg(long, default_value_t = 3)]
-        around: usize,
-        /// Return stored redacted conversation messages instead of raw source records
-        #[arg(long)]
-        messages: bool,
-        /// With --messages, only messages from this speaker (default: user and assistant)
-        #[arg(long, value_enum)]
-        role: Option<query::Role>,
         /// Maximum records per page, 1-1000; a page also ends within 24 KiB
-        #[arg(long, default_value_t = 100, value_parser = RangedU64ValueParser::<usize>::new().range(1..=1000))]
+        #[arg(long, default_value_t = LIMIT, value_parser = limit())]
         limit: usize,
-        /// Continue from the previous end record's `next` with the same target
+        /// Go on from the page whose status gave this, with the same command
         #[arg(long)]
         cursor: Option<String>,
     },
+    /// Read a session's conversation, a range of its lines, or whole records
+    Show(Show),
     /// Aggregate static sites, native failures, denial events, model requests' token usage, or compactions
     Count {
         #[arg(value_enum)]
@@ -160,19 +155,20 @@ enum Command {
     Sql {
         /// One SELECT or WITH statement over the views in src/schema.sql
         query: String,
-        /// Bind one session ID, transcript path, or codex://threads/ link to :session_id and :transcript_id. Use WHERE transcript_id = :transcript_id to filter rows.
+        /// Bind one session ID, reference, transcript path, or codex://threads/ link to :session_id and :transcript_id. Use WHERE transcript_id = :transcript_id to filter rows.
         #[arg(long, value_name = "ID|PATH")]
         bind_session: Option<String>,
     },
     /// Search the memory files Claude Code and Codex keep in this home directory, read now and not indexed
     Memory {
-        /// Terms joined with AND and matched ignoring case within one Markdown section, where a bare OR, AND, or NOT is an error; quote a phrase to keep its word order
+        /// Terms as for search, matched ignoring case within one Markdown section
+        #[arg(value_name = "TERMS")]
         query: String,
         /// Only this agent's memory; repeat for a union
         #[arg(long, value_parser = adapters::agent())]
         agent: Vec<&'static Adapter>,
-        /// Maximum sections, 1-1000; the result also ends within 24 KiB
-        #[arg(long, default_value_t = 20, value_parser = RangedU64ValueParser::<usize>::new().range(1..=1000))]
+        /// Maximum sections, 1-1000; the page also ends within 24 KiB
+        #[arg(long, default_value_t = LIMIT, value_parser = limit())]
         limit: usize,
     },
     /// Refresh the derived index, replacing one an earlier Sessidx wrote
@@ -198,6 +194,34 @@ enum Command {
     },
 }
 
+#[derive(clap::Args)]
+struct Show {
+    /// SESSION for its conversation, SESSION:A-B for everything between two lines, SESSION:LINE for that record whole; a session is its ID, its transcript's path, or a codex://threads/ID link
+    #[arg(required = true, value_name = "TARGET")]
+    targets: Vec<String>,
+    /// Start the conversation of the first target at this line
+    #[arg(long, value_name = "LINE", value_parser = clap::value_parser!(i64).range(0..))]
+    from: Option<i64>,
+    /// Records to add on each side of a SESSION:LINE target, long texts cut as in a range
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    around: usize,
+    /// Only this speaker's messages of a conversation
+    #[arg(long, value_enum)]
+    role: Option<query::Speaker>,
+    /// Print each text of a conversation or a range whole, over as many pages as that takes
+    #[arg(long)]
+    full: bool,
+    /// Print the redacted records in the agent's own JSON shape
+    #[arg(long)]
+    raw: bool,
+    /// Go on inside the first target, from the page whose status gave this
+    #[arg(long)]
+    cursor: Option<String>,
+    /// Refused with what replaced it
+    #[arg(long, hide = true)]
+    messages: bool,
+}
+
 #[derive(Subcommand)]
 enum ArchiveCommand {
     /// Seal the sessions idle for 90 days that the archive does not hold yet as one new pack; the originals stay
@@ -216,10 +240,21 @@ enum ArchiveCommand {
 
 #[derive(Subcommand)]
 enum SkillCommand {
-    /// Print the skill as Markdown
-    Show,
+    /// Print the skill as Markdown, or one of the references it names
+    Show {
+        #[arg(value_enum)]
+        reference: Option<Reference>,
+    },
     /// Link ~/.claude/skills/sessidx and ~/.agents/skills/sessidx to the skill packaged beside this binary
     Install,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Reference {
+    /// The relations that sql reads
+    Sql,
+    /// Counting with count and sql
+    Counting,
 }
 
 fn root(s: &str) -> Result<Root, String> {
@@ -241,13 +276,13 @@ fn root(s: &str) -> Result<Root, String> {
 /// Where a query goes on, bound to that query on one index.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Cursor {
+struct Cursor<T> {
     version: u8,
     scope: String,
-    from: Continuation,
+    from: T,
 }
 
-const CURSOR_VERSION: u8 = 7;
+const CURSOR_VERSION: u8 = 8;
 
 fn scope(db: &rusqlite::Connection, request: &Value) -> Result<String> {
     let mut hash = Sha256::new();
@@ -257,19 +292,19 @@ fn scope(db: &rusqlite::Connection, request: &Value) -> Result<String> {
             r.get(0)
         })?;
     hash.update(instance);
-    Ok(hex::encode(hash.finalize()))
+    Ok(hex::encode(&hash.finalize()[..16]))
 }
 
 /// Where the page that `cursor` asks for starts, or `None` for a first page.
-fn resume(
+fn resume<T: DeserializeOwned>(
     db: &rusqlite::Connection,
     cursor: Option<&str>,
     request: &Value,
-) -> Result<Option<Continuation>> {
+) -> Result<Option<T>> {
     let Some(cursor) = cursor else {
         return Ok(None);
     };
-    let cursor: Cursor = serde_json::from_str(cursor)
+    let cursor: Cursor<T> = serde_json::from_str(cursor)
         .context("invalid cursor; restart the query without --cursor")?;
     anyhow::ensure!(
         cursor.version == CURSOR_VERSION && cursor.scope == scope(db, request)?,
@@ -282,7 +317,7 @@ fn resume(
 fn next(
     db: &rusqlite::Connection,
     request: &Value,
-    from: Option<Continuation>,
+    from: Option<impl Serialize>,
 ) -> Result<Option<String>> {
     from.map(|from| {
         Ok(serde_json::to_string(&Cursor {
@@ -294,102 +329,55 @@ fn next(
     .transpose()
 }
 
-fn emit(kind: &str, value: Value) -> Result<()> {
-    let mut value = value;
-    value
-        .as_object_mut()
-        .context("output record must be an object")?
-        .insert("type".into(), json!(kind));
-    writeln!(io::stdout().lock(), "{}", serde_json::to_string(&value)?)?;
-    Ok(())
-}
-
-/// Adds the fields of `extra` to the object `record`.
-fn merge(record: &mut Value, extra: &impl Serialize) -> Result<()> {
-    if let (Some(record), Value::Object(extra)) =
-        (record.as_object_mut(), serde_json::to_value(extra)?)
-    {
-        record.extend(extra);
-    }
-    Ok(())
-}
-
-fn status(refresh: Option<&Refresh>, coverage: &Coverage) -> Value {
-    json!({
-        "complete": !coverage.incomplete && refresh.is_none_or(|r| !r.incomplete()),
-        "stale": refresh.map(|r| r.stale),
-    })
-}
-
-/// `refresh` is `None` for a command that runs no refresh, whose `stale` is
-/// then null.
-fn end(
-    refresh: Option<&Refresh>,
-    coverage: &Coverage,
-    page: Option<Value>,
-    unit: &str,
-    returned: usize,
-) -> Result<()> {
-    let mut record = page.unwrap_or_else(|| status(refresh, coverage));
-    record["searched"] =
-        json!({"unit":unit,"records":coverage.records,"bytes":coverage.bytes,"returned":returned});
-    record["unavailable_ranges"] = json!(coverage.unavailable_ranges);
-    if record.get("next").is_none() {
-        record["next"] = Value::Null;
-    }
-    if let Some(refresh) = refresh {
-        record["refresh"] = json!(refresh);
-    }
-    if let Some(filtered_out) = &coverage.filtered_out {
-        record["filtered_out"] = json!(filtered_out);
-    }
-    if !coverage.not_recorded.is_empty() {
-        record["not_recorded"] = json!(coverage.not_recorded);
-    }
-    emit("end", record)
-}
-
-/// Writes a query's data records and its `end` record, and returns its exit
-/// code: 0 with data, 1 without.
+/// Writes the records of a maintenance command and its `end` record, and
+/// returns its exit code: 0 with data, 1 without.
 fn finish<T: Serialize>(
     kind: &str,
     records: &[T],
     refresh: Option<&Refresh>,
     coverage: &Coverage,
-    page: Option<Value>,
+    extra: &Value,
     unit: &str,
 ) -> Result<i32> {
     for record in records {
         emit(kind, serde_json::to_value(record)?)?;
     }
-    end(refresh, coverage, page, unit, records.len())?;
+    let returned = match kind {
+        "index" => coverage.records,
+        _ => records.len(),
+    };
+    let mut end = status(refresh, coverage);
+    merge(&mut end, extra)?;
+    end["searched"] = searched(unit, coverage.records, coverage.bytes, returned);
+    end["unavailable_ranges"] = json!(coverage.unavailable_ranges);
+    end["next"] = Value::Null;
+    if let Some(refresh) = refresh {
+        end["refresh"] = json!(refresh);
+    }
+    emit("end", end)?;
     Ok(i32::from(records.is_empty()))
 }
 
-/// Rule: docs/formats.md `page_status`.
-fn finish_page<T: Serialize>(
-    kind: &str,
-    records: &[T],
-    refresh: &Refresh,
-    coverage: &Coverage,
-    cursor: Option<String>,
-    unit: &str,
-) -> Result<i32> {
-    let mut page = status(Some(refresh), coverage);
-    page["returned"] = json!(records.len());
-    if let Some(window) = &coverage.window {
-        page["window"] = json!(window);
-    }
-    match &coverage.ranked {
-        Some(ranked) => merge(&mut page, ranked)?,
-        None => page["more"] = json!(cursor.is_some()),
-    }
-    emit("begin", page.clone())?;
-    page["next"] = json!(cursor);
-    finish(kind, records, Some(refresh), coverage, Some(page), unit)
+/// What every page is read from and printed as.
+struct Call<'a> {
+    path: &'a Path,
+    roots: &'a Roots,
+    format: Format,
+    command: &'a Invocation,
 }
 
-fn run(cli: Cli) -> Result<i32> {
+impl<'a> Call<'a> {
+    fn page(&self, refresh: Option<&'a Refresh>) -> Page<'a> {
+        Page {
+            format: self.format,
+            command: self.command,
+            refresh,
+        }
+    }
+}
+
+fn run(cli: Cli, command: &Invocation) -> Result<i32> {
+    let format = if cli.json { Format::Json } else { Format::Text };
     let home = std::env::home_dir().context("home directory unknown")?;
     let path = cli
         .db
@@ -403,34 +391,33 @@ fn run(cli: Cli) -> Result<i32> {
         },
         given,
     };
+    let call = Call {
+        path: &path,
+        roots: &roots,
+        format,
+        command,
+    };
     match cli.command {
         Command::Search {
             query,
             filters,
             limit,
-        } => search(&path, &roots, &query, filters, limit),
+        } => {
+            let terms = query.as_deref().map(Terms::parse).transpose()?;
+            let (mut store, refresh) = refreshed_snapshot(&path, &roots, &filters.agent)?;
+            let page = call.page(Some(&refresh));
+            match terms {
+                Some(terms) => search(&page, &mut store, &terms, &filters, limit),
+                None => list(&page, &mut store, &filters, limit),
+            }
+        }
         Command::Grep {
             pattern,
             filters,
-            page,
-        } => grep(&path, &roots, &pattern, filters, page),
-        Command::Show {
-            target,
-            around,
-            messages,
-            role,
             limit,
             cursor,
-        } => show(
-            &path,
-            &roots,
-            &target,
-            around,
-            messages,
-            role,
-            limit,
-            cursor.as_deref(),
-        ),
+        } => grep(&call, &pattern, &filters, limit, cursor.as_deref()),
+        Command::Show(asked) => show(&call, asked),
         Command::Count {
             metric,
             by,
@@ -458,7 +445,13 @@ fn run(cli: Cli) -> Result<i32> {
                 !given,
                 "memory reads the memory files under HOME, which --root does not replace; run it with HOME set to another directory to search that one"
             );
-            memory(&home, &agent, &query, limit)
+            memory(
+                &call.page(None),
+                &home,
+                &agent,
+                &Terms::parse(&query)?,
+                limit,
+            )
         }
         Command::Index { full } => index(&path, &roots, full),
         Command::Doctor => doctor(&path, &roots),
@@ -467,9 +460,14 @@ fn run(cli: Cli) -> Result<i32> {
             run_archive(&home, &archive, &roots, command)
         }
         Command::Skill {
-            command: SkillCommand::Show,
+            command: SkillCommand::Show { reference },
         } => {
-            io::stdout().lock().write_all(SKILL.as_bytes())?;
+            let text = match reference {
+                None => SKILL,
+                Some(Reference::Sql) => SQL_REFERENCE,
+                Some(Reference::Counting) => COUNTING_REFERENCE,
+            };
+            io::stdout().lock().write_all(text.as_bytes())?;
             Ok(0)
         }
         Command::Skill {
@@ -496,24 +494,191 @@ fn refreshed_snapshot(
     Ok((store, refresh))
 }
 
-fn search(path: &Path, roots: &Roots, query: &str, filters: Filters, limit: usize) -> Result<i32> {
-    let (mut store, refresh) = refreshed_snapshot(path, roots, &filters.agent)?;
-    let found = query::search(&mut store.db, query, &filters, limit, sessidx::BUDGET)?;
+fn search(
+    page: &Page,
+    store: &mut Store,
+    terms: &Terms,
+    filters: &Filters,
+    limit: usize,
+) -> Result<i32> {
+    let other = other_reading(page.command, terms);
+    let found = query::search(
+        &mut store.db,
+        terms,
+        filters,
+        limit,
+        page.room_beside(other.as_ref().map_or(0, |(note, _)| note.len())),
+        sessidx::BUDGET,
+    )?;
+    let (returned, ranked) = (found.sessions.len(), &found.ranked);
     let coverage = Coverage {
-        incomplete: found.ranked.ended_by.is_some(),
-        records: found.sessions.iter().map(|s| s.hits.len()).sum(),
-        filtered_out: found.filtered_out,
-        ranked: Some(found.ranked),
+        incomplete: ranked.ended_by.is_some(),
         ..Coverage::default()
     };
-    finish_page(
-        "session",
-        &found.sessions,
-        &refresh,
-        &coverage,
-        None,
-        "session_hits",
-    )
+    let mut summary = Summary {
+        here: out_of(returned, ranked.matched_sessions, "session", "sessions"),
+        fields: json!(ranked),
+        end: json!({"searched": searched("session_hits", found.sessions.iter().map(|s| s.hits.len()).sum(), 0, returned)}),
+        ..Summary::default()
+    };
+    read_as(&mut summary, terms, other);
+    match ranked.ended_by {
+        Some(EndedBy::Deadline) => summary.incomplete.push(
+            "the time ran out before sessions that hold the terms only across several messages were found; run this again, or add a distinctive term"
+                .into(),
+        ),
+        ended_by => summary.more = more_sessions(page.command, ended_by, limit),
+    }
+    if ranked.matched_across.is_none() && ranked.ended_by != Some(EndedBy::Deadline) {
+        let found = ranked.matched_sessions;
+        summary.notes.push(format!(
+            "counted here: sessions with all terms in one message; those that hold them only across several were not looked for, which {} does",
+            if found < MAX_LIMIT {
+                format!("a --limit above {found}")
+            } else {
+                "a narrower search".into()
+            }
+        ));
+    }
+    if found.sessions.is_empty() {
+        summary.hints = nothing(page.command, terms, found.nothing.as_ref());
+        if let Some(nothing) = &found.nothing {
+            merge(&mut summary.end, nothing)?;
+        }
+    }
+    page.print(&found.sessions, &coverage, summary)?;
+    Ok(i32::from(returned == 0))
+}
+
+/// The line that gives the other reading of a query, and the command in it.
+fn other_reading(command: &Invocation, terms: &Terms) -> Option<(String, String)> {
+    let other = terms.other.as_ref()?;
+    let command = (command.clone())
+        .operands(vec![other.query.clone()])
+        .to_string();
+    let note = format!("for {} with any of them: {command}", other.shared);
+    Some((note, command))
+}
+
+/// Says how a query with `OR` was read. Rule: docs/formats.md
+/// `search_grammar`.
+fn read_as(summary: &mut Summary, terms: &Terms, other: Option<(String, String)>) {
+    if let Some(reading) = &terms.reading {
+        summary.here += &format!(" · read as {reading}");
+    }
+    if let Some((note, command)) = other {
+        summary.notes.push(note);
+        summary.end["other_reading"] = json!(command);
+    }
+}
+
+fn out_of(returned: usize, all: usize, one: &str, many: &str) -> String {
+    if returned == all {
+        counted(all, one, many)
+    } else {
+        format!("{} of {}", number(returned), counted(all, one, many))
+    }
+}
+
+/// How to see more sessions than the page holds.
+fn more_sessions(command: &Invocation, ended_by: Option<EndedBy>, limit: usize) -> Option<More> {
+    match ended_by? {
+        EndedBy::Limit if limit < MAX_LIMIT => {
+            let higher = (2 * limit).min(MAX_LIMIT);
+            Some(More::Command(
+                command.clone().with("--limit", higher).to_string(),
+            ))
+        }
+        _ => Some(More::Advice(
+            "the page is full, so add a term or narrow with --cwd, --since, --until or --agent",
+        )),
+    }
+}
+
+/// The lines under a search that found nothing: what the filters hid, which
+/// terms no text holds, and what `search` does not read. Rule: docs/formats.md
+/// `search_filtered_out`.
+fn nothing(command: &Invocation, terms: &Terms, why: Option<&query::Nothing>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for id in why.iter().flat_map(|why| &why.session_ids) {
+        let show = command.clone().operands(vec![id.clone()]);
+        lines.push(format!(
+            "{} is a session: {}",
+            shown(id),
+            show.verb("show", &["--root"])
+        ));
+    }
+    let hidden = why.and_then(|why| why.filtered_out.as_ref());
+    if let Some(hidden) = hidden.filter(|hidden| hidden.sessions > 0) {
+        lines.push(format!(
+            "outside the filters the terms match {}:",
+            counted(hidden.sessions, "session", "sessions")
+        ));
+        for (option, sessions) in hidden.without.iter().filter(|(_, n)| **n > 0) {
+            let without = command.clone().without(option);
+            lines.push(format!(
+                "  {} without {option}: {without}",
+                number(*sessions)
+            ));
+        }
+        if hidden.without.values().all(|n| *n == 0) {
+            lines.push("  none by leaving out one filter alone".into());
+        }
+    }
+    let unknown: Vec<&String> = why.iter().flat_map(|why| &why.unknown_terms).collect();
+    for term in &unknown {
+        lines.push(format!("no indexed text holds {}", shown(term)));
+    }
+    let each = terms.each();
+    let sought = unknown.first().map_or(each[0], |term| term.as_str());
+    let words: Vec<String> = sought.split_whitespace().map(regex::escape).collect();
+    let kept = [
+        "--root",
+        "--agent",
+        "--role",
+        "--session-kind",
+        "--since",
+        "--until",
+        "--cwd",
+        "--session",
+    ];
+    let grep = (command.clone())
+        .operands(vec![format!("(?i){}", words.join("\\s+"))])
+        .verb("grep", &kept);
+    lines.push(format!(
+        "search does not read tool output past its first 2 KiB, or text an agent's program injected; grep does: {grep}"
+    ));
+    lines
+}
+
+/// The newest sessions, for a search without terms.
+fn list(page: &Page, store: &mut Store, filters: &Filters, limit: usize) -> Result<i32> {
+    let listing = query::newest(&mut store.db, filters, limit, page.room(), sessidx::BUDGET)?;
+    let returned = listing.sessions.len();
+    let left_out = listing.subagents_left_out;
+    let mut summary = Summary {
+        here: out_of(returned, listing.matched_sessions, "session", "sessions") + ", newest first",
+        more: more_sessions(page.command, listing.ended_by, limit),
+        fields: json!({"matched_sessions": listing.matched_sessions, "subagents_left_out": left_out}),
+        end: json!({"searched": searched("sessions", returned, 0, returned)}),
+        ..Summary::default()
+    };
+    if let Some(ended_by) = listing.ended_by {
+        summary.fields["ended_by"] = json!(ended_by);
+    }
+    if left_out > 0 {
+        let subagents = page.command.clone().with("--session-kind", "subagent");
+        summary.notes.push(format!(
+            "left out: {}; list them with {subagents}",
+            counted(left_out, "subagent session", "subagent sessions")
+        ));
+    }
+    let coverage = Coverage {
+        incomplete: listing.ended_by.is_some(),
+        ..Coverage::default()
+    };
+    page.print(&listing.sessions, &coverage, summary)?;
+    Ok(i32::from(returned == 0))
 }
 
 fn source_errors(refresh: &mut Refresh, coverage: &mut Coverage, asked: &Asked) {
@@ -530,71 +695,136 @@ fn source_errors(refresh: &mut Refresh, coverage: &mut Coverage, asked: &Asked) 
     refresh.answer(asked);
 }
 
-fn grep(path: &Path, roots: &Roots, pattern: &str, filters: Filters, page: Page) -> Result<i32> {
-    anyhow::ensure!(
-        filters.narrowed(),
-        "grep requires a narrowing filter: add --since, --until, --cwd, --session, or --agent"
-    );
-    let (mut store, mut refresh) = refreshed_snapshot(path, roots, &filters.agent)?;
-    let db = &mut store.db;
-    let request = json!(["grep", path, pattern, filters]);
-    let from = resume(db, page.cursor.as_deref(), &request)?;
-    let (hits, mut coverage) = query::scan(
-        db,
-        pattern,
-        &filters,
-        page.limit,
-        from.as_ref(),
-        sessidx::BUDGET,
-    )?;
-    let cursor = next(db, &request, coverage.continuation.take())?;
-    source_errors(
-        &mut refresh,
-        &mut coverage,
-        &roots.asked(&filters.agent, false),
-    );
-    finish_page("hit", &hits, &refresh, &coverage, cursor, "source_ranges")
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "CLI show options pass directly to the query without a wrapper struct"
-)]
-fn show(
-    path: &Path,
-    roots: &Roots,
-    target: &str,
-    around: usize,
-    messages: bool,
-    role: Option<query::Role>,
+fn grep(
+    call: &Call,
+    pattern: &str,
+    filters: &Filters,
     limit: usize,
     cursor: Option<&str>,
 ) -> Result<i32> {
+    let asked = json!(["grep", call.path, pattern, filters]);
+    let (mut store, mut refresh) = refreshed_snapshot(call.path, call.roots, &filters.agent)?;
+    let db = &mut store.db;
+    let from = resume(db, cursor, &asked)?;
+    let room = call.page(Some(&refresh)).room();
+    let (hits, mut coverage) = query::scan(
+        db,
+        pattern,
+        filters,
+        limit,
+        from.as_ref(),
+        room,
+        sessidx::BUDGET,
+    )?;
+    let roots = call.roots.asked(&filters.agent, false);
+    source_errors(&mut refresh, &mut coverage, &roots);
+    let next = next(db, &asked, coverage.continuation.take())?;
+    let page = call.page(Some(&refresh));
+    let more = (next.as_ref()).map(|next| continued(page.command.clone(), next));
+    let mut summary = Summary {
+        here: format!(
+            "{} in {} read",
+            counted(hits.len(), "matching record", "matching records"),
+            number(coverage.records)
+        ),
+        more,
+        end: json!({
+            "next": next,
+            "searched": searched("source_ranges", coverage.records, coverage.bytes, hits.len()),
+        }),
+        ..Summary::default()
+    };
+    if coverage.out_of_time {
+        let left = coverage.records_left.map_or_else(
+            || "before every selected record was read".into(),
+            |left| format!("with at most {} left", counted(left, "record", "records")),
+        );
+        summary.incomplete.push(format!(
+            "the time ran out {left}; go on with the next command, or narrow with --session, --cwd, --since or --agent"
+        ));
+    }
+    if hits.iter().any(|hit| !hit.cut.is_empty()) {
+        summary.notes.push(
+            "a match in a part of a record that show leaves out is in show REFERENCE --raw".into(),
+        );
+    }
+    page.print(&hits, &coverage, summary)?;
+    Ok(i32::from(hits.is_empty()))
+}
+
+/// The command for the page that starts at `cursor`.
+fn continued(command: Invocation, cursor: &str) -> More {
+    More::Command(command.with("--cursor", cursor).to_string())
+}
+
+fn show(call: &Call, asked: Show) -> Result<i32> {
     anyhow::ensure!(
-        messages || role.is_none(),
-        "--role applies to show --messages"
+        !asked.messages,
+        "--messages is gone: show SESSION prints the conversation, and --full its messages whole"
     );
-    let (store, mut refresh) = refreshed_snapshot(path, roots, &[])?;
+    let (store, mut refresh) = refreshed_snapshot(call.path, call.roots, &[])?;
     let db = &store.db;
-    let request = if messages {
-        json!(["show_messages", path, target, around, role])
-    } else {
-        json!(["show", path, target, around])
+    let place = |target: &str| json!(["show", call.path, target, asked.around, asked.raw]);
+    let ask = Ask {
+        place: resume(db, asked.cursor.as_deref(), &place(&asked.targets[0]))?,
+        targets: asked.targets.clone(),
+        from: asked.from,
+        around: asked.around,
+        role: asked.role,
+        full: asked.full,
+        raw: asked.raw,
     };
-    let from = resume(db, cursor, &request)?;
-    let (hits, mut coverage) = if messages {
-        query::show_messages(db, target, around, role, limit, from.as_ref())?
-    } else {
-        query::show(db, target, around, limit, from.as_ref())?
+    // A continuation can name every target again.
+    let mut reading = query::show(db, &ask, call.page(Some(&refresh)).room())?;
+    let shown = reading.blocks.len();
+    let named = |block: &Block| matches!(block, Block::Session(_) | Block::Named(_));
+    let empty = reading.blocks.iter().all(named);
+    let (mut cursor, mut more) = (None, None);
+    if let Some(rest) = reading.next.take() {
+        cursor = next(db, &place(&rest.targets[0]), rest.place)?;
+        let mut command = call.command.clone().without("--from").without("--cursor");
+        if let Some(from) = rest.from {
+            command = command.with("--from", from);
+        }
+        command = command.operands(rest.targets);
+        more = Some(match &cursor {
+            Some(cursor) => continued(command, cursor),
+            None => More::Command(command.to_string()),
+        });
+    }
+    let mut incomplete = Vec::new();
+    if reading.failed > 0 {
+        incomplete.push(format!(
+            "{} could not be opened, each with its error in its place",
+            counted(reading.failed, "target", "targets")
+        ));
+    }
+    if let Some(record) = &reading.cut {
+        let whole = call.command.clone().verb("show", &["--root", "--raw"]);
+        incomplete.push(format!(
+            "the record {record} is longer than a page, so a part of it is left out; {} prints it whole",
+            whole.operands(vec![record.clone()])
+        ));
+    }
+    let coverage = &mut reading.coverage;
+    source_errors(&mut refresh, coverage, &call.roots.asked(&[], false));
+    let summary = Summary {
+        here: reading.here,
+        end: json!({
+            "next": cursor,
+            "searched": searched("texts", coverage.records, coverage.bytes, shown),
+        }),
+        more,
+        incomplete,
+        ..Summary::default()
     };
-    let (kind, unit) = if messages {
-        ("message", "messages")
+    call.page(Some(&refresh))
+        .print(&reading.blocks, coverage, summary)?;
+    Ok(if reading.failed == ask.targets.len() {
+        2
     } else {
-        ("record", "source_ranges")
-    };
-    let cursor = next(db, &request, coverage.continuation.take())?;
-    source_errors(&mut refresh, &mut coverage, &roots.asked(&[], false));
-    finish_page(kind, &hits, &refresh, &coverage, cursor, unit)
+        i32::from(empty)
+    })
 }
 
 fn count(
@@ -608,25 +838,18 @@ fn count(
     counting::check(metric, by, program, filters)?;
     let (store, refresh) = refreshed_snapshot(path, roots, &filters.agent)?;
     let db = &store.db;
-    let rows = counting::count(db, metric, by, program, filters)?;
+    let counts = counting::count(db, metric, by, program, filters)?;
     // The sessions the filters on sessions keep; a time window is not one.
     let (sessions, args) = filters.session_sql(db)?;
     let not_recorded = sources::not_recorded(metric.reads().iter().copied(), |adapter| {
         let args = std::iter::once(adapter.name.to_owned().into()).chain(args.clone());
         covers(db, &sessions, args)
     })?;
-    finish(
-        "count",
-        &rows,
-        Some(&refresh),
-        &Coverage {
-            records: rows.len(),
-            not_recorded,
-            ..Coverage::default()
-        },
-        None,
-        "aggregate_rows",
-    )
+    let coverage = Coverage {
+        not_recorded,
+        ..Coverage::default()
+    };
+    rows(&counts, &refresh, &coverage)
 }
 
 /// Whether a session of the agent named by the first of `args` passes
@@ -656,17 +879,14 @@ fn doctor(path: &Path, roots: &Roots) -> Result<i32> {
         &[doctor],
         Some(&refresh),
         &Coverage::default(),
-        None,
+        &Value::Null,
         "diagnostic",
     )
 }
 
 fn sql(path: &Path, roots: &Roots, query: &str, bind_session: Option<&str>) -> Result<i32> {
     let (mut store, mut refresh) = refreshed_snapshot(path, roots, &[])?;
-    let rows: Vec<Value> = counting::sql(&mut store.db, query, bind_session)?
-        .into_iter()
-        .map(|row| json!({"data":row}))
-        .collect();
+    let selected = counting::sql(&mut store.db, query, bind_session)?;
     // Which relations the statement reads is known once it has run.
     let read = reads::reads(&mut store.db, query)?;
     let typed = read
@@ -680,43 +900,62 @@ fn sql(path: &Path, roots: &Roots, query: &str, bind_session: Option<&str>) -> R
     let not_recorded = sources::not_recorded(read, |adapter| {
         covers(&store.db, "1", [adapter.name.to_owned().into()])
     })?;
-    finish(
-        "row",
-        &rows,
-        Some(&refresh),
-        &Coverage {
-            records: rows.len(),
-            not_recorded,
-            ..Coverage::default()
-        },
-        None,
-        "sql_rows",
-    )
+    let coverage = Coverage {
+        not_recorded,
+        ..Coverage::default()
+    };
+    rows(&selected, &refresh, &coverage)
 }
 
 /// Rule: docs/formats.md `memory_page`.
-fn memory(home: &Path, agents: &[&Adapter], query: &str, limit: usize) -> Result<i32> {
-    let mut found = memory::search(home, agents, query, Instant::now() + sessidx::BUDGET)?;
+fn memory(
+    page: &Page,
+    home: &Path,
+    agents: &[&Adapter],
+    terms: &Terms,
+    limit: usize,
+) -> Result<i32> {
+    let mut found = memory::search(home, agents, terms, Instant::now() + sessidx::BUDGET);
     let matched = found.hits.len();
-    let ended_by = memory::page(&mut found.hits, limit);
-    let complete = ended_by.is_none() && found.unreadable.is_empty() && found.files_left == 0;
-    let mut status = json!({"complete": complete, "stale": null, "returned": found.hits.len(), "matched_sections": matched});
+    let other = other_reading(page.command, terms);
+    let room = page.room_beside(other.as_ref().map_or(0, |(note, _)| note.len()));
+    let ended_by = memory::page(&mut found.hits, limit, room);
+    let returned = found.hits.len();
+    let mut read = searched("memory_sections", found.sections, found.bytes, returned);
+    read["files"] = json!(found.files);
+    let mut summary = Summary {
+        here: format!(
+            "{} in {}",
+            out_of(returned, matched, "section", "sections"),
+            counted(found.files, "memory file", "memory files")
+        ),
+        fields: json!({"matched_sections": matched}),
+        end: json!({
+            "searched": read,
+            "stores": found.stores,
+            "unreadable": found.unreadable,
+            "files_left": found.files_left,
+        }),
+        incomplete: found.incomplete(),
+        ..Summary::default()
+    };
+    read_as(&mut summary, terms, other);
     if let Some(ended_by) = ended_by {
-        status["ended_by"] = json!(ended_by);
+        summary.fields["ended_by"] = json!(ended_by);
+        summary.more = Some(match ended_by {
+            memory::EndedBy::Limit if limit < MAX_LIMIT => {
+                let higher = (2 * limit).min(MAX_LIMIT);
+                More::Command(page.command.clone().with("--limit", higher).to_string())
+            }
+            _ => More::Advice("the page is full, so add a term or narrow with --agent"),
+        });
     }
-    emit("begin", status.clone())?;
-    for hit in &found.hits {
-        emit("memory", serde_json::to_value(hit)?)?;
-    }
-    let mut end = status;
-    end["next"] = Value::Null;
-    end["searched"] = json!({"unit": "memory_sections", "records": found.sections, "bytes": found.bytes, "returned": found.hits.len(), "files": found.files});
-    end["unavailable_ranges"] = json!(0);
-    end["stores"] = json!(found.stores);
-    end["unreadable"] = json!(found.unreadable);
-    end["files_left"] = json!(found.files_left);
-    emit("end", end)?;
-    Ok(i32::from(found.hits.is_empty()))
+    let coverage = Coverage {
+        incomplete: ended_by.is_some() || !summary.incomplete.is_empty(),
+        ..Coverage::default()
+    };
+    page.print(&found.hits, &coverage, summary)?;
+    Ok(i32::from(returned == 0))
 }
 
 fn index(path: &Path, roots: &Roots, full: bool) -> Result<i32> {
@@ -727,16 +966,17 @@ fn index(path: &Path, roots: &Roots, full: bool) -> Result<i32> {
         report.changed = sources::changed(&store.db, &report.observed, &[])?;
     }
     report.answer(&roots.asked(&[], false));
-    emit("index", serde_json::to_value(&report)?)?;
-    end(
+    let coverage = Coverage {
+        records: report.records,
+        ..Coverage::default()
+    };
+    finish(
+        "index",
+        &[&report],
         Some(&report),
-        &Coverage {
-            records: report.records,
-            ..Coverage::default()
-        },
-        None,
+        &coverage,
+        &Value::Null,
         "source_records",
-        report.records,
     )?;
     Ok(if report.stale { 2 } else { 0 })
 }
@@ -764,16 +1004,12 @@ fn run_archive(home: &Path, archive: &Path, roots: &Roots, command: ArchiveComma
         bytes: packs.iter().map(|pack| pack.bytes).sum(),
         ..Coverage::default()
     };
-    let mut page = status(None, &coverage);
-    if let Some(report) = &report {
-        merge(&mut page, report)?;
-    }
     let code = finish(
         "pack",
         &packs,
         None,
         &coverage,
-        Some(page),
+        &json!(report),
         "archive_members",
     )?;
     Ok(match (coverage.incomplete, report) {
@@ -785,6 +1021,8 @@ fn run_archive(home: &Path, archive: &Path, roots: &Roots, command: ArchiveComma
 }
 
 const SKILL: &str = include_str!("../skills/sessidx/SKILL.md");
+const SQL_REFERENCE: &str = include_str!("../skills/sessidx/references/sql.md");
+const COUNTING_REFERENCE: &str = include_str!("../skills/sessidx/references/counting.md");
 
 /// The binary's path is taken as it was run, not resolved, so that run through
 /// Homebrew's `bin` link the skill links point through its `share` link and
@@ -833,16 +1071,8 @@ fn install_skill(home: &Path) -> Result<i32> {
             records: links.len(),
             ..Coverage::default()
         },
-        None,
+        &Value::Null,
         "skill_paths",
-    )
-}
-
-fn fail(message: &str) -> io::Result<()> {
-    writeln!(
-        io::stdout().lock(),
-        "{}",
-        json!({"type":"end","complete":false,"stale":null,"next":null,"searched":{"unit":null,"records":0,"bytes":0,"returned":0},"error":redact(message)})
     )
 }
 
@@ -854,13 +1084,31 @@ fn closed_stdout(e: &anyhow::Error) -> bool {
     })
 }
 
+/// What prints the lines that a caller asked `show` for with an option of
+/// another command. Rule: docs/formats.md `show_views`.
+fn part_of_a_session(command: &Invocation, error: &clap::Error) -> Option<&'static str> {
+    let Some(ContextValue::String(option)) = error.get(ContextKind::InvalidArg) else {
+        return None;
+    };
+    (command.verb == "show"
+        && error.kind() == ErrorKind::UnknownArgument
+        && ["--to", "--until", "--limit"].contains(&&**option))
+    .then_some("show SESSION:A-B prints the lines from A to B")
+}
+
 fn main() {
+    let args = std::env::args_os().skip(1);
+    let args: Vec<String> = args.map(|arg| arg.to_string_lossy().into_owned()).collect();
+    // Also where the parser refuses what stands around it.
+    let mut options = args.iter().take_while(|arg| *arg != "--");
+    let json = options.any(|arg| arg == "--json");
+    let command = Invocation::new(args);
     let code = match Cli::try_parse() {
-        Ok(cli) => match run(cli) {
+        Ok(cli) => match run(cli, &command) {
             Ok(code) => code,
             Err(e) if closed_stdout(&e) => 0,
             Err(e) => {
-                let _ = fail(&format!("{e:#}"));
+                let _ = answer::fail(&command, json, &format!("{e:#}"));
                 2
             }
         },
@@ -868,12 +1116,17 @@ fn main() {
             let code = e.exit_code();
             // Help and version text are static; a bare `sessidx` gets the
             // help as text too, though it still exits 2.
-            let _ = if code == 0
-                || e.kind() == clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            let _ = if code == 0 || e.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
             {
                 write!(io::stdout().lock(), "{e}")
             } else {
-                fail(&e.to_string())
+                let message = e.to_string();
+                let message = message.strip_prefix("error: ").unwrap_or(&message);
+                let message = match part_of_a_session(&command, &e) {
+                    Some(advice) => format!("{advice}; {message}"),
+                    None => message.to_owned(),
+                };
+                answer::fail(&command, json, &message)
             };
             code
         }

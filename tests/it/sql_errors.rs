@@ -315,7 +315,7 @@ fn a_name_that_does_not_exist_is_answered_with_every_relation_and_column() {
         ] {
             assert!(error.contains(listed), "{error}");
         }
-        assert!(error.ends_with("run `sessidx skill show`"), "{error}");
+        assert!(error.ends_with("run `sessidx skill show sql`"), "{error}");
     }
     // Any other error stays SQLite's own.
     let other = fail("SELECT abs(-9223372036854775808)");

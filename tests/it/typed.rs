@@ -141,7 +141,10 @@ fn a_deleted_or_moved_shell_log_counts_as_a_clean_index_of_the_roots_given() {
         );
         let end = records.last().unwrap();
         let (complete, stale) = (end["complete"].clone(), end["stale"].clone());
-        let rows: Vec<Value> = records.into_iter().filter(|r| r["type"] == "row").collect();
+        let rows: Vec<Value> = records
+            .into_iter()
+            .filter(|r| r.get("sessidx").is_none())
+            .collect();
         (rows, complete, stale)
     };
 
@@ -194,7 +197,7 @@ fn a_shell_log_that_cannot_be_checked_keeps_its_rows_and_leaves_results_stale() 
     let records = query(&select, 0);
     let full = query(&["index", "--full"], 2);
     searchable(0o700);
-    assert_eq!(records[0]["data"]["command"], "git");
+    assert_eq!(records[0]["command"], "git");
     let end = records.last().unwrap();
     assert_eq!(
         (&end["complete"], &end["stale"]),

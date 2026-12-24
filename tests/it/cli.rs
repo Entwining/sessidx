@@ -19,9 +19,7 @@ fn cli_static_help_and_version_preserve_locators_and_errors_redact_values() {
     let help = invoke(&["--help"]);
     assert_eq!(help.status.code(), Some(0));
     assert!(help.stderr.is_empty());
-    assert!(
-        String::from_utf8_lossy(&help.stdout).contains("sessidx show /path/to/session.jsonl:42")
-    );
+    assert!(String::from_utf8_lossy(&help.stdout).contains("sessidx show SESSION:42"));
     // With no arguments the same help is printed, exiting 2; a global option
     // without a command is still an argument error.
     let bare = shell(&serial, &format!("'{}'", env!("CARGO_BIN_EXE_sessidx")))
@@ -229,8 +227,24 @@ fn cli_rejects_malformed_values_in_one_end_record_naming_the_flag() {
             vec!["'--limit <LIMIT>'", "1..=1000"],
         ),
         (
-            vec!["show", "x", "--limit", "1001"],
+            vec!["grep", "x", "--limit", "1001"],
             vec!["'--limit <LIMIT>'", "1..=1000"],
+        ),
+        (
+            vec!["show", "x", "--limit", "10"],
+            vec!["show SESSION:A-B prints the lines from A to B; unexpected argument '--limit'"],
+        ),
+        (
+            vec!["show", "x", "--from", "4", "--to=9"],
+            vec!["show SESSION:A-B prints", "unexpected argument '--to'"],
+        ),
+        (
+            vec!["show", "x", "--program", "rg"],
+            vec!["unexpected argument '--program'"],
+        ),
+        (
+            vec!["show", "x", "--messages"],
+            vec!["--messages is gone", "show SESSION", "--full"],
         ),
         (
             vec!["count", "commands", "--by", "agent,week,foo"],
@@ -262,11 +276,11 @@ fn cli_rejects_malformed_values_in_one_end_record_naming_the_flag() {
         ),
         (
             vec!["grep", "x", "--since", "2026-13-01"],
-            vec!["'--since <TIME>'", "RFC 3339 or YYYY-MM-DD"],
+            vec!["'--since <TIME>'", "YYYY-MM-DDTHH:MM[:SS] in UTC"],
         ),
         (
-            vec!["search", "x", "--until", "yesterday"],
-            vec!["'--until <TIME>'", "RFC 3339 or YYYY-MM-DD"],
+            vec!["search", "x", "--until", "2026-10-01T08"],
+            vec!["'--until <TIME>'", "or RFC 3339"],
         ),
         (
             vec!["count", "commands", "--by", "agent", "--by", "model"],
@@ -293,11 +307,14 @@ fn cli_rejects_malformed_values_in_one_end_record_naming_the_flag() {
         assert!(!db.exists(), "{args:?} opened the store");
         let rows = stream(&out, 2);
         let error = rows[0]["error"].as_str().unwrap();
-        for part in expected {
+        for part in &expected {
             assert!(error.contains(part), "{args:?}: {error}");
         }
         assert!(!error.contains('\u{1b}'), "{args:?}: {error}");
         assert!(out.stderr.is_empty());
+        let advice = "SESSION:A-B prints";
+        let advised = expected.iter().any(|part| part.contains(advice));
+        assert_eq!(error.contains(advice), advised, "{error}");
     }
 }
 
@@ -355,7 +372,7 @@ fn empty_grep_show_count_and_sql_results_exit_one_with_a_complete_end() {
     let (_dir, store, roots) = three_agents();
     for args in [
         vec!["grep", "absentneedle", "--agent", "claude"],
-        vec!["show", "claude-session", "--messages", "--role", "system"],
+        vec!["show", "claude-session", "--role", "assistant"],
         vec!["count", "commands", "--agent", "pi"],
         vec!["sql", "SELECT 1 AS n WHERE 0"],
     ] {
@@ -365,9 +382,11 @@ fn empty_grep_show_count_and_sql_results_exit_one_with_a_complete_end() {
                 .unwrap(),
             1,
         );
-        assert_eq!(rows.len(), 1, "{args:?}");
-        assert_eq!(rows[0]["complete"], true, "{args:?}");
-        assert!(rows[0].get("error").is_none(), "{args:?}");
+        // Of a session without such a message, `show` prints what names it.
+        assert_eq!(rows.len(), if args[0] == "show" { 2 } else { 1 });
+        let end = rows.last().unwrap();
+        assert_eq!(end["complete"], true, "{args:?}");
+        assert!(end.get("error").is_none(), "{args:?}");
     }
 }
 
@@ -383,18 +402,6 @@ fn unmatched_session_selectors_fail_naming_the_selector() {
     );
     let deleted = roots[0].path.join("deleted-session.jsonl");
     let deleted = deleted.to_str().unwrap();
-    let first = stream(
-        &sessidx(
-            &serial,
-            &store.path,
-            &roots,
-            &["show", deleted, "--limit", "1"],
-        )
-        .output()
-        .unwrap(),
-        0,
-    );
-    let cursor = first.last().unwrap()["next"].as_str().unwrap().to_owned();
     fs::remove_file(deleted).unwrap();
     let absent = roots[0].path.join("absent.jsonl");
     let absent = absent.to_str().unwrap();
@@ -416,10 +423,7 @@ fn unmatched_session_selectors_fail_naming_the_selector() {
             vec!["search", "sharedneedle", "--session", "claude-sess"],
         ),
         (absent, vec!["show", &absent_ref]),
-        (
-            deleted,
-            vec!["show", deleted, "--limit", "1", "--cursor", &cursor],
-        ),
+        (deleted, vec!["show", deleted]),
     ] {
         let rows = stream(
             &sessidx(&serial, &store.path, &roots, &args)
@@ -464,8 +468,8 @@ fn provenance_labels_are_unredacted_and_none_when_absent() {
     );
     let shown: Vec<Value> = rows
         .iter()
-        .filter(|r| r["type"] == "row")
-        .map(|r| r["data"].clone())
+        .filter(|r| r.get("sessidx").is_none())
+        .map(Clone::clone)
         .collect();
     let stored: Vec<Value> = store
         .db
@@ -515,7 +519,7 @@ fn sql_answers_after_refreshing_the_index() {
         .unwrap(),
         0,
     );
-    assert_eq!(rows[0]["data"]["max_ts"], "2026-10-02T00:00:00.000Z");
+    assert_eq!(rows[0]["max_ts"], "2026-10-02T00:00:00.000Z");
     assert_eq!(rows[1]["stale"], false);
 }
 
@@ -536,14 +540,11 @@ fn sql_binds_one_session_and_refuses_ambiguous_or_unused_bindings() {
     let first = roots[0].path.join("one.jsonl");
     let second = roots[0].path.join("two.jsonl");
     let single = sql(&["sql", "--bind-session", link, query], 0);
-    assert_eq!(single[0]["data"]["path"], json!(first));
+    assert_eq!(single[0]["path"], json!(first));
     // A second transcript of the same parent: parts of one session.
     fs::write(&second, fixture).unwrap();
     let rows = sql(&["sql", "--bind-session", link, by_session], 0);
-    assert_eq!(
-        rows[1]["data"],
-        json!({"path": second, "id": "codex-fixture"})
-    );
+    assert_eq!(rows[1], json!({"path": second, "id": "codex-fixture"}));
     let parts = sql(&["sql", "--bind-session", link, query], 2);
     let error = parts[0]["error"].as_str().unwrap();
     assert!(
@@ -554,7 +555,7 @@ fn sql_binds_one_session_and_refuses_ambiguous_or_unused_bindings() {
     for path in [&first, &second] {
         let path = path.to_str().unwrap();
         let rows = sql(&["sql", "--bind-session", path, query], 0);
-        assert_eq!(rows[0]["data"]["path"], path);
+        assert_eq!(rows[0]["path"], path);
         assert_eq!(rows.len(), 2);
     }
     // Under another parent the ID names two sessions, whatever is read.
@@ -622,10 +623,7 @@ fn sql_counts_chinese_words_through_fts_query() {
     };
     let (rows, exit) = count("fts_query('权限拒绝')");
     assert_eq!(exit, 0, "{rows:?}");
-    assert_eq!(
-        rows[0]["data"],
-        json!({"agent":"claude","role":"user","events":1})
-    );
+    assert_eq!(rows[0], json!({"agent":"claude","role":"user","events":1}));
     assert_eq!(rows[1]["complete"], true);
     // The index holds Chinese spaced, so the raw phrase matches nothing while
     // the result is complete.
@@ -635,33 +633,94 @@ fn sql_counts_chinese_words_through_fts_query() {
     assert_eq!(rows[0]["complete"], true);
 }
 
+/// `search` and `fts_query` read one grammar, and what they refuse says how to
+/// write it instead. Rule: docs/formats.md `search_grammar`.
 #[test]
-fn search_and_fts_query_refuse_bare_operator_words() {
+fn search_and_fts_query_read_one_grammar() {
     let serial = serial();
     let (_dir, store, roots) = three_agents();
-    let refused = |args: &[&str], word: &str| {
-        let records = stream(
-            &sessidx(&serial, &store.path, &roots, args)
-                .output()
-                .unwrap(),
-            2,
-        );
-        let error = records[0]["error"].as_str().unwrap().to_owned();
-        for part in [
-            "joined with AND".to_owned(),
-            "run one search per alternative".to_owned(),
-            format!("quote the word as \"{word}\""),
-        ] {
-            assert!(error.contains(&part), "{error}");
-        }
+    let run = |args: &[&str], exit| {
+        let out = sessidx(&serial, &store.path, &roots, args)
+            .output()
+            .unwrap();
+        stream(&out, exit)
     };
-    for word in ["OR", "AND", "NOT"] {
-        refused(&["search", &format!("sharedneedle {word} other")], word);
+    for (query, sessions) in [
+        ("sharedneedle OR other", 3),
+        ("other OR absent sharedneedle OR sharedneedle", 3),
+        ("sharedneedle AND other", 0),
+        ("sharedneedle => sharedneedle", 3),
+        ("\"OR\"", 0),
+        ("sharedneedle()", 3),
+        ("sharedneedle (other OR absent)", 0),
+        ("(absent OR sharedneedle) (sharedneedle OR other)", 3),
+        ("(sharedneedle other) OR sharedneedle", 3),
+        ("(sharedneedle", 3),
+    ] {
+        let found = run(&["search", query], i32::from(sessions == 0));
+        assert_eq!(found.last().unwrap()["matched_sessions"], sessions);
+        let sql = "SELECT count(DISTINCT transcript_id) AS n FROM events WHERE id IN (SELECT rowid FROM fts WHERE fts MATCH fts_query('QUERY'))";
+        assert_eq!(
+            run(&["sql", &sql.replace("QUERY", query)], 0)[0]["n"],
+            sessions,
+            "{query}"
+        );
     }
-    refused(
-        &["sql", "SELECT fts_query('sharedneedle OR other') AS q"],
-        "OR",
-    );
+    let read = |query: &str| run(&["search", query], 0)[0].clone();
+    assert!(read("sharedneedle")["type"] == "session");
+    let end = run(&["search", "sharedneedle AND a OR sharedneedle"], 0)
+        .pop()
+        .unwrap();
+    assert_eq!(end["read_as"], "(sharedneedle AND a) OR sharedneedle");
+    for (query, parts) in [
+        (
+            "sharedneedle NOT other",
+            ["NOT is not an operator", "quote it as \"NOT\""],
+        ),
+        (
+            "(sharedneedle OR other a",
+            [
+                "no other half, at (sharedneedle OR other a;",
+                "`A (B OR C)`",
+            ],
+        ),
+        (
+            "sharedneedle OR other) a",
+            ["no other half, at other);", "`A (B OR C)`"],
+        ),
+        (
+            "sharedneedle ( OR other)",
+            ["OR needs a term on both sides", "quote it as \"OR\""],
+        ),
+        (
+            "(a OR b) (a OR b) (a OR b) (a OR b) (a OR b) (a OR b) (a OR b)",
+            ["more than 64 alternatives", "give fewer in each"],
+        ),
+        (
+            "sharedneedle OR",
+            ["OR needs a term on both sides", "quote it as \"OR\""],
+        ),
+        (
+            "OR sharedneedle",
+            ["OR needs a term on both sides", "quote it as \"OR\""],
+        ),
+        (
+            "=> --",
+            [
+                "holds no letter or digit",
+                "sessidx grep matches punctuation",
+            ],
+        ),
+        (" ", ["the query is empty", "leave them out"]),
+    ] {
+        let sql = format!("SELECT fts_query('{query}') AS q");
+        for args in [["search", query], ["sql", &sql]] {
+            let error = run(&args, 2)[0]["error"].as_str().unwrap().to_owned();
+            for part in parts {
+                assert!(error.contains(part), "{args:?}: {error}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -690,8 +749,10 @@ fn sql_reads_without_holding_the_writer_lock() {
     stream(&child.wait_with_output().unwrap(), 2);
 }
 
+/// A record names the message that asked for it. Rule: docs/formats.md
+/// `asked_message`.
 #[test]
-fn a_complete_window_links_to_the_question_and_a_later_correction() {
+fn a_record_links_to_the_message_that_asked_for_it() {
     let guard = serial();
     let lines = [
         ("user", "原来的要求是保留所有记录。"),
@@ -701,17 +762,12 @@ fn a_complete_window_links_to_the_question_and_a_later_correction() {
         ("user", "改主意了。Revoke it instead."),
         ("user", "Please confirm the change."),
     ];
-    let data: String = lines
-        .iter()
-        .enumerate()
+    let data: String = (lines.iter().enumerate())
         .map(|(i, (role, text))| {
-            format!(
-                "{}\n",
-                json!({
-                    "type":role,"uuid":format!("m{i}"),"sessionId":"plan",
-                    "message":{"role":role,"content":text}
-                })
-            )
+            let message = json!({"role":role,"content":text});
+            let record =
+                json!({"type":role,"uuid":format!("m{i}"),"sessionId":"plan","message":message});
+            format!("{record}\n")
         })
         .collect();
     let (_dir, store, roots) = indexed_files(&CLAUDE, &[("plan", &data)]);
@@ -721,82 +777,23 @@ fn a_complete_window_links_to_the_question_and_a_later_correction() {
             exit,
         )
     };
-    let path = roots[0].path.join("plan.jsonl");
-    let reference = |n| format!("{}:{n}", path.display());
     for words in ["权限", "api权限", r#""keep temporary""#, "权限 access"] {
         let hits = invoke(&["search", words], 0);
-        assert_eq!(hits[0]["hits"][0]["ref"], reference(3));
+        assert_eq!(hits[0]["hits"][0]["ref"], "plan:3");
     }
     assert_eq!(invoke(&["search", "限权"], 1)[0]["matched_sessions"], 0);
-    let window = json!({"first_line":2,"last_line":4,"last_event_line":6,"previous_user":reference(1),"next_user":reference(5)});
-    for args in [
-        &[][..],
-        &["--messages", "--role", "assistant"],
-        &["--messages", "--role", "user"],
-    ] {
-        let target = reference(3);
-        let mut cmd = vec!["show", &target, "--around", "1"];
-        cmd.extend_from_slice(args);
-        let page = invoke(&cmd, if args.last() == Some(&"user") { 1 } else { 0 });
-        let end = page.last().unwrap();
-        assert_eq!(end["complete"], true);
-        assert_eq!(end["window"], window);
-    }
-    let page = invoke(&["show", &reference(3), "--around", "2", "--limit", "1"], 0);
-    let end = page.last().unwrap();
-    assert_eq!(end["window"]["previous_user"], Value::Null);
-    assert_eq!(end["window"]["next_user"], reference(6));
-    let next = invoke(&["show", &reference(5), "--messages", "--around", "0"], 0);
-    assert_eq!(next[0]["text"], lines[4].1);
-    assert!(
-        invoke(&["show", "plan"], 0)
-            .last()
-            .unwrap()
-            .get("window")
-            .is_none()
-    );
-    let overview = invoke(
-        &[
-            "sql",
-            "--bind-session",
-            "plan",
-            "SELECT DISTINCT line_no FROM events WHERE transcript_id=:transcript_id AND role='user' AND synthetic=0 ORDER BY line_no",
-        ],
-        0,
-    );
+    let read = invoke(&["show", "plan:3"], 0);
     assert_eq!(
-        overview[..3]
-            .iter()
-            .map(|r| r["data"]["line_no"].as_i64().unwrap())
-            .collect::<Vec<_>>(),
-        [1, 5, 6]
+        read[0]["asked"],
+        json!({"ref": "plan:1", "text": lines[0].1})
     );
-
-    // Appends are visible to a new request but never leak into a cursor's
-    // user-line anchors or the last indexed event it reports.
-    let start = invoke(&["show", &reference(3), "--limit", "1"], 0);
-    let end = start.last().unwrap();
-    assert_eq!(end["window"]["next_user"], Value::Null);
-    let append = json!({"type":"user","uuid":"late","sessionId":"plan","message":{"role":"user","content":"Another change"}});
-    writeln!(
-        fs::OpenOptions::new().append(true).open(&path).unwrap(),
-        "{append}"
-    )
-    .unwrap();
-    let more = invoke(
-        &[
-            "show",
-            &reference(3),
-            "--cursor",
-            end["next"].as_str().unwrap(),
-        ],
-        0,
-    );
-    assert_eq!(more.last().unwrap()["window"], end["window"]);
-    let fresh = invoke(&["show", &reference(3)], 0);
-    let window = &fresh.last().unwrap()["window"];
-    assert_eq!(window["last_event_line"], 7);
-    assert_eq!(window["next_user"], reference(7));
+    assert_eq!(read[1]["text"], lines[2].1);
+    // The user's own message was asked for by none.
+    let read = invoke(&["show", "plan:5"], 0);
+    assert_eq!(read[0]["asked"], Value::Null);
+    let read = invoke(&["show", "plan:3", "--around", "1"], 0);
+    let shown: Vec<_> = read[1..4].iter().map(|event| &event["ref"]).collect();
+    assert_eq!(shown, ["plan:2", "plan:3", "plan:4"]);
 }
 
 /// The error names the flag and the choices, not only the encoding.
@@ -804,17 +801,27 @@ fn a_complete_window_links_to_the_question_and_a_later_correction() {
 fn an_agent_name_that_is_not_utf8_is_refused_with_the_names() {
     let serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    let out = sessidx(
-        &serial,
-        &dir.path().join("index.db"),
-        &[],
-        &["search", "x", "--agent"],
-    )
-    .arg(OsStr::from_bytes(b"\xff"))
-    .output()
-    .unwrap();
+    let out = sessidx(&serial, &dir.path().join("index.db"), &[], &["search", "x"])
+        .arg("--agent")
+        .arg(OsStr::from_bytes(b"\xff"))
+        .output()
+        .unwrap();
     let error = stream(&out, 2)[0]["error"].as_str().unwrap().to_owned();
     for part in ["'--agent <AGENT>'", "claude, codex, pi"] {
         assert!(error.contains(part), "{error}");
+    }
+}
+
+/// Rule: docs/formats.md `utc_time`.
+#[test]
+fn a_time_without_a_zone_is_in_utc() {
+    for (given, meant) in [
+        ("2026-10-01", "2026-10-01T00:00:00Z"),
+        ("2026-10-01T08:36", "2026-10-01T08:36:00Z"),
+        ("2026-10-01T08:36:07", "2026-10-01T08:36:07Z"),
+        ("2026-10-01T08:36:07+08:00", "2026-10-01T00:36:07Z"),
+    ] {
+        let time = sessidx::query::date(given).unwrap();
+        assert_eq!(time.to_string(), meant);
     }
 }

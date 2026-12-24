@@ -1,4 +1,4 @@
-use crate::common::{body, indexed, search_hits, stored, truncated};
+use crate::common::{indexed, search_hits, stored};
 use crate::common::{parse_one, transcript};
 use sessidx::adapters::CLAUDE;
 use sessidx::model::Item;
@@ -33,8 +33,8 @@ fn tool_output_prefix_is_bounded_and_raw_tail_remains_reachable() {
         let (_dir, mut store, _) = indexed(h, &(record.to_string() + "\n"));
         let hits = search_hits(&mut store.db, "outputneedle", &Filters::default(), 20).unwrap();
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].role, "tool");
-        assert!(truncated(&hits[0]));
+        assert_eq!(hits[0].what.role, "tool");
+        assert!(hits[0].truncated);
         assert_eq!(stored(&store.db, &hits[0]), prefix);
         assert!(
             search_hits(&mut store.db, "tailoutside", &Filters::default(), 20)
@@ -50,17 +50,22 @@ fn tool_output_prefix_is_bounded_and_raw_tail_remains_reachable() {
             },
             20,
             None,
+            crate::common::ROOM,
             Duration::from_secs(2),
         )
         .unwrap();
         assert_eq!(raw.len(), 1);
-        assert!(!c.incomplete && !truncated(&raw[0]));
-        assert!(body(&raw[0]).contains("tailoutside"));
+        assert!(!c.incomplete && !raw[0].truncated);
+        assert!(raw[0].text.contains("tailoutside"));
         let (shown, c) =
-            query::show(&store.db, &format!("{}:1", hits[0].path), 0, 20, None).unwrap();
+            crate::common::records(&store.db, &format!("{}:1", hits[0].path), 0).unwrap();
         assert_eq!(shown.len(), 1);
-        assert!(!c.incomplete && !truncated(&shown[0]));
-        assert!(body(&shown[0]).contains("tailoutside"));
+        assert!(!c.incomplete);
+        assert!(shown[0].text.contains("tailoutside"));
+        // Its reading form is whole too. Rule: docs/formats.md `record_reading`.
+        let read = crate::common::show(&store.db, &hits[0].reference).unwrap();
+        assert!(!read.coverage.incomplete);
+        assert_eq!(crate::common::texts(&read), [text.as_str()]);
     }
     let mut s = transcript(&CLAUDE);
     let mut record = fixture[0]["record"].clone();
@@ -92,8 +97,8 @@ fn diagnostic_attachments_are_tool_outputs_without_creating_results() {
             .len(),
         1
     );
-    assert_eq!(hits[0].role, "tool");
-    assert!(!truncated(&hits[0]));
+    assert_eq!(hits[0].what.role, "tool");
+    assert!(!hits[0].truncated);
     assert_eq!(
         store
             .db
@@ -165,7 +170,7 @@ fn a_fully_withheld_prefix_is_still_truncated() {
         |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
     ).unwrap();
     assert_eq!((text, cut, docs), (String::new(), true, 0));
-    let (rows, coverage) = query::show(&store.db, &format!("{path}:1"), 0, 1, None).unwrap();
+    let (rows, coverage) = crate::common::records(&store.db, &format!("{path}:1"), 0).unwrap();
     assert!(!coverage.incomplete);
-    assert!(body(&rows[0]).contains("failure at end"));
+    assert!(rows[0].text.contains("failure at end"));
 }

@@ -3,7 +3,9 @@ mod page;
 mod ranges;
 mod resume;
 mod search;
+mod session;
 mod show;
+mod terms;
 
 use crate::{
     adapters::{self, Adapter},
@@ -13,19 +15,19 @@ use crate::{
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
 pub use grep::scan;
-use jiff::{
-    Timestamp,
-    civil::{Date, Time},
-    tz::Offset,
-};
-pub use page::{Body, CURSOR_MISMATCH, Coverage, Cut, Hit, Position};
-pub(crate) use page::{PAGE_BYTES, line_len};
-pub use resume::{Continuation, Part};
+use jiff::{Timestamp, civil::DateTime, tz::Offset};
+pub use page::{CURSOR_MISMATCH, Coverage, Cut, Hit, Position, What};
+pub use resume::Continuation;
 use rusqlite::{Connection, types::Value};
-pub use search::{EXCERPT_BYTES, SearchPage, Session, fts_query, search, terms};
+pub use search::{
+    EXCERPT_BYTES, EndedBy, FilteredOut, Listing, Nothing, Ranked, SearchPage, Session, newest,
+    search,
+};
 use serde::Serialize;
-pub use show::{show, show_messages};
+pub use session::Head;
+pub use show::{Ask, Block, Body, Next, Place, Reading, Scope, Speaker, show};
 use std::time::Instant;
+pub use terms::{Terms, fts_query, shown};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -49,29 +51,23 @@ pub struct Filters {
     /// by another session of the same agent (subagent)
     #[arg(long, value_enum)]
     pub session_kind: Option<SessionKind>,
-    /// Only events at or after this RFC 3339 time or UTC YYYY-MM-DD date
+    /// Only events at or after this time: YYYY-MM-DD, YYYY-MM-DDTHH:MM or with seconds, in UTC
+    /// unless it names a zone as RFC 3339 does
     #[arg(long, value_name = "TIME", value_parser = date)]
     pub since: Option<Timestamp>,
-    /// Only events before this RFC 3339 time or UTC YYYY-MM-DD date
+    /// Only events before this time, written as for --since
     #[arg(long, value_name = "TIME", value_parser = date)]
     pub until: Option<Timestamp>,
     /// Only sessions whose working directory is DIR or below it
     #[arg(long, value_name = "DIR")]
     pub cwd: Option<String>,
-    /// Only this session, by its whole native ID, transcript path, or codex://threads/ID link
+    /// Only this session, by its whole ID, transcript path, codex://threads/ID link, or a reference
+    /// to one of its records
     #[arg(long, value_name = "ID|PATH")]
     pub session: Option<String>,
 }
 
 impl Filters {
-    pub fn narrowed(&self) -> bool {
-        !self.agent.is_empty()
-            || self.since.is_some()
-            || self.until.is_some()
-            || self.cwd.is_some()
-            || self.session.is_some()
-    }
-
     /// Every filter, over events `e` joined to their transcripts `s`.
     pub fn sql(&self, db: &Connection) -> Result<(String, Vec<Value>)> {
         let (sessions, mut args) = self.session_sql(db)?;
@@ -212,18 +208,30 @@ struct Named {
     parent: Option<String>,
 }
 
-/// The transcripts a session selector names, in the order they began.
-fn named(db: &Connection, selector: &str) -> Result<Vec<Named>> {
-    let reference = show::reference(selector).filter(|(path, _)| {
-        let Some((file, _)) = path.rsplit_once('#') else {
-            return false;
+/// What a target names and, behind a colon, the line or the two lines of a
+/// range in it. Rule: docs/formats.md `reference`.
+pub(crate) fn split_reference(target: &str) -> (&str, Option<(i64, i64)>) {
+    let lines = |lines: &str| -> Option<(i64, i64)> {
+        let line = |s: &str| {
+            (s.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| s.parse().ok())
+                .flatten()
         };
-        let file = std::path::Path::new(file);
-        adapters::ADAPTERS
-            .iter()
-            .any(|a| matches!(a.find, adapters::Find::Database(db) if file.ends_with(db.file)))
-    });
-    let selector = reference.map_or(selector, |(path, _)| path);
+        match lines.split_once('-') {
+            Some((first, last)) => Some((line(first)?, line(last)?)),
+            None => line(lines).map(|line| (line, line)),
+        }
+    };
+    match target.rsplit_once(':') {
+        Some((selector, behind)) if let Some(lines) = lines(behind) => (selector, Some(lines)),
+        _ => (target, None),
+    }
+}
+
+/// The transcripts a session selector names, in the order they began. A
+/// reference to a record names the session that holds it.
+fn named(db: &Connection, selector: &str) -> Result<Vec<Named>> {
+    let (selector, _) = split_reference(selector);
     let id = adapters::ADAPTERS
         .iter()
         .flat_map(|a| a.links)
@@ -245,10 +253,22 @@ fn named(db: &Connection, selector: &str) -> Result<Vec<Named>> {
     if named.is_empty() {
         return Err(unmatched(selector));
     }
-    if let Some((path, line)) = reference {
-        show::window(db, (named[0].id, path, line), 0, i64::MAX)?;
-    }
     Ok(named)
+}
+
+/// The one transcript that holds the record or range of a reference.
+fn named_one(db: &Connection, selector: &str) -> Result<i64> {
+    match named(db, selector)?.as_slice() {
+        [one] => Ok(one.id),
+        several => {
+            let paths: Vec<&str> = several.iter().map(|t| t.path.as_str()).collect();
+            anyhow::bail!(
+                "session ID {selector} names {} transcripts, which each number their own lines; pass PATH:LINE with the path of the one you mean: {}",
+                paths.len(),
+                paths.join(", ")
+            )
+        }
+    }
 }
 
 /// The error for an ID that names several transcripts where one is needed:
@@ -309,13 +329,17 @@ pub(super) fn unmatched(selector: &str) -> anyhow::Error {
     )
 }
 
-/// Parses `--since` and `--until`: RFC 3339, or a UTC date.
+/// Parses `--since` and `--until`: RFC 3339, or a date or time in UTC, as every
+/// time that is printed. Rule: docs/formats.md `utc_time`.
 pub fn date(s: &str) -> Result<Timestamp> {
     if let Ok(time) = s.parse() {
         return Ok(time);
     }
-    let day = Date::strptime("%Y-%m-%d", s).context("date must be RFC 3339 or YYYY-MM-DD")?;
-    Ok(Offset::UTC.to_timestamp(day.to_datetime(Time::midnight()))?)
+    let time = ["%Y-%m-%d", "%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S"]
+        .iter()
+        .find_map(|format| DateTime::strptime(format, s).ok())
+        .context("a time must be YYYY-MM-DD, YYYY-MM-DDTHH:MM[:SS] in UTC, or RFC 3339")?;
+    Ok(Offset::UTC.to_timestamp(time)?)
 }
 
 /// Runs `work` with SQLite interrupting any statement still running at

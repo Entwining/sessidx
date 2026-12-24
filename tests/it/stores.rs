@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use sessidx::adapters::{ADAPTERS, Adapter, Find};
 use sessidx::counting::RELATIONS;
 use sessidx::discovery::{self, Root, RootKind};
-use sessidx::query::{self, Filters};
+use sessidx::query::Filters;
 use sessidx::sources;
 use sessidx::store::Store;
 use std::{
@@ -139,8 +139,8 @@ fn read_store(adapter: &'static Adapter, made: &Path) {
     let hits = search_hits(&mut store.db, "kumquat", &Filters::default(), 50).unwrap();
     let hit = (hits.iter().find(|h| h.session_id == main))
         .unwrap_or_else(|| panic!("search does not find the {name} session"));
-    let (shown, _) = query::show(&store.db, &hit.reference, 0, 20, None).unwrap();
-    assert!(shown.iter().any(|h| h.session_id == main), "{name}");
+    let (shown, _) = crate::common::records(&store.db, &hit.reference, 0).unwrap();
+    assert!(shown.iter().any(|h| h.reference == hit.reference), "{name}");
 
     drop(database);
     fs::remove_file(&files[0].path).unwrap();

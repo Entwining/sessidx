@@ -6,7 +6,8 @@ use sessidx::shell::Site;
 use sessidx::{
     discovery::Root,
     model::{Denial, Item, Outcome, State},
-    query::{self, Filters},
+    output::{Format, PAGE_BYTES, Room},
+    query::{self, Ask, Block, Filters, Reading, Terms},
     store::Store,
 };
 use std::{
@@ -26,8 +27,61 @@ pub fn serial() -> MutexGuard<'static, ()> {
 
 /// Launches the CLI under [`serial`]. HOME is the database's scratch directory,
 /// so default roots never reach real sessions.
+///
+/// It asks the verbs that print text for JSON Lines; [`text`] reads the text.
+pub fn sessidx(serial: &MutexGuard<()>, db: &Path, roots: &[Root], args: &[&str]) -> Command {
+    let mut cmd = plain(serial, db, roots, args);
+    if !["sql", "count", "index", "doctor", "archive", "skill"]
+        .iter()
+        .any(|verb| args.contains(verb))
+    {
+        cmd.arg("--json");
+    }
+    cmd
+}
+
+/// What a command prints without `--json`, and its exit code.
+pub fn text(
+    serial: &MutexGuard<()>,
+    db: &Path,
+    roots: &[Root],
+    args: &[&str],
+) -> (String, Option<i32>) {
+    let out = plain(serial, db, roots, args).output().unwrap();
+    assert!(out.stderr.is_empty(), "nothing stands only on stderr");
+    assert!(out.stdout.len() <= PAGE_BYTES || args[0] == "skill");
+    (String::from_utf8(out.stdout).unwrap(), out.status.code())
+}
+
+/// The status of a text output, which its first and its last line state, and
+/// the lines between them.
+pub fn framed(text: &str) -> (&str, Vec<&str>) {
+    let mut lines: Vec<&str> = text.lines().collect();
+    let status = lines.pop().unwrap();
+    assert_eq!(lines.first(), Some(&status), "{text}");
+    assert!(status.starts_with("sessidx "), "{text}");
+    (status, lines.split_off(1))
+}
+
+/// Runs a command that an output names, as bash reads it.
+pub fn follow(serial: &MutexGuard<()>, db: &Path, command: &str) -> (String, Option<i32>) {
+    let bin = Path::new(env!("CARGO_BIN_EXE_sessidx")).parent().unwrap();
+    let out = shell(serial, command)
+        .env("HOME", db.parent().unwrap())
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output()
+        .unwrap();
+    assert!(out.stdout.len() <= PAGE_BYTES);
+    (String::from_utf8(out.stdout).unwrap(), out.status.code())
+}
+
+/// The command behind `more: ` in a status.
+pub fn more(status: &str) -> Option<&str> {
+    Some(status.split_once(" · more: ")?.1)
+}
+
 #[expect(clippy::disallowed_methods, reason = "a launcher that takes serial()")]
-pub fn sessidx(_serial: &MutexGuard<()>, db: &Path, roots: &[Root], args: &[&str]) -> Command {
+fn plain(_serial: &MutexGuard<()>, db: &Path, roots: &[Root], args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_sessidx"));
     cmd.env("HOME", db.parent().unwrap());
     cmd.arg("--db").arg(db);
@@ -39,14 +93,18 @@ pub fn sessidx(_serial: &MutexGuard<()>, db: &Path, roots: &[Root], args: &[&str
     cmd
 }
 
-/// Runs a shell command line under [`serial`].
+/// Runs a bash command line under [`serial`]. Printed commands are spelled for
+/// bash and zsh, and `/bin/sh` can be dash, which does not read `$'…'`.
 #[expect(clippy::disallowed_methods, reason = "a launcher that takes serial()")]
 pub fn shell(_serial: &MutexGuard<()>, command: &str) -> Command {
-    let mut cmd = Command::new("/bin/sh");
+    let mut cmd = Command::new("/bin/bash");
     cmd.args(["-c", command]);
     cmd
 }
 
+/// The records of a command that prints JSON Lines, checked for what every
+/// output holds, without the `begin` of a page. Those of `sql` and `count` are
+/// their rows and the end record.
 pub fn stream(out: &Output, exit: i32) -> Vec<Value> {
     assert_eq!(
         out.status.code(),
@@ -58,83 +116,56 @@ pub fn stream(out: &Output, exit: i32) -> Vec<Value> {
         .lines()
         .map(|s| serde_json::from_str(s).unwrap())
         .collect();
-    assert!(!records.is_empty());
+    let end = records.last().unwrap().clone();
+    if end.get("error").is_some() {
+        assert_eq!(records.len(), 1);
+        assert_eq!(end.get("stale"), Some(&Value::Null));
+        assert_eq!(end["complete"], false);
+        assert!(end.get("refresh").is_none());
+        return records;
+    }
+    if end["sessidx"] == "end" {
+        // Rule: docs/formats.md `bare_rows`.
+        let begin = records.remove(0);
+        assert_eq!(begin["sessidx"], "begin");
+        assert_eq!(begin["rows"], records.len() - 1);
+        for field in ["rows", "complete", "stale"] {
+            assert_eq!(begin[field], end[field]);
+        }
+        return records;
+    }
+    assert_eq!(end["type"], "end");
+    assert!(end.get("next").is_some());
+    let searched = &end["searched"];
     // A lookup page states its status first as well; the rest of a test reads
     // the records after it. Rule: docs/formats.md `page_status`.
-    let end = records.last().unwrap().clone();
-    assert!(end.get("next").is_some());
-    if end.get("error").is_none()
-        && matches!(
-            end["searched"]["unit"].as_str(),
-            Some("session_hits" | "source_ranges" | "messages" | "memory_sections")
-        )
-    {
+    if records[0]["type"] == "begin" {
         let begin = records.remove(0);
-        assert_eq!(begin["type"], "begin", "{begin}");
-        assert_eq!(begin["complete"], end["complete"]);
-        assert_eq!(begin["stale"], end["stale"]);
-        assert_eq!(begin.get("window"), end.get("window"));
+        for (field, value) in begin.as_object().unwrap() {
+            assert!(field == "type" || end[field] == *value, "{field}");
+        }
         assert_eq!(begin["returned"], records.len() - 1);
-        assert_eq!(end["returned"], begin["returned"]);
-        assert_eq!(end["searched"]["returned"], begin["returned"]);
-        assert_eq!(end.get("more"), begin.get("more"));
-        assert!(begin.get("next").is_none());
-        if end["searched"]["unit"] == "memory_sections" {
-            assert_eq!(end.get("next"), Some(&Value::Null));
-            assert_eq!(begin["matched_sections"], end["matched_sections"]);
-            assert_eq!(begin.get("ended_by"), end.get("ended_by"));
-            assert!(begin.get("more").is_none());
-        } else if end["searched"]["unit"] == "session_hits" {
-            assert!(begin.get("more").is_none());
-            assert_eq!(end.get("next"), Some(&Value::Null));
-            assert_eq!(begin["matched_sessions"], end["matched_sessions"]);
-            assert_eq!(begin["tool_output_prefix_bytes"], 2048);
-            assert_eq!(end["tool_output_prefix_bytes"], 2048);
-            assert_eq!(begin.get("ended_by"), end.get("ended_by"));
-        } else {
-            assert_eq!(begin["more"], !end["next"].is_null());
+        assert_eq!(searched["returned"], begin["returned"]);
+        match searched["unit"].as_str() {
+            Some("session_hits" | "sessions") => assert!(begin["matched_sessions"].is_u64()),
+            Some("memory_sections") => assert!(begin["matched_sections"].is_u64()),
+            _ => {}
         }
+        // Rule: docs/formats.md `next_command`.
+        let ways = [&end["next_command"], &end["advice"]];
+        let ways = ways.iter().filter(|way| way.is_string()).count();
+        assert_eq!(usize::from(begin["more"] == true), ways);
+        let explained = ways > 0 || end["incomplete"].is_array();
+        assert_eq!(end["complete"], !explained, "{end}");
     }
-    assert!(records.iter().all(|v| v["type"] != "begin"));
+    let ends = |v: &&Value| v["type"] == "end";
+    assert_eq!(records.iter().filter(ends).count(), 1);
     assert!(records.iter().all(|v| v["type"].is_string()));
-    // A search hit names its line by `ref` and leaves the rest to its session.
-    for record in records.iter().filter(|v| v["type"] == "session") {
-        let path = record["path"].as_str().unwrap();
-        for hit in record["hits"].as_array().unwrap() {
-            let line = hit["ref"].as_str().unwrap().strip_prefix(path).unwrap();
-            assert!(line.strip_prefix(':').unwrap().parse::<u64>().is_ok());
-            for field in ["agent", "session_id", "path", "line_no"] {
-                assert!(hit.get(field).is_none(), "{hit}");
-            }
-        }
-    }
-    assert_eq!(records.iter().filter(|v| v["type"] == "end").count(), 1);
-    let end = records.last().unwrap();
-    assert_eq!(end["type"], "end");
-    if end.get("error").is_some() {
-        assert_eq!(end.get("stale"), Some(&Value::Null));
-        assert!(end.get("refresh").is_none());
-    }
-    let searched = &end["searched"];
-    let returned = searched["returned"].as_u64().unwrap();
-    match searched["unit"].as_str() {
-        Some("sql_rows" | "aggregate_rows" | "messages") => {
-            assert_eq!(searched["records"], returned)
-        }
-        Some("source_records") => assert_eq!(searched["records"], records[0]["records"]),
-        Some("session_hits") => {
-            let hits: usize = (records.iter().filter(|v| v["type"] == "session"))
-                .map(|v| v["hits"].as_array().unwrap().len())
-                .sum();
-            assert_eq!(searched["records"], hits);
-        }
-        Some("source_ranges") => {
-            assert!(searched["records"].as_u64().unwrap() >= returned);
-            if returned > end["unavailable_ranges"].as_u64().unwrap() {
-                assert!(searched["bytes"].as_u64().unwrap() > 0);
-            }
-        }
-        _ => {}
+    if searched["unit"] == "session_hits" {
+        let hits: usize = (records.iter().filter(|v| v["type"] == "session"))
+            .map(|v| v["hits"].as_array().unwrap().len())
+            .sum();
+        assert_eq!(searched["records"], hits);
     }
     records
 }
@@ -202,13 +233,125 @@ pub fn search_hits(
     filters: &Filters,
     limit: usize,
 ) -> anyhow::Result<Vec<query::Hit>> {
-    Ok(
-        query::search(db, query, filters, limit, std::time::Duration::from_secs(2))?
-            .sessions
-            .into_iter()
-            .flat_map(|s| s.hits)
-            .collect(),
-    )
+    Ok(search(db, query, filters, limit)?
+        .sessions
+        .into_iter()
+        .flat_map(|s| s.hits)
+        .collect())
+}
+
+/// A search with the room of a JSON page and two seconds.
+pub fn search(
+    db: &mut rusqlite::Connection,
+    query: &str,
+    filters: &Filters,
+    limit: usize,
+) -> anyhow::Result<query::SearchPage> {
+    let budget = std::time::Duration::from_secs(2);
+    query::search(db, &Terms::parse(query)?, filters, limit, ROOM, budget)
+}
+
+pub const ROOM: Room = Room {
+    format: Format::Json,
+    bytes: PAGE_BYTES,
+};
+
+/// The first page of what `show TARGET` reads.
+pub fn show(db: &rusqlite::Connection, target: &str) -> anyhow::Result<Reading> {
+    let ask = Ask {
+        targets: vec![target.to_owned()],
+        ..Ask::default()
+    };
+    query::show(db, &ask, ROOM)
+}
+
+/// A record as `show --raw` prints it.
+#[derive(Debug)]
+pub struct Shown {
+    pub reference: String,
+    pub line_no: i64,
+    pub role: String,
+    /// Its JSON text, or why it cannot be read.
+    pub text: String,
+}
+
+/// The records that `show TARGET --raw --around N` reads, on one page.
+pub fn records(
+    db: &rusqlite::Connection,
+    target: &str,
+    around: usize,
+) -> anyhow::Result<(Vec<Shown>, query::Coverage)> {
+    let ask = Ask {
+        targets: vec![target.to_owned()],
+        raw: true,
+        around,
+        ..Ask::default()
+    };
+    let room = Room {
+        bytes: usize::MAX,
+        ..ROOM
+    };
+    let reading = query::show(db, &ask, room)?;
+    let texts = texts(&reading);
+    let raws = reading.blocks.iter().filter_map(|block| match block {
+        Block::Raw(raw) => Some(raw),
+        _ => None,
+    });
+    let shown = raws.zip(texts).map(|(raw, text)| Shown {
+        reference: raw.reference.clone(),
+        line_no: raw.line_no,
+        role: raw.role.clone(),
+        text,
+    });
+    Ok((shown.collect(), reading.coverage))
+}
+
+/// The texts of what `show` read, without its heads.
+pub fn texts(reading: &Reading) -> Vec<String> {
+    (reading.blocks.iter())
+        .filter_map(|block| match block {
+            Block::Event(event) => Some(event.text.clone()),
+            Block::Raw(raw) => Some(match &raw.body {
+                query::Body::Record(record) => record.to_string(),
+                query::Body::Part(text) | query::Body::Unavailable(text) => text.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A conversation that fits one page, as its status and its printed parts.
+/// Whatever fits a smaller first page, the second goes on right behind it and
+/// starts with what had no room.
+pub fn conversation_pages(store: &Store, target: &str) -> (String, Vec<String>) {
+    let read = |bytes: usize, from: Option<i64>| {
+        let ask = Ask {
+            targets: vec![target.to_owned()],
+            from,
+            ..Ask::default()
+        };
+        let format = Format::Text;
+        let reading = query::show(&store.db, &ask, Room { format, bytes }).unwrap();
+        let parts: Vec<String> = reading.blocks.iter().map(|b| format.render(b)).collect();
+        (reading, parts)
+    };
+    let size = |parts: &[String]| parts.iter().map(String::len).sum::<usize>();
+    let (whole, parts) = read(PAGE_BYTES, None);
+    assert!(whole.next.is_none());
+    for bytes in size(&parts[..2])..size(&parts) {
+        let (first, mut shown) = read(bytes, None);
+        let from = first.next.unwrap().from;
+        let line = format!(":{}", from.unwrap());
+        let (_, rest) = read(PAGE_BYTES, from);
+        // The parts that the line starts, up to one of another line.
+        let unit = (rest[1..].iter())
+            .position(|part| !part.starts_with(&line))
+            .unwrap_or(rest.len() - 1);
+        assert!(unit > 0 && size(&shown) + size(&rest[1..=unit]) > bytes);
+        shown.extend_from_slice(&rest[1..]);
+        assert_eq!(shown, parts, "{bytes}");
+    }
+    (whole.here, parts)
 }
 
 /// Everything the index holds, by path and line instead of row ID, so that a
@@ -330,18 +473,6 @@ pub fn denials(items: &[Item]) -> impl Iterator<Item = &Denial> {
     results(items).into_iter().flat_map(|(_, denials)| denials)
 }
 
-/// A hit's body as one string: its indexed text, or its source record's JSON text.
-pub fn body(hit: &query::Hit) -> String {
-    match &hit.body {
-        query::Body::Text { text, .. }
-        | query::Body::Message { text, .. }
-        | query::Body::Excerpt { text, .. } => text.clone(),
-        query::Body::Record { record } => record.to_string(),
-        query::Body::Part { part, .. } => part.clone(),
-        query::Body::Unavailable { unavailable } => unavailable.clone(),
-    }
-}
-
 /// The indexed text of a search hit's event, of which the hit shows an excerpt.
 pub fn stored(db: &rusqlite::Connection, hit: &query::Hit) -> String {
     db.query_row(
@@ -352,16 +483,6 @@ pub fn stored(db: &rusqlite::Connection, hit: &query::Hit) -> String {
     .unwrap()
 }
 
-pub fn truncated(hit: &query::Hit) -> bool {
-    matches!(
-        hit.body,
-        query::Body::Text {
-            truncated: true,
-            ..
-        }
-    )
-}
-
 pub fn withheld_output() -> String {
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("../fixtures/output-prefix.json")).unwrap();
@@ -369,4 +490,19 @@ pub fn withheld_output() -> String {
     record["message"]["content"][0]["content"] =
         serde_json::json!(format!("{} failure at end", "x".repeat(2049)));
     record.to_string() + "\n"
+}
+
+/// Adds `count` records with one event each to transcript 1, from line 101 on,
+/// as large as a history where they must not be read. They repeat its first
+/// record and have the time `ts`.
+pub fn bulk(store: &Store, count: u32, ts: &str) {
+    store
+        .db
+        .execute_batch(&format!(
+            "CREATE TEMP TABLE bulk AS WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<{count}) SELECT i+100 AS line FROM n;
+             INSERT INTO records SELECT 1,line,unixepoch('{ts}')*1000,byte_off,byte_len,digest FROM temp.bulk JOIN records ON transcript_id=1 AND line_no=1;
+             INSERT INTO event_rows(transcript_id,line_no,ordinal,ts,role,kind,ok_source,canonical)
+              SELECT 1,line,0,'{ts}',role,kind,ok_source,1 FROM temp.bulk JOIN event_rows ON transcript_id=1 AND line_no=1 AND ordinal=0;"
+        ))
+        .unwrap();
 }

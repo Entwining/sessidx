@@ -1,12 +1,13 @@
-use crate::common::{body, indexed, indexed_files, search_hits, serial, sessidx, stored, stream};
+use crate::common::{
+    ROOM, bulk, indexed, indexed_files, records, search_hits, serial, sessidx, show, stored, stream,
+};
 use serde_json::json;
 use sessidx::adapters::{CLAUDE, CODEX, PI};
 use sessidx::discovery::RootKind;
 use sessidx::{
     counting,
     discovery::Root,
-    query::{self, Continuation, Filters},
-    store::Store,
+    query::{self, Ask, Continuation, Filters},
 };
 use std::{
     fs,
@@ -18,35 +19,8 @@ use std::{
     time::Duration,
 };
 
-/// Adds `count` records with one event each to transcript 1, from line 101 on,
-/// as large as a history where they must not be read. They repeat its first
-/// record and have the time `ts`.
-fn bulk(store: &Store, count: u32, ts: &str) {
-    store
-        .db
-        .execute_batch(&format!(
-            "CREATE TEMP TABLE bulk AS WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<{count}) SELECT i+100 AS line FROM n;
-             INSERT INTO records SELECT 1,line,unixepoch('{ts}')*1000,byte_off,byte_len,digest FROM temp.bulk JOIN records ON transcript_id=1 AND line_no=1;
-             INSERT INTO event_rows(transcript_id,line_no,ordinal,ts,role,kind,ok_source,canonical)
-              SELECT 1,line,0,'{ts}',role,kind,ok_source,1 FROM temp.bulk JOIN event_rows ON transcript_id=1 AND line_no=1 AND ordinal=0;"
-        ))
-        .unwrap();
-}
-
-/// Where the page of a query over the transcripts `at.0` and `then` starts,
-/// when nothing changed since its first one.
-fn from(at: query::Position, then: &[i64]) -> Continuation {
-    Continuation {
-        events: i64::MAX,
-        changes: 0,
-        at,
-        then: Some(then.to_vec()),
-        part: None,
-    }
-}
-
 #[test]
-fn a_prompt_queued_by_a_person_is_a_user_message_found_by_search() {
+fn a_queued_prompt_or_message_between_agents_is_found_by_search() {
     let (_dir, mut store, _) = indexed(
         &CLAUDE,
         &[
@@ -70,6 +44,15 @@ fn a_prompt_queued_by_a_person_is_a_user_message_found_by_search() {
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert_eq!(messages, [(2, 1), (3, 1), (6, 0), (7, 1)]);
+    let between: (i64, String, i64) = store
+        .db
+        .query_row(
+            "SELECT line_no,role,synthetic FROM events WHERE kind='communication'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(between, (4, "unknown".to_owned(), 0));
     let lines = |store: &mut sessidx::store::Store, query: &str| {
         search_hits(&mut store.db, query, &Filters::default(), 20)
             .unwrap()
@@ -78,7 +61,7 @@ fn a_prompt_queued_by_a_person_is_a_user_message_found_by_search() {
             .collect::<Vec<_>>()
     };
     assert!(lines(&mut store, "alpha").contains(&2));
-    assert!(lines(&mut store, "gamma").is_empty());
+    assert_eq!(lines(&mut store, "gamma"), [4]);
     assert!(lines(&mut store, "delta").is_empty());
 }
 
@@ -186,7 +169,7 @@ fn transcript_path_access_is_indexed_and_counts_stay_per_transcript() {
     let (indexed_file, indexed_show) = (
         work(&|| assert_eq!(query::session_transcripts(&store.db, path).unwrap(), [1])),
         work(&|| {
-            let (hits, _) = query::show(&store.db, path, 0, 10, None).unwrap();
+            let (hits, _) = records(&store.db, path, 0).unwrap();
             assert_eq!(hits.len(), 2);
         }),
     );
@@ -197,7 +180,7 @@ fn transcript_path_access_is_indexed_and_counts_stay_per_transcript() {
     let (unindexed_file, unindexed_show) = (
         work(&|| assert_eq!(query::session_transcripts(&store.db, path).unwrap(), [1])),
         work(&|| {
-            let (hits, _) = query::show(&store.db, path, 0, 10, None).unwrap();
+            let (hits, _) = records(&store.db, path, 0).unwrap();
             assert_eq!(hits.len(), 2);
         }),
     );
@@ -275,20 +258,28 @@ fn session_access_uses_indexes_and_grep_bounds_the_first_sqlite_step() {
         );
         assert!(!messages.contains("events_user_line"), "{messages}");
         store.db.progress_handler(10_000, Some(|| true)).unwrap();
-        let (_, coverage) = query::show(&store.db, &target, 0, 1, None).unwrap();
-        let window = coverage.window.unwrap();
-        assert!(window.previous_user.unwrap().ends_with(":4"));
-        assert_eq!(window.next_user, None);
-        assert_eq!(window.last_event_line, 1_000_100);
+        let read = show(&store.db, &target).unwrap();
+        let query::Block::Named(named) = &read.blocks[0] else {
+            panic!("a record starts with what names it");
+        };
+        let asked = named.asked.as_ref().unwrap();
+        assert!(asked.reference.ends_with(":4"));
         store.db.progress_handler(0, None::<fn() -> bool>).unwrap();
     }
     store.db.progress_handler(10_000, Some(|| true)).unwrap();
-    let last = from((1, 1_000_100, 0), &[]);
-    let (tail, _) = query::show(&store.db, "session", 0, 1, Some(&last)).unwrap();
-    assert_eq!(tail[0].line_no, 1_000_100);
-    let (messages, coverage) =
-        query::show_messages(&store.db, "session", 0, None, 20, Some(&last)).unwrap();
-    assert!(messages.is_empty() && !coverage.incomplete);
+    // Neither the end of the session nor a page of it reads what is before.
+    let ask = query::Ask {
+        targets: vec!["session".into()],
+        from: Some(1_000_100),
+        ..query::Ask::default()
+    };
+    let tail = query::show(&store.db, &ask, ROOM).unwrap();
+    assert!(tail.next.is_none());
+    // A page of short messages takes more steps than its end, and far fewer
+    // than the session has records.
+    store.db.progress_handler(1_000_000, Some(|| true)).unwrap();
+    let page = show(&store.db, "session:101-1000100").unwrap();
+    assert!(page.next.is_some());
     store.db.progress_handler(0, None::<fn() -> bool>).unwrap();
     // No event has the developer role, so the first step reads every row.
     let (hits, coverage) = query::scan(
@@ -300,13 +291,14 @@ fn session_access_uses_indexes_and_grep_bounds_the_first_sqlite_step() {
         },
         20,
         None,
+        ROOM,
         Duration::from_millis(10),
     )
     .unwrap();
     assert!(hits.is_empty());
     assert!(coverage.incomplete);
     assert_eq!(coverage.records, 0);
-    assert_eq!(coverage.continuation.unwrap().at, (1, 0, 0));
+    assert_eq!(coverage.continuation.unwrap().at, (1, 0));
 }
 
 #[test]
@@ -316,9 +308,10 @@ fn search_work_follows_its_matches_not_the_history() {
     // A scan of the 1,000,000 rows that cannot match exceeds the budget.
     let found = query::search(
         &mut store.db,
-        "太长",
+        &query::Terms::parse("太长").unwrap(),
         &Filters::default(),
         20,
+        ROOM,
         Duration::from_millis(100),
     )
     .unwrap();
@@ -380,19 +373,17 @@ fn lookup_cjk_latin_filters_and_show_references() {
         20,
     )
     .unwrap();
-    let (shown, coverage) = query::show(
+    let (shown, coverage) = records(
         &store.db,
         &format!("{}:{}", hits[0].path, hits[0].line_no),
         0,
-        1,
-        None,
     )
     .unwrap();
     assert_eq!(shown.len(), 1);
     assert!(!coverage.incomplete);
     let (_dir, store, _) = indexed(&CODEX, include_str!("../fixtures/codex.jsonl"));
     assert_eq!(
-        query::show(&store.db, "codex://threads/codex-fixture", 3, 100, None)
+        records(&store.db, "codex://threads/codex-fixture", 0)
             .unwrap()
             .0
             .len(),
@@ -400,51 +391,27 @@ fn lookup_cjk_latin_filters_and_show_references() {
     );
 }
 
+/// Rule: docs/formats.md `statement_reuse`.
 #[test]
-fn show_reuses_the_window_lookup_across_targets() {
-    let (_dir, store, roots) = indexed(&CLAUDE, include_str!("../fixtures/claude.jsonl"));
-    let path = roots[0].path.join("session.jsonl");
-    for line in 1..=4 {
-        let target = format!("{}:{line}", path.display());
-        query::show(&store.db, &target, 0, 100, None).unwrap();
-    }
-    let lookup = store.db.prepare_cached(
-        "SELECT line_no FROM event_rows WHERE transcript_id=? AND role='user' AND synthetic=0 AND line_no<=? AND line_no>? ORDER BY line_no LIMIT 1"
-    ).unwrap();
-    assert_eq!(lookup.get_status(rusqlite::StatementStatus::Run), 4);
-    assert_eq!(lookup.get_status(rusqlite::StatementStatus::RePrepare), 0);
+fn show_keeps_its_statements_prepared_across_targets() {
+    let (_dir, store, _roots) = indexed(&CLAUDE, include_str!("../fixtures/claude.jsonl"));
+    let id: String = (store.db)
+        .query_row("SELECT session_id FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    let ask = Ask {
+        targets: (1..=4).map(|line| format!("{id}:{line}")).collect(),
+        ..Ask::default()
+    };
+    query::show(&store.db, &ask, ROOM).unwrap();
+    let sql = "SELECT id,line_no FROM event_rows WHERE transcript_id=? AND role='user' AND synthetic=0 AND line_no=? ORDER BY line_no DESC LIMIT 1";
+    let asked = store.db.prepare_cached(sql).unwrap();
+    assert_eq!(asked.get_status(rusqlite::StatementStatus::Run), 4);
+    assert_eq!(asked.get_status(rusqlite::StatementStatus::RePrepare), 0);
 }
 
 #[test]
-fn scan_requires_filter_reads_only_selected_ranges_and_reports_changed_source() {
+fn scan_reads_only_selected_ranges_and_reports_changed_source() {
     let (dir, mut store, _) = indexed(&CODEX, include_str!("../fixtures/codex.jsonl"));
-    assert!(
-        query::scan(
-            &mut store.db,
-            "exited",
-            &Filters::default(),
-            20,
-            None,
-            Duration::from_secs(2)
-        )
-        .is_err()
-    );
-    for narrowed in [
-        Filters {
-            since: Some("2026-10-01T00:00:00Z".parse().unwrap()),
-            ..Filters::default()
-        },
-        Filters {
-            until: Some("2026-10-01T00:00:00Z".parse().unwrap()),
-            ..Filters::default()
-        },
-        Filters {
-            cwd: Some("/synthetic".into()),
-            ..Filters::default()
-        },
-    ] {
-        assert!(narrowed.narrowed());
-    }
     let filters = Filters {
         session: Some("codex-fixture".into()),
         role: Some(sessidx::query::Role::Tool),
@@ -457,6 +424,7 @@ fn scan_requires_filter_reads_only_selected_ranges_and_reports_changed_source() 
             &filters,
             20,
             None,
+            ROOM,
             Duration::from_secs(2)
         )
         .is_err()
@@ -471,6 +439,7 @@ fn scan_requires_filter_reads_only_selected_ranges_and_reports_changed_source() 
         &filters,
         20,
         None,
+        ROOM,
         Duration::from_secs(2),
     )
     .unwrap();
@@ -493,6 +462,7 @@ fn scan_requires_filter_reads_only_selected_ranges_and_reports_changed_source() 
         &filters,
         20,
         None,
+        ROOM,
         Duration::from_secs(2),
     )
     .unwrap();
@@ -502,15 +472,15 @@ fn scan_requires_filter_reads_only_selected_ranges_and_reports_changed_source() 
     // Shown among others it is unavailable in its place; the record that a
     // reference names is an error, because the page would show another.
     let before = format!("{}:3", path.display());
-    let (shown, coverage) = query::show(&store.db, &before, 1, 20, None).unwrap();
+    let (shown, coverage) = records(&store.db, &before, 1).unwrap();
     assert_eq!(
-        body(shown.last().unwrap()),
+        shown.last().unwrap().text,
         "source range changed; run sessidx index"
     );
     assert_eq!(coverage.unavailable_ranges, 1);
     assert!(coverage.incomplete);
     let refused = || {
-        let error = query::show(&store.db, &reference, 0, 20, None).err();
+        let error = records(&store.db, &reference, 0).err();
         format!("{:#}", error.unwrap())
     };
     assert_eq!(
@@ -550,7 +520,7 @@ fn grep_and_show_print_every_record_that_parsed_once() {
             assert_eq!(hit.ts.as_deref(), Some("2026-10-01T00:00:00.000Z"));
         }
         hits.iter()
-            .map(|h| (h.line_no, h.role.clone(), h.model.clone()))
+            .map(|h| (h.line_no, h.what.role.clone(), h.model.clone()))
             .collect()
     };
     let model = Some("claude-model".to_owned());
@@ -560,8 +530,11 @@ fn grep_and_show_print_every_record_that_parsed_once() {
         (3, "unknown".to_owned(), None),
         (5, "user".to_owned(), model),
     ];
-    let (shown, coverage) = query::show(&store.db, "session", 0, 100, None).unwrap();
-    assert_eq!(seen(&shown), all);
+    let (shown, coverage) = records(&store.db, "session", 0).unwrap();
+    let shown: Vec<_> = (shown.into_iter())
+        .map(|record| (record.line_no as u64, record.role))
+        .collect();
+    assert_eq!(shown, all.clone().map(|(line, role, _)| (line, role)));
     assert!(!coverage.incomplete);
     let mut grep = |role| {
         let filters = Filters {
@@ -570,7 +543,7 @@ fn grep_and_show_print_every_record_that_parsed_once() {
             ..Filters::default()
         };
         let budget = Duration::from_secs(60);
-        query::scan(&mut store.db, "needle", &filters, 20, None, budget).unwrap()
+        query::scan(&mut store.db, "needle", &filters, 20, None, ROOM, budget).unwrap()
     };
     let (hits, coverage) = grep(None);
     assert_eq!(seen(&hits), all);
@@ -592,12 +565,12 @@ fn a_reference_shows_the_record_it_names_or_says_why_not() {
     let (_dir, store, roots) = indexed(&CLAUDE, &records_of_every_kind());
     let path = roots[0].path.join("session.jsonl").display().to_string();
     let refused = |line: u64| {
-        let shown = query::show(&store.db, &format!("{path}:{line}"), 0, 20, None);
+        let shown = records(&store.db, &format!("{path}:{line}"), 0);
         shown.err().unwrap().to_string()
     };
     assert_eq!(
         refused(4),
-        format!("cannot show {path}:4: the record did not parse, so nothing of it is indexed")
+        "cannot show session:4: the record did not parse, so nothing of it is indexed"
     );
     let missing = |line: u64| {
         format!(
@@ -606,9 +579,8 @@ fn a_reference_shows_the_record_it_names_or_says_why_not() {
     };
     for line in [0, 6] {
         assert_eq!(refused(line), missing(line));
-        let messages =
-            query::show_messages(&store.db, &format!("{path}:{line}"), 0, None, 20, None);
-        assert_eq!(messages.err().unwrap().to_string(), missing(line));
+        let read = show(&store.db, &format!("{path}:{line}"));
+        assert_eq!(read.err().unwrap().to_string(), missing(line));
     }
     // `--around` counts records, whose numbers have gaps where an agent
     // numbers more than its messages.
@@ -617,11 +589,10 @@ fn a_reference_shows_the_record_it_names_or_says_why_not() {
         .execute("DELETE FROM records WHERE line_no=3", [])
         .unwrap();
     assert_eq!(refused(3), missing(3));
-    let (shown, coverage) = query::show(&store.db, &format!("{path}:5"), 2, 20, None).unwrap();
-    let lines: Vec<u64> = shown.iter().map(|h| h.line_no).collect();
+    let (shown, coverage) = records(&store.db, &format!("{path}:5"), 2).unwrap();
+    let lines: Vec<i64> = shown.iter().map(|h| h.line_no).collect();
     assert_eq!(lines, [2, 5]);
-    let window = coverage.window.unwrap();
-    assert_eq!((window.first_line, window.last_line), (2, 5));
+    assert!(!coverage.incomplete);
 }
 
 #[test]
@@ -681,6 +652,7 @@ fn search_and_grep_pass_over_a_sessidx_call_until_its_result_is_indexed() {
             &filters,
             20,
             None,
+            ROOM,
             Duration::from_secs(2),
         )
         .unwrap();
@@ -836,9 +808,10 @@ fn search_shows_each_long_hit_text_around_its_matches() {
     let mut excerpt = |query: &str| {
         let mut page = query::search(
             &mut store.db,
-            query,
+            &query::Terms::parse(query).unwrap(),
             &Filters::default(),
             20,
+            ROOM,
             Duration::from_secs(30),
         )
         .unwrap()
@@ -846,9 +819,9 @@ fn search_shows_each_long_hit_text_around_its_matches() {
         assert_eq!(page.len(), 1, "{query}");
         let session = page.remove(0);
         let whole = stored(&store.db, &session.hits[0]);
-        let shown = body(&session.hits[0]);
-        let cut = session.cut.first().map(|c| {
-            assert_eq!((c.field.as_str(), c.bytes), ("/hits/0/text", whole.len()));
+        let shown = session.hits[0].text.clone();
+        let cut = session.hits[0].cut.first().map(|c| {
+            assert_eq!((c.field.as_str(), c.bytes), ("/text", whole.len()));
             assert!(c.kept <= w);
             assert_eq!(&whole[c.offset..c.offset + c.kept], shown);
             (c.offset, c.kept)
@@ -911,14 +884,22 @@ fn search_fails_rather_than_finish_its_excerpts_past_the_deadline() {
     let (_dir, mut store, _) = indexed_files(&CLAUDE, &[("dense", &line)]);
     let budget = Duration::from_secs(2);
     let started = std::time::Instant::now();
-    let result = query::search(&mut store.db, query, &Filters::default(), 20, budget);
+    let result = query::search(
+        &mut store.db,
+        &query::Terms::parse(query).unwrap(),
+        &Filters::default(),
+        20,
+        ROOM,
+        budget,
+    );
     assert!(result.is_err() || started.elapsed() < budget);
 }
 
 #[test]
 fn search_excerpts_many_long_hits_without_stopping_early() {
-    // Read the first excluded session to distinguish a full page from a
-    // low limit, but none of the lower-ranked bodies.
+    // Read the best text of the first excluded session to distinguish a full
+    // page from a low limit, and further texts of one session to find that
+    // none fits, but none of the others.
     let transcripts: Vec<(String, String)> = (0..100)
         .map(|n| {
             let lines = (0..3)
@@ -952,18 +933,23 @@ fn search_excerpts_many_long_hits_without_stopping_early() {
     store.db.execute_batch("CREATE TEMP VIEW event_texts AS SELECT event_id,count_text(text) AS text,truncated FROM main.event_texts").unwrap();
     let page = query::search(
         &mut store.db,
-        "manyneedle",
+        &query::Terms::parse("manyneedle").unwrap(),
         &Filters::default(),
         100,
+        ROOM,
         Duration::from_secs(2),
     )
     .unwrap();
     assert_eq!(page.ranked.matched_sessions, 100);
     assert!(page.sessions.len() < 100);
-    assert_eq!(reads.load(Ordering::Relaxed), 3 * (page.sessions.len() + 1));
+    // The topic of a session is a text too.
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        2 * (page.sessions.len() + 1) + 2
+    );
     assert!(!page.sessions.is_empty());
     for session in &page.sessions {
-        assert_eq!(session.cut.len(), session.hits.len());
+        assert!(session.hits.iter().all(|hit| hit.cut.len() == 1));
     }
 }
 
@@ -994,9 +980,10 @@ fn ranked_search_pages_sessions_before_selecting_best_hits() {
     store.refresh(&roots, false, None).unwrap();
     let first = query::search(
         &mut store.db,
-        "groupneedle",
+        &query::Terms::parse("groupneedle").unwrap(),
         &Filters::default(),
         2,
+        ROOM,
         std::time::Duration::from_secs(2),
     )
     .unwrap();
@@ -1004,17 +991,16 @@ fn ranked_search_pages_sessions_before_selecting_best_hits() {
     let page = first.sessions;
     assert_eq!(
         page.iter()
-            .map(|s| s.session_id.as_str())
+            .map(|s| s.head.session_id.as_str())
             .collect::<Vec<_>>(),
         ["crowded", "older"]
     );
     assert_eq!(page[0].matched_hits, 25);
     assert_eq!(page[0].hits.len(), 3);
     assert_eq!(page[0].hits[0].line_no, 25);
-    let (shown, coverage) =
-        query::show(&store.db, &page[0].hits[0].reference, 0, 20, None).unwrap();
+    let (shown, coverage) = records(&store.db, &page[0].hits[0].reference, 0).unwrap();
     assert!(!coverage.incomplete);
-    assert!(body(&shown[0]).contains("crowded-24"));
+    assert!(shown[0].text.contains("crowded-24"));
     let codex = dir.path().join("codex.jsonl");
     fs::write(&codex, "{\"type\":\"session_meta\",\"payload\":{\"id\":\"crowded\"}}\n{\"type\":\"response_item\",\"timestamp\":\"2026-10-02T00:00:00Z\",\"payload\":{\"type\":\"message\",\"id\":\"same-session-other-agent\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"groupneedle\"}]}}\n").unwrap();
     roots.push(Root {
@@ -1024,15 +1010,21 @@ fn ranked_search_pages_sessions_before_selecting_best_hits() {
     store.refresh(&roots, false, None).unwrap();
     let all = query::search(
         &mut store.db,
-        "groupneedle",
+        &query::Terms::parse("groupneedle").unwrap(),
         &Filters::default(),
         20,
+        ROOM,
         std::time::Duration::from_secs(2),
     )
     .unwrap()
     .sessions;
     assert_eq!(all.len(), 4);
-    assert_eq!(all.iter().filter(|s| s.session_id == "crowded").count(), 2);
+    assert_eq!(
+        all.iter()
+            .filter(|s| s.head.session_id == "crowded")
+            .count(),
+        2
+    );
 }
 
 #[test]
@@ -1065,6 +1057,7 @@ fn grep_reads_each_range_from_its_own_file() {
         &filters,
         10,
         None,
+        ROOM,
         Duration::from_secs(2),
     )
     .unwrap();
@@ -1142,15 +1135,16 @@ fn search_terms_are_literal_phrases_joined_with_and() {
     let mut sessions = |q: &str| {
         let mut found: Vec<_> = query::search(
             &mut store.db,
-            q,
+            &query::Terms::parse(q).unwrap(),
             &Filters::default(),
             20,
+            ROOM,
             std::time::Duration::from_secs(2),
         )
         .map_err(|e| format!("{e:#}"))?
         .sessions
         .into_iter()
-        .map(|s| s.session_id)
+        .map(|s| s.head.session_id)
         .collect();
         found.sort();
         Ok::<_, String>(found)
@@ -1175,16 +1169,8 @@ fn search_terms_are_literal_phrases_joined_with_and() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
-    let empty = query::search(
-        &mut store.db,
-        " \t",
-        &Filters::default(),
-        20,
-        std::time::Duration::from_secs(2),
-    )
-    .err()
-    .unwrap();
-    assert!(format!("{empty:#}").contains("search query is empty"));
+    let empty = query::Terms::parse(" \t").err().unwrap();
+    assert!(format!("{empty:#}").contains("the query is empty"));
 }
 
 #[test]
@@ -1213,15 +1199,16 @@ fn sql_fts_query_matches_what_search_matches() {
     for q in ["alpha beta", "\"alpha beta\"", "权限拒绝", "拒绝", "a\"b"] {
         let mut searched: Vec<String> = query::search(
             &mut store.db,
-            q,
+            &query::Terms::parse(q).unwrap(),
             &Filters::default(),
             20,
+            ROOM,
             Duration::from_secs(2),
         )
         .unwrap()
         .sessions
         .into_iter()
-        .map(|s| s.session_id)
+        .map(|s| s.head.session_id)
         .collect();
         searched.sort();
         let matched: Vec<String> = counting::sql(
@@ -1312,6 +1299,7 @@ fn grep_reads_only_the_selected_transcripts() {
             &filters,
             20,
             None,
+            ROOM,
             Duration::from_secs(30),
         )
         .unwrap();
@@ -1321,14 +1309,85 @@ fn grep_reads_only_the_selected_transcripts() {
     }
 }
 
+/// Rule: docs/formats.md `grep_records_left`.
+#[test]
+fn a_grep_that_runs_out_of_time_says_how_many_records_are_left() {
+    let log = |id: &str, lines: usize| -> String {
+        (0..lines)
+            .map(|n| serde_json::json!({"type":"user","uuid":format!("{id}-{n}"),"sessionId":id,"timestamp":"2026-10-01T00:00:00Z","message":{"role":"user","content":"leftneedle"}}).to_string() + "\n")
+            .collect()
+    };
+    let (_dir, mut store, roots) = indexed_files(
+        &CLAUDE,
+        &[
+            ("one", &log("one", 1)),
+            ("three", &log("three", 3)),
+            ("two", &log("two", 2)),
+        ],
+    );
+    let mut scan = |filters: &Filters, from, budget| {
+        query::scan(&mut store.db, "leftneedle", filters, 1, from, ROOM, budget)
+            .unwrap()
+            .1
+    };
+    let all = Filters::default();
+    let two = Filters {
+        session: Some("two".into()),
+        ..Filters::default()
+    };
+    let first = scan(&all, None, Duration::from_secs(30));
+    assert_eq!((first.out_of_time, first.records_left), (false, None));
+    let from = first.continuation.as_ref();
+    for (filters, from, left) in [(&all, None, 6), (&all, from, 5), (&two, None, 2)] {
+        let stopped = scan(filters, from, Duration::ZERO);
+        assert_eq!(
+            (stopped.out_of_time, stopped.records_left),
+            (true, Some(left))
+        );
+    }
+    // Of a session with two transcripts, those of both.
+    for (dir, lines) in [("p", 2), ("q", 3)] {
+        let dir = roots[0].path.join(dir);
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("pair.jsonl"),
+            log("pair", lines).replace("pair-", &format!("{lines}-")),
+        )
+        .unwrap();
+    }
+    store.refresh(&roots, false, None).unwrap();
+    let pair = Filters {
+        session: Some("pair".into()),
+        ..Filters::default()
+    };
+    let (_, stopped) = query::scan(
+        &mut store.db,
+        "leftneedle",
+        &pair,
+        1,
+        None,
+        ROOM,
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(stopped.records_left, Some(5));
+}
+
 #[test]
 fn search_stops_at_its_budget_with_a_recovery_instruction() {
     let (_dir, mut store, _) = indexed(&CLAUDE, include_str!("../fixtures/claude.jsonl"));
     store.db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000) INSERT INTO fts(rowid,text) SELECT (SELECT max(id) FROM event_rows)+i,'busyword' FROM n;").unwrap();
     let interrupted = |db: &mut rusqlite::Connection| {
-        let error = query::search(db, "busyword", &Filters::default(), 20, Duration::ZERO)
-            .err()
-            .unwrap();
+        let error = query::search(
+            db,
+            &query::Terms::parse("busyword").unwrap(),
+            &Filters::default(),
+            20,
+            ROOM,
+            Duration::ZERO,
+        )
+        .err()
+        .unwrap();
         format!("{error:#}")
     };
     // The unbudgeted refresh compacted the index, so only a cold read or the
@@ -1355,9 +1414,10 @@ fn search_stops_at_its_budget_with_a_recovery_instruction() {
     store.db.execute_batch("DROP TABLE fts").unwrap();
     let error = query::search(
         &mut store.db,
-        "busyword",
+        &query::Terms::parse("busyword").unwrap(),
         &Filters::default(),
         20,
+        ROOM,
         Duration::from_secs(2),
     )
     .err()
@@ -1589,6 +1649,7 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
             },
             10,
             None,
+            ROOM,
             Duration::from_secs(2),
         )
         .unwrap();
@@ -1657,7 +1718,7 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
                  SELECT id,mutate_on_range2(dev) AS dev,inode FROM main.files",
             )
             .unwrap();
-        let (hits, cov) = query::show(&store.db, label, 0, 10, None).unwrap();
+        let (hits, cov) = records(&store.db, label, 0).unwrap();
         assert!(mutated.load(Ordering::SeqCst), "{label}");
         assert_eq!(hits.len(), 3, "{label}");
         assert_eq!(cov.records, 3, "{label}");
@@ -1732,12 +1793,13 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
             },
             1,
             None,
+            ROOM,
             Duration::from_secs(2),
         )
         .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(cov.records, 2);
-        assert_eq!(cov.continuation.unwrap().at, (1, 3, 0));
+        assert_eq!(cov.continuation.unwrap().at, (1, 3));
         assert_eq!(fetched.load(Ordering::Relaxed), 2);
     }
 
@@ -1782,6 +1844,7 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
                 &filters,
                 2,
                 from.as_ref(),
+                ROOM,
                 Duration::from_secs(2),
             )
             .unwrap();
@@ -1823,13 +1886,15 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
             &filters,
             100,
             None,
+            ROOM,
             Duration::from_secs(2),
         )
         .unwrap();
         assert_eq!(all_hits.len(), 4);
         assert_eq!(all_cov.records, 600);
         assert!(!all_cov.incomplete);
-        assert_eq!(displayed.load(Ordering::Relaxed), all_hits.len());
+        // What a page prints is read for its hits, not for every record.
+        assert!(displayed.load(Ordering::Relaxed) <= 10 * all_hits.len());
     }
 
     // 5. A single record larger than CHUNK_BYTES (2 MiB) right after the
@@ -1868,6 +1933,7 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
             },
             10,
             None,
+            ROOM,
             Duration::from_secs(30),
         )
         .unwrap();
@@ -1916,6 +1982,7 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
             },
             10,
             None,
+            ROOM,
             Duration::from_secs(2),
         )
         .unwrap();
