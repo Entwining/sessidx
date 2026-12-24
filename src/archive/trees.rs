@@ -12,7 +12,7 @@ use crate::{
 };
 use anyhow::{Result, bail, ensure};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::{self, BufRead, Read},
     path::{Component, Path, PathBuf},
@@ -51,6 +51,8 @@ pub type Tree = (&'static str, String);
 pub struct Found {
     pub roots: BTreeMap<String, PathBuf>,
     pub trees: BTreeMap<Tree, Vec<Original>>,
+    /// The projects each session states, a subagent its own.
+    pub projects: BTreeMap<Tree, BTreeSet<String>>,
     /// What cannot be archived in a tree, which then stays out whole.
     pub broken: BTreeMap<Tree, Vec<Left>>,
     /// Links to what is archived with its own session: the tree with the link,
@@ -139,6 +141,7 @@ fn walk(
         }
         let Place {
             session,
+            project,
             transcript,
         } = place.unwrap_or_default();
         // What cannot be read and states no session is a tree of its own.
@@ -154,16 +157,21 @@ fn walk(
             let file = original(root, label, entry, transcript)?;
             if session.is_some() {
                 found.insert(tree.clone(), file);
+                (found.projects.entry(tree.clone()).or_default()).insert(project);
                 return Ok(());
             }
-            let (session, parent) = header(agent, &file).inspect_err(|_| {
+            let state = header(agent, &file).inspect_err(|_| {
                 // For its age.
                 found.insert(tree.clone(), file.clone());
             })?;
-            let tree = (agent.name, session);
-            if let Some(parent) = parent {
-                stated.parents.insert(tree.clone(), (agent.name, parent));
+            let tree = (agent.name, state.session_id.to_string());
+            if state.session_kind == SessionKind::Subagent
+                && let Some(parent) = state.parent_id
+            {
+                let parent = (agent.name, parent.to_string());
+                stated.parents.insert(tree.clone(), parent);
             }
+            (found.projects.entry(tree.clone()).or_default()).insert(state.cwd.to_string());
             stated.files.push((tree, file));
             Ok(())
         });
@@ -242,6 +250,8 @@ fn original(root: &Path, label: &str, entry: DirEntry, transcript: bool) -> io::
 struct Place {
     /// The main session, where the path states it.
     session: Option<String>,
+    /// Empty where the path does not state the session.
+    project: String,
     transcript: bool,
 }
 
@@ -254,11 +264,13 @@ fn place(agent: &Adapter, path: &Path) -> Option<Place> {
     if *agent != CLAUDE {
         return transcript.then_some(Place {
             session: None,
+            project: String::new(),
             transcript,
         });
     }
     // `<project>/<session>.jsonl`, and everything below `<project>/<session>/`.
-    let mut parts = path.components().skip(1).map(Component::as_os_str);
+    let mut parts = path.components().map(Component::as_os_str);
+    let project = parts.next()?;
     let second = parts.next()?;
     let session = if is_uuid(second.as_encoded_bytes()) {
         second
@@ -268,6 +280,7 @@ fn place(agent: &Adapter, path: &Path) -> Option<Place> {
     };
     Some(Place {
         session: Some(session.to_str()?.to_owned()),
+        project: project.to_string_lossy().into_owned(),
         transcript,
     })
 }
@@ -281,9 +294,8 @@ fn is_uuid(name: &[u8]) -> bool {
         })
 }
 
-/// The session a transcript's first record states, and the one that started
-/// it as a subagent.
-fn header(agent: &'static Adapter, file: &Original) -> io::Result<(String, Option<String>)> {
+/// What a transcript's first record states of its session.
+fn header(agent: &'static Adapter, file: &Original) -> io::Result<State> {
     let name = (agent.session)(&file.path).unwrap_or_default();
     let mut transcript = Transcript::new(
         agent,
@@ -300,14 +312,7 @@ fn header(agent: &'static Adapter, file: &Original) -> io::Result<(String, Optio
     if let Ok(record) = (agent.record)(&line) {
         transcript.parse(&record);
     }
-    let State {
-        session_id,
-        parent_id,
-        session_kind,
-        ..
-    } = transcript.state;
-    let parent = parent_id.filter(|_| session_kind == SessionKind::Subagent);
-    Ok((session_id.to_string(), parent.map(|p| p.to_string())))
+    Ok(transcript.state)
 }
 
 /// Whether `path` lies in one of `roots`, none of which need exist.

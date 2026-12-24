@@ -102,6 +102,8 @@ impl<R: BufRead> Read for Emptying<R> {
 fn empty(line: &mut Vec<u8>, rules: &[&Rule]) -> u64 {
     let mut found = Vec::new();
     if let Ok(text) = str::from_utf8(line)
+        // Most lines hold no key, and parsing them takes much longer.
+        && rules.iter().any(|rule| text.contains(rule.key))
         && let Ok(record) = serde_json::from_str::<Fields>(text)
     {
         for rule in rules.iter().filter(|r| is(&record, r.record)) {
