@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     adapters::{self, Adapter, Transcript},
+    archive::Reader,
     discovery::RootKind,
     model::{State, name},
     normalize::{Digest, sha256, stored_time},
@@ -17,12 +18,13 @@ use crate::{
 };
 use anyhow::Result;
 use rusqlite::{
-    Connection, ToSql, Transaction, params,
+    Connection, OptionalExtension, ToSql, Transaction, params,
     types::{Assign, FromSql, FromSqlError, FromSqlResult, ValueRef},
 };
 use std::{
+    cell::RefCell,
     fs,
-    io::{self, BufRead},
+    io::{self, BufRead, BufReader, Read},
     os::unix::fs::{FileExt, MetadataExt},
     path::Path,
     time::Instant,
@@ -74,31 +76,45 @@ impl FromSql for FileCoverage {
 }
 
 /// What tells a file that changed from one that did not, without reading it.
-#[derive(PartialEq)]
-struct Look {
-    dev: u64,
-    inode: u64,
-    size: u64,
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Look {
+    pub(super) dev: u64,
+    pub(super) inode: u64,
+    pub(super) size: u64,
     /// Modification and status-change times, so a rewrite that restores the
     /// size and modification time still reads as changed. Rule:
     /// docs/formats.md `ctime_invalidation`.
-    stamp: String,
+    pub(super) stamp: String,
 }
 
 impl Look {
-    fn of(meta: &fs::Metadata) -> Self {
+    /// Reads `dev,inode,size,stamp`, which start at the column `first`.
+    pub(crate) fn read(row: &rusqlite::Row, first: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            dev: row.get(first)?,
+            inode: row.get(first + 1)?,
+            size: row.get(first + 2)?,
+            stamp: row.get(first + 3)?,
+        })
+    }
+
+    pub(crate) fn of(meta: &fs::Metadata) -> Self {
         Self {
             dev: meta.dev(),
             inode: meta.ino(),
             size: meta.len(),
             stamp: format!(
-                "{}:{}:{}:{}",
-                meta.mtime(),
-                meta.mtime_nsec(),
+                "{}{}:{}",
+                Self::modified(meta.mtime(), meta.mtime_nsec()),
                 meta.ctime(),
                 meta.ctime_nsec()
             ),
         }
+    }
+
+    /// How the stamp of a file starts that was last written then.
+    pub(super) fn modified(seconds: i64, nanoseconds: i64) -> String {
+        format!("{seconds}:{nanoseconds}:")
     }
 }
 
@@ -108,35 +124,45 @@ pub(super) struct FileMeta {
     pub(super) id: i64,
     pub(super) source: String,
     pub(super) parser: i64,
+    /// The pack whose copy the rows describe; `None` for the agent's file.
+    pub(super) pack: Option<i64>,
     look: Look,
     status: FileCoverage,
     reason: Option<String>,
 }
 
 impl FileMeta {
-    pub(super) fn load_all(db: &Connection) -> Result<std::collections::HashMap<String, Self>> {
-        let mut stmt = db.prepare(
-            "SELECT path,id,source,parser,dev,inode,size,stamp,status,reason FROM files",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get(0)?,
-                Self {
-                    id: r.get(1)?,
-                    source: r.get(2)?,
-                    parser: r.get(3)?,
-                    look: Look {
-                        dev: r.get(4)?,
-                        inode: r.get(5)?,
-                        size: r.get(6)?,
-                        stamp: r.get(7)?,
-                    },
-                    status: r.get(8)?,
-                    reason: r.get(9)?,
-                },
-            ))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    /// Every file but those in packs, so that a refresh does not grow with
+    /// them. Rule: docs/formats.md `packed_log`.
+    pub(super) const LIVE: &'static str = "SELECT path,id,source,parser,pack_id,status,reason,dev,inode,size,stamp FROM files WHERE pack_id IS NULL";
+    const NAMED: &'static str = "SELECT path,id,source,parser,pack_id,status,reason,dev,inode,size,stamp FROM files WHERE path=?";
+
+    fn read(r: &rusqlite::Row) -> rusqlite::Result<(String, Self)> {
+        let meta = Self {
+            id: r.get(1)?,
+            source: r.get(2)?,
+            parser: r.get(3)?,
+            pack: r.get(4)?,
+            status: r.get(5)?,
+            reason: r.get(6)?,
+            look: Look::read(r, 7)?,
+        };
+        Ok((r.get(0)?, meta))
+    }
+
+    pub(super) fn load_live(db: &Connection) -> Result<std::collections::HashMap<String, Self>> {
+        Ok(db
+            .prepare(Self::LIVE)?
+            .query_map([], Self::read)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(super) fn named(db: &Connection, path: &str) -> Result<Option<Self>> {
+        let found = db
+            .prepare_cached(Self::NAMED)?
+            .query_row([path], Self::read)
+            .optional()?;
+        Ok(found.map(|(_, meta)| meta))
     }
 
     pub(super) fn modified_secs(&self) -> i64 {
@@ -159,10 +185,7 @@ impl FileMeta {
         // cached rows nor an append to them can be reused. Only a refresh that
         // ran out of budget leaves an unchanged file's records unread. Most
         // files a refresh visits are unchanged, so a stat decides before opening.
-        if self.source != kind.name()
-            || self.parser != kind.version()
-            || self.status == FileCoverage::BudgetExhausted
-        {
+        if !self.reusable(kind) {
             return None;
         }
         let fetched;
@@ -176,25 +199,150 @@ impl FileMeta {
         (self.look == Look::of(meta)).then_some(self.status)
     }
 
-    /// Whether reading goes on where it ended: `source` is the file that was
+    fn reusable(&self, kind: RootKind) -> bool {
+        self.source == kind.name()
+            && self.parser == kind.version()
+            && self.status != FileCoverage::BudgetExhausted
+    }
+
+    /// Whether these rows still describe this copy in a pack.
+    pub(super) fn describes(&self, kind: RootKind, member: &Member) -> bool {
+        self.reusable(kind) && self.pack == Some(member.pack) && self.look == member.look
+    }
+
+    /// Whether reading goes on where it ended: `log` is the file that was
     /// read, or that one grown behind what was read of it, whose outermost
     /// records are `ends`. Pi changes the first one of an older log in place
-    /// before it appends. Nothing appends to a compressed file. Rule:
+    /// before it appends. Nothing appends to a compressed file or a pack. Rule:
     /// docs/formats.md `record_comparison`.
-    fn goes_on(&self, source: &Source, ends: &[Place]) -> bool {
-        let look = Look::of(&source.meta);
-        self.look == look
-            || !source.compressed
-                && (self.look.dev, self.look.inode) == (look.dev, look.inode)
-                && self.look.size < look.size
-                && ends.iter().all(|end| {
-                    let mut bytes = vec![0; end.length.min(MAX_RECORD as u64) as usize];
-                    source
-                        .file
-                        .read_exact_at(&mut bytes, end.offset.expect("log offset"))
-                        .is_ok()
-                        && sha256(&bytes) == end.digest
-                })
+    fn goes_on(&self, log: &Log, ends: &[Place]) -> bool {
+        let look = log.look();
+        if self.look == look {
+            return true;
+        }
+        let Log::File(source) = log else {
+            return false;
+        };
+        !source.compressed
+            && (self.look.dev, self.look.inode) == (look.dev, look.inode)
+            && self.look.size < look.size
+            && ends.iter().all(|end| {
+                let mut bytes = vec![0; end.length.min(MAX_RECORD as u64) as usize];
+                source
+                    .file
+                    .read_exact_at(&mut bytes, end.offset.expect("log offset"))
+                    .is_ok()
+                    && sha256(&bytes) == end.digest
+            })
+    }
+}
+
+/// Where the bytes of a log are read.
+pub(super) enum Log<'a> {
+    /// The agent's own file.
+    File(&'a Source),
+    /// A copy in a pack, once that file is gone. Rule: docs/formats.md
+    /// `packed_log`.
+    Member(&'a Member<'a>),
+}
+
+/// What the catalog says of a log in a pack.
+pub(super) struct Held {
+    pub(super) offset: u64,
+    pub(super) length: u64,
+    /// When the file it was made of had been written, as [`Look::modified`].
+    pub(super) modified: String,
+    /// The bytes of the values that the pack leaves empty.
+    pub(super) emptied: u64,
+}
+
+pub(super) struct Member<'a> {
+    pack: i64,
+    reader: &'a RefCell<Reader>,
+    held: Held,
+    look: Look,
+    /// Why its bytes could not be read, which tells a damaged pack from a
+    /// failure of the index.
+    failed: RefCell<Option<String>>,
+}
+
+impl<'a> Member<'a> {
+    /// The log that the decoded pack `pack` holds at `held`. A pack is written
+    /// once, so the time it was sealed and the place in it are the
+    /// look of a copy wherever the pack is kept.
+    pub(super) fn new(pack: i64, sealed_at: &str, reader: &'a RefCell<Reader>, held: Held) -> Self {
+        Self {
+            pack,
+            reader,
+            look: Look {
+                dev: 0,
+                inode: 0,
+                size: held.length,
+                stamp: format!("{sealed_at}@{}", held.offset),
+            },
+            held,
+            failed: RefCell::new(None),
+        }
+    }
+}
+
+struct MemberBytes<'a> {
+    member: &'a Member<'a>,
+    position: u64,
+}
+
+impl Read for MemberBytes<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Held { offset, length, .. } = self.member.held;
+        let left = length - self.position;
+        let mut reader = self.member.reader.borrow_mut();
+        let read = reader
+            .range(offset + self.position, left)
+            .read(buf)
+            .inspect_err(|e| {
+                self.member.failed.replace(Some(e.to_string()));
+            })?;
+        self.position += read as u64;
+        Ok(read)
+    }
+}
+
+impl Log<'_> {
+    fn look(&self) -> Look {
+        match self {
+            Self::File(source) => Look::of(&source.meta),
+            Self::Member(member) => member.look.clone(),
+        }
+    }
+
+    fn pack(&self) -> Option<i64> {
+        match self {
+            Self::File(_) => None,
+            Self::Member(member) => Some(member.pack),
+        }
+    }
+
+    /// The bytes that this copy lacks of the file `old`, or 0 if that was
+    /// written at another time than the one it was made of.
+    fn emptied(&self, old: &FileMeta) -> u64 {
+        match self {
+            Self::Member(Member { held, .. }) if old.look.stamp.starts_with(&held.modified) => {
+                held.emptied
+            }
+            _ => 0,
+        }
+    }
+
+    /// Whether it is a file whose own compression can turn out undecodable.
+    fn compressed(&self) -> bool {
+        matches!(self, Self::File(source) if source.compressed)
+    }
+
+    fn records_from(&self, position: u64) -> io::Result<Box<dyn BufRead + '_>> {
+        match self {
+            Self::File(source) => source.records_from(position),
+            Self::Member(member) => Ok(Box::new(BufReader::new(MemberBytes { member, position }))),
+        }
     }
 }
 
@@ -264,29 +412,59 @@ impl Store {
                 }));
             }
         };
+        self.index_bytes(kind, path, &Log::File(&source), cached, deadline)
+            .map(Some)
+    }
+
+    /// Brings the rows of a log whose file is gone to its copy in a pack.
+    pub(super) fn index_member(
+        &mut self,
+        kind: RootKind,
+        path: &Path,
+        member: &Member,
+        cached: Option<&FileMeta>,
+        deadline: Option<Instant>,
+    ) -> Result<IndexedFile> {
+        let indexed = self.index_bytes(kind, path, &Log::Member(member), cached, deadline);
+        match member.failed.take() {
+            // Its transaction was dropped, so the rows are what they were.
+            Some(reason) if indexed.is_err() => Ok(IndexedFile {
+                reason: Some(reason),
+                ..IndexedFile::unchanged(FileCoverage::Unreadable)
+            }),
+            _ => indexed,
+        }
+    }
+
+    fn index_bytes(
+        &mut self,
+        kind: RootKind,
+        path: &Path,
+        log: &Log,
+        cached: Option<&FileMeta>,
+        deadline: Option<Instant>,
+    ) -> Result<IndexedFile> {
         let tx = self.db.transaction()?;
         let (file_id, old) = file_row(&tx, kind, path, cached)?;
         let batch = match kind {
-            RootKind::Agent(adapter) => {
-                index_log(&tx, file_id, adapter, path, old, &source, deadline)?
-            }
-            RootKind::Shell => Some(index_typed(&tx, file_id, old, &source, deadline)?),
+            RootKind::Agent(adapter) => index_log(&tx, file_id, adapter, path, old, log, deadline)?,
+            RootKind::Shell => Some(index_typed(&tx, file_id, old, log, deadline)?),
         };
         let Some(batch) = batch else {
-            return Ok(Some(IndexedFile::unchanged(FileCoverage::BudgetExhausted)));
+            return Ok(IndexedFile::unchanged(FileCoverage::BudgetExhausted));
         };
-        let (look, cursor) = (Look::of(&source.meta), &batch.cursor);
-        tx.prepare_cached("UPDATE files SET dev=?,inode=?,size=?,stamp=?,parser=?,bytes_indexed=?,records_indexed=?,parse_errors=?,status=?,state_json=? WHERE id=?")?
-            .execute(params![look.dev, look.inode, look.size, look.stamp, kind.version(), cursor.offset, cursor.line, cursor.errors, batch.coverage, batch.state, file_id])?;
+        let (look, cursor) = (log.look(), &batch.cursor);
+        tx.prepare_cached("UPDATE files SET dev=?,inode=?,size=?,stamp=?,parser=?,bytes_indexed=?,records_indexed=?,parse_errors=?,status=?,state_json=?,pack_id=? WHERE id=?")?
+            .execute(params![look.dev, look.inode, look.size, look.stamp, kind.version(), cursor.offset, cursor.line, cursor.errors, batch.coverage, batch.state, log.pack(), file_id])?;
         tx.prepare_cached("UPDATE index_identity SET written=written+? WHERE id=1")?
             .execute([batch.records as i64])?;
         tx.commit()?;
-        Ok(Some(IndexedFile {
+        Ok(IndexedFile {
             changed: true,
             records: batch.records,
             coverage: batch.coverage,
             reason: None,
-        }))
+        })
     }
 }
 
@@ -359,14 +537,16 @@ impl Known {
     /// Finds where to start in `source`, or `None` when time runs out first.
     /// A log that is not the one last read, or that one grown, is compared by
     /// digests alone, because the parser's memory after its last record is
-    /// stored; only a difference sends the parser over all of it again. Rule:
-    /// docs/formats.md `record_comparison`.
+    /// stored; only a difference sends the parser over all of it again, unless
+    /// it is the values that a pack leaves empty, which no parser reads and
+    /// which move nothing but the places of the records. Rules:
+    /// docs/formats.md `record_comparison`, `packed_places`.
     fn start<'s>(
-        &self,
+        &mut self,
         tx: &Transaction,
         old: &FileMeta,
         version: i64,
-        source: &'s Source,
+        source: &'s Log,
         deadline: Option<Instant>,
     ) -> Result<Option<Start<'s>>> {
         let from_first = |stored| -> Result<_> {
@@ -405,14 +585,35 @@ impl Known {
         }
         let mut reader = source.records_from(0)?;
         let mut buffer = Vec::new();
-        for record in &stored {
+        let left_empty = source.emptied(old);
+        let (mut emptied, mut moved) = (0, Vec::new());
+        for &(line, old_length, old_digest) in &stored {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(None);
             }
-            match read_record(&mut *reader, &mut buffer) {
-                Ok((length, true)) if (record.1, record.2) == (length, sha256(&buffer)) => {}
-                _ => return from_first(stored),
+            let Ok((length, true)) = read_record(&mut *reader, &mut buffer) else {
+                return from_first(stored);
+            };
+            let digest = sha256(&buffer);
+            let same = (length, digest) == (old_length, old_digest);
+            let shorter = length < old_length && old_length <= MAX_RECORD as u64;
+            if !same && !(left_empty > 0 && shorter) {
+                return from_first(stored);
             }
+            if !same || emptied > 0 {
+                moved.push((line, emptied, length, digest));
+            }
+            emptied += old_length - length;
+        }
+        if emptied > 0 {
+            if emptied != left_empty {
+                return from_first(stored);
+            }
+            let mut place = tx.prepare_cached("UPDATE records SET byte_off=byte_off-?,byte_len=?,digest=? WHERE transcript_id=? AND line_no=?")?;
+            for (line, before, length, digest) in moved {
+                place.execute(params![before, length, digest, self.transcript_id, line])?;
+            }
+            self.cursor.offset -= emptied;
         }
         Ok(Some(Start {
             resumes: true,
@@ -529,7 +730,7 @@ fn index_log(
     adapter: &'static Adapter,
     path: &Path,
     old: Option<&FileMeta>,
-    source: &Source,
+    source: &Log,
     deadline: Option<Instant>,
 ) -> Result<Option<Batch>> {
     let mut known = None;
@@ -566,7 +767,7 @@ fn index_log(
     let mut reading = Reading::new(tx, transcript_id, transcript, stored);
     let end = read_lines(
         &mut *reader,
-        source.compressed,
+        source.compressed(),
         &mut cursor,
         deadline,
         |line, bytes, place| reading.record(line, bytes, place),
@@ -606,7 +807,7 @@ fn index_typed(
     tx: &Transaction,
     file_id: i64,
     old: Option<&FileMeta>,
-    source: &Source,
+    source: &Log,
     deadline: Option<Instant>,
 ) -> Result<Batch> {
     let mut cursor = Cursor::default();
@@ -635,7 +836,7 @@ fn index_typed(
     let mut reader = source.records_from(cursor.offset)?;
     let end = read_lines(
         &mut *reader,
-        source.compressed,
+        source.compressed(),
         &mut cursor,
         deadline,
         |line, bytes, place| {

@@ -34,7 +34,7 @@ sessidx show SESSION:410-431         # everything between two lines, tool calls 
 sessidx show SESSION:412 SESSION:498 # these records whole
 ```
 
-An excerpt is not the message, nor is a text whose heading says how much of it is shown: open its reference before you quote it or rest an answer on it. A text in `show` without such a heading is whole. To trace a decision, read the request, the reasons, later objections and the outcome, then search again with the words that came up, and tell a proposal from what happened.
+An excerpt is not the message, nor is a text whose heading says how much of it is shown: open its reference before you quote it or rest an answer on it. A text in `show` without such a heading is whole. Where `show` says that a session is archived, the file at its path is gone and no other tool opens it; `show` and `grep` read it like any other. To trace a decision, read the request, the reasons, later objections and the outcome, then search again with the words that came up, and tell a proposal from what happened.
 
 Your own conversation is indexed too. Leave it out only by a session ID you know is yours.
 

@@ -83,12 +83,15 @@ impl Page<'_> {
         }
         if refresh.continuation.is_some() {
             let index = self.command.clone().operands(Vec::new());
-            let index = index.verb("index", &["--root"]);
+            let index = index.verb("index", &[]);
             causes.push(format!(
                 "the index is behind the logs, so the newest records may be missing; run {index}, then this again"
             ));
         }
-        let sources = refresh.sources.iter().filter(|s| refresh.withholds(s));
+        let sources = refresh
+            .sources
+            .iter()
+            .filter(|s| refresh.withholds(s) && refresh.told.as_ref() != Some(&s.path));
         causes.extend(sources.map(|s| format!("{}: {}", s.source, s.reason)));
         causes
     }
@@ -112,8 +115,9 @@ impl Page<'_> {
         summary.incomplete.extend(self.causes());
         if let Some(reason) = &coverage.unavailable_reason {
             summary.incomplete.push(format!(
-                "{} could not be read whole from the log, the first because: {reason}",
-                sessidx::output::counted(coverage.unavailable_ranges, "record", "records")
+                "{} could not be read whole from the log, the first because: {}",
+                sessidx::output::counted(coverage.unavailable_ranges, "record", "records"),
+                self.command.same_index(reason)
             ));
         }
         match self.format {

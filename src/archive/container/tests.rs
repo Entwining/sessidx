@@ -220,3 +220,42 @@ fn a_failure_ends_the_run_and_its_threads() {
     assert_eq!(error.kind(), io::ErrorKind::StorageFull);
     assert_eq!(Arc::strong_count(&running), 1);
 }
+
+/// Rule: docs/formats.md `packed_log`.
+#[test]
+fn a_range_is_read_from_the_frame_table_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pack");
+    let mut writer = Writer::new(File::create(&path).unwrap(), 4096);
+    let long: Vec<u8> = (0..10_000u32).flat_map(u32::to_le_bytes).collect();
+    let long_member = append(&mut writer, "a", &long);
+    writer.finish(&manifest(vec![long_member.clone()])).unwrap();
+
+    // With the manifest's frame gone the pack no longer opens, but a caller
+    // that knows where to read does not need it.
+    let last = Pack::open(&path).unwrap().frames.last().unwrap().at as usize;
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[last..last + 16].fill(0);
+    std::fs::write(&path, bytes).unwrap();
+    assert!(Pack::open(&path).is_err());
+
+    let mut reader = Reader::open(&path).unwrap();
+    let mut data = Vec::new();
+    (reader.range(long_member.offset + 4000, 9000))
+        .read_to_end(&mut data)
+        .unwrap();
+    assert_eq!(data, long[4000..13_000]);
+}
+
+/// Rule: docs/formats.md `packed_log`.
+#[test]
+fn a_frame_too_large_to_hold_is_refused_before_it_is_decoded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pack");
+    for (decoded, read) in [(LARGEST as usize, true), (LARGEST as usize + 1, false)] {
+        let mut frames = Frames::new(File::create(&path).unwrap(), 4096);
+        frames.put(b"not zstd", decoded).unwrap();
+        frames.finish().unwrap();
+        assert_eq!(Reader::open(&path).is_ok(), read);
+    }
+}

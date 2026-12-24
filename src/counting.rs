@@ -3,7 +3,7 @@ use crate::{
     model::name,
     query::{Filters, fts_query, session_binding, with_deadline},
     sql_timeout,
-    store::{DAILY_COUNTS, PROGRAM_COUNTS, Rollup},
+    store::{COMPACT, DAILY_COUNTS, PROGRAM_COUNTS, Rollup, compaction_due},
 };
 use anyhow::Result;
 use clap::ValueEnum;
@@ -692,6 +692,12 @@ fn timeout(db: &Connection, sql: &str, work: sql_timeout::Work) -> String {
             numbered.join("; ")
         )
     };
+    // Rule: docs/formats.md `index_compaction`.
+    if compaction_due(db).unwrap_or(false) {
+        error.push_str(&format!(
+            ". Also, {COMPACT}, and try again before changing the query"
+        ));
+    }
     if steps.is_empty() {
         return error;
     }

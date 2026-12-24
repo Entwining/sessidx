@@ -69,7 +69,10 @@ impl Home {
     }
 
     fn seal(&self, writing: &Writing, batch: &mut Batch) -> Option<Summary> {
-        writing.seal(batch, SEALED_AT.parse().unwrap()).unwrap()
+        // One second for each run before, as a pack is named by its time.
+        let runs = sealed(&writing.archive).unwrap().len();
+        let now = SEALED_AT.parse::<Timestamp>().unwrap() + Duration::from_secs(runs as u64);
+        writing.seal(batch, now).unwrap()
     }
 
     fn members(&self, pack: &Summary) -> Vec<(String, String)> {
@@ -242,7 +245,8 @@ fn a_run_takes_only_files_whose_bytes_the_archive_lacks() {
     home.write(&path, "one\n", 100);
     let side = format!(".claude/projects/-work/{MAIN}/tool-results/b.txt");
     home.write(&side, "side", 100);
-    assert_eq!(home.pack().0.unwrap().members, 2);
+    let first = home.pack().0.unwrap();
+    assert_eq!(first.members, 2);
 
     // A new time with the same bytes is no change.
     home.write(&path, "one\n", 95);
@@ -251,8 +255,15 @@ fn a_run_takes_only_files_whose_bytes_the_archive_lacks() {
     assert_eq!(report.archived_files, 2);
 
     home.write(&path, "one\ntwo\n", 91);
+    // Rule: docs/formats.md `archive_name`.
+    let written = fs::read(&first.pack).unwrap();
+    let (writing, mut batch) = home.choose();
+    let error = writing.seal(&mut batch, SEALED_AT.parse().unwrap());
+    assert!(error.unwrap_err().to_string().contains("exists already"));
+    assert_eq!(fs::read(&first.pack).unwrap(), written);
+    drop(writing);
     let second = home.pack().0.unwrap();
-    assert!(second.pack.ends_with("2026-12-002.tar.zst"));
+    assert!(second.pack > first.pack);
     assert_eq!(second.members, 1);
 
     // Few people use every agent: only a directory that was named must exist.
@@ -267,7 +278,7 @@ fn a_run_takes_only_files_whose_bytes_the_archive_lacks() {
     assert!(session.join("claude/projects/-work").join(MAIN).exists());
     assert_eq!(read(session), "one\ntwo\n");
     assert_eq!(
-        read(home.restore("2026-12-001.tar.zst", "first").unwrap()),
+        read(home.restore(first.pack.to_str().unwrap(), "first").unwrap()),
         "one\n"
     );
 }

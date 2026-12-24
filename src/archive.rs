@@ -10,7 +10,8 @@ mod trees;
 
 use crate::{discovery::Root, source};
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use container::{FRAME, Hashing, Pack, Writer, copy, threads};
+use container::{FRAME, Hashing, Writer, copy, threads};
+pub(crate) use container::{Newer, Pack, Reader};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -24,6 +25,7 @@ use std::{
     thread,
     time::{Duration, SystemTime},
 };
+pub(crate) use trees::AGENTS;
 use trees::{Original, Tree};
 
 /// How long after its last activity a session tree is archived.
@@ -72,7 +74,7 @@ pub struct Member {
 
 impl Member {
     /// The digest of the file the agent wrote, decoded.
-    fn original(&self) -> &Digest {
+    pub(crate) fn original(&self) -> &Digest {
         (self.emptied.as_ref()).map_or(&self.digest, |emptied| &emptied.original)
     }
 }
@@ -151,7 +153,7 @@ impl Summary {
 }
 
 /// The sealed packs, the earliest first.
-fn sealed(archive: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn sealed(archive: &Path) -> Result<Vec<PathBuf>> {
     let mut packs = Vec::new();
     match fs::read_dir(archive) {
         Ok(entries) => {
@@ -449,25 +451,20 @@ impl Writing {
             }
             return Ok(None);
         };
-        let path = self.archive.join(self.name(now)?);
+        // Never the name of a pack that was moved out, whose sessions would then
+        // pass for these. Rule: docs/formats.md `archive_name`.
+        let name = now.strftime("%Y-%m-%dT%H%M%S%.3fZ");
+        let path = self.archive.join(format!("{name}{EXTENSION}"));
+        ensure!(
+            !path.try_exists()?,
+            "{} exists already; run this again",
+            path.display()
+        );
         fs::rename(&unsealed, &path)?;
         self.lock.sync_all()?;
         let mut summary = Summary::new(&path, &manifest.members);
         summary.pack_bytes = Some(fs::metadata(&path)?.len());
         Ok(Some(summary))
-    }
-
-    /// The month of sealing in UTC, and the next number in it.
-    fn name(&self, now: Timestamp) -> Result<String> {
-        let month = now.strftime("%Y-%m-").to_string();
-        let last = sealed(&self.archive)?
-            .iter()
-            .filter_map(|path| {
-                let name = path.file_name()?.to_str()?.strip_suffix(EXTENSION)?;
-                name.strip_prefix(&month)?.parse::<u32>().ok()
-            })
-            .max();
-        Ok(format!("{month}{:03}{EXTENSION}", last.unwrap_or(0) + 1))
     }
 }
 
@@ -686,21 +683,34 @@ fn of_session<'a>(packs: &'a [Pack], target: &str) -> Vec<Vec<&'a Member>> {
 
 impl Manifest {
     fn original(&self, member: &Member) -> Option<PathBuf> {
+        Some(self.place(member)?.1)
+    }
+
+    /// The name of the agent that wrote a member, and where it kept it.
+    pub fn place(&self, member: &Member) -> Option<(&str, PathBuf)> {
         let (label, root) = (self.roots.iter()).find(|(label, _)| {
             let below = member.path.strip_prefix(label.as_str());
             below.is_some_and(|below| below.starts_with('/'))
         })?;
-        Some(root.join(&member.path[label.len() + 1..]))
+        let agent = label.split('/').next()?;
+        Some((agent, root.join(&member.path[label.len() + 1..])))
     }
+}
+
+/// Refuses to write to a directory of `roots`, which are the agents'. Rules:
+/// docs/formats.md `archive_restore`, `archive_outside`.
+pub fn outside(path: &Path, roots: &[Root]) -> Result<()> {
+    ensure!(
+        !trees::inside(path, roots)?,
+        "{} is inside an agent's session directory; name a directory elsewhere",
+        path.display()
+    );
+    Ok(())
 }
 
 /// Rule: docs/formats.md `archive_restore`.
 fn prepare(to: &Path, roots: &[Root]) -> Result<()> {
-    ensure!(
-        !trees::inside(to, roots)?,
-        "{} is inside an agent's session directory; name an empty directory elsewhere",
-        to.display()
-    );
+    outside(to, roots)?;
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)

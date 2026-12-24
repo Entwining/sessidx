@@ -1,37 +1,117 @@
 use crate::{
     adapters::{self, Find},
+    archive::Reader,
     clone::{self, Refused},
     normalize::sha256,
     redaction::redact_value,
+    store::{Look, open_known},
 };
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 use serde_json::Value as Json;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     fs::Metadata,
+    io::Read,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::Instant,
 };
 
-/// One private snapshot per database for this page, including a failed
-/// attempt so an unavailable source is not opened once per record.
-pub(super) struct Databases {
+/// The sources of a page that hold many sessions, each opened once, also when
+/// that fails: a private snapshot per database, and the pack read last with
+/// one frame of it decoded.
+pub(super) struct Shared {
     index: String,
     deadline: Instant,
     opened: HashMap<String, Result<Connection, String>>,
-    pub unreadable: BTreeMap<PathBuf, String>,
+    packs: HashMap<i64, (PathBuf, Look)>,
+    pack: Option<(i64, Result<Reader, String>)>,
 }
 
-impl Databases {
-    pub fn new(index: &Connection, deadline: Instant) -> Self {
-        Self {
+/// Why a record could not be read when the cause is the whole source, which the
+/// answer then names. It stays the type of the error until
+/// [`super::Coverage::unavailable`] takes it. Rule: docs/formats.md
+/// `source_read`.
+#[derive(Debug)]
+pub(super) struct Unreadable {
+    pub file: PathBuf,
+    pub reason: String,
+    /// What the record says, with what to do.
+    message: String,
+}
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Unreadable {}
+
+/// Where a log lies in a pack: the pack, and its offset in it once decoded.
+pub(super) type Packed = (i64, u64);
+
+impl Shared {
+    pub fn new(index: &Connection, deadline: Instant) -> Result<Self> {
+        let packs = index
+            .prepare_cached("SELECT id,path,dev,inode,size,stamp FROM packs")?
+            .query_map([], |r| {
+                let path = PathBuf::from(r.get::<_, String>(1)?);
+                Ok((r.get(0)?, (path, Look::read(r, 2)?)))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Self {
             index: index.path().unwrap_or_default().to_owned(),
             deadline,
             opened: HashMap::new(),
-            unreadable: BTreeMap::new(),
+            packs,
+            pack: None,
+        })
+    }
+
+    /// Reads and verifies one record of a log in a pack. Rule: docs/formats.md
+    /// `packed_log`.
+    pub fn read_packed(
+        &mut self,
+        (pack, start): Packed,
+        offset: u64,
+        length: u64,
+        digest: [u8; 8],
+    ) -> Result<Vec<u8>> {
+        let (path, look) = self.packs.get(&pack).context("unknown pack")?;
+        if self.pack.as_ref().is_none_or(|(id, _)| *id != pack) {
+            // Dropped first, so that two frames are never held.
+            self.pack = None;
+            let opened = open_known(path, look).map_err(|e| format!("{e:#}"));
+            self.pack = Some((pack, opened));
         }
+        let (_, reader) = self.pack.as_mut().expect("opened above");
+        let mut bytes = Vec::new();
+        let read = match reader {
+            Ok(reader) => reader
+                .range(start + offset, length)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("it is damaged where a record lies ({e})")),
+            Err(e) => Err(e.clone()),
+        };
+        let name = path.display();
+        if let Err(reason) = read {
+            return Err(Unreadable {
+                file: path.clone(),
+                message: format!(
+                    "cannot read the pack {name}: {reason}; put it back, or put a sound copy in its place, and run this again"
+                ),
+                reason,
+            }
+            .into());
+        }
+        verify(&bytes, digest).map_err(|_| {
+            anyhow::anyhow!(
+                "cannot read the pack {name}: it does not hold the record where the index says; run sessidx index --full"
+            )
+        })?;
+        Ok(bytes)
     }
 
     pub fn read(
@@ -80,13 +160,15 @@ impl Databases {
         };
         match read() {
             Err(e) if opened.is_err() || e.is::<rusqlite::Error>() => {
-                let reason = self
-                    .unreadable
-                    .entry(PathBuf::from(file))
-                    .or_insert_with(|| format!("{e:#}"));
-                anyhow::bail!(
-                    "unreadable database {file}: {reason}. Make it readable and run sessidx index"
-                )
+                let reason = format!("{e:#}");
+                Err(Unreadable {
+                    file: file.into(),
+                    message: format!(
+                        "unreadable database {file}: {reason}. Make it readable and run sessidx index"
+                    ),
+                    reason,
+                }
+                .into())
             }
             result => result,
         }

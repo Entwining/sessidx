@@ -1,8 +1,8 @@
 use super::{
     named_one,
     page::{CURSOR_MISMATCH, Coverage, Cut, RECORDS, SELECTOR, What, is_false, milliseconds},
-    ranges::{Databases, display_range, read_verified_into},
-    session::{ASSISTANT_MESSAGES, Head, USER_MESSAGES, start},
+    ranges::{Shared, display_range, read_verified_into},
+    session::{ARCHIVED, ASSISTANT_MESSAGES, Head, USER_MESSAGES, start},
     split_reference,
 };
 use crate::{
@@ -124,6 +124,8 @@ pub struct Named {
     pub session_id: String,
     pub session_kind: String,
     pub path: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub archived: bool,
     pub cwd: Option<String>,
     pub line_no: i64,
     pub ts: Option<String>,
@@ -263,7 +265,16 @@ impl Opened {
         let head = &self.head;
         *out += &format!("{} · {}\n", head.reference, head.line());
         let model = self.model.as_deref().unwrap_or("no model recorded");
-        *out += &format!("path {} · {}\n", one_line(&head.path), one_line(model));
+        let archived = if head.archived {
+            " (archived: this file is gone, and only show and grep read it)"
+        } else {
+            ""
+        };
+        *out += &format!(
+            "path {}{archived} · {}\n",
+            one_line(&head.path),
+            one_line(model)
+        );
         *out += &format!(
             "its last line is :{}; if line :N below is cut, show {}:N prints it whole\n",
             self.last_line, head.reference
@@ -486,29 +497,33 @@ fn resolve(db: &Connection, target: &str) -> Result<(Vec<Source>, Scope)> {
 /// Reads records from their logs, each checked against the index.
 struct Logs<'db> {
     db: &'db Connection,
-    databases: Databases,
+    shared: Shared,
     open: Option<super::ranges::CachedSource>,
 }
 
 impl Logs<'_> {
     fn bytes(&mut self, source: &Source, line: i64) -> Result<Vec<u8>> {
-        let (dev, inode, digest, offset, length) = self
+        let (dev, inode, digest, offset, length, pack, start) = self
             .db
             .prepare_cached(
-                "SELECT f.dev,f.inode,r.digest,r.byte_off,r.byte_len FROM records r
+                "SELECT f.dev,f.inode,r.digest,r.byte_off,r.byte_len,m.pack_id,m.byte_off FROM records r
                  JOIN transcripts s ON s.id=r.transcript_id JOIN files f ON f.id=s.file_id
+                 LEFT JOIN pack_members m ON m.path=s.path AND m.pack_id=f.pack_id
                  WHERE r.transcript_id=? AND r.line_no=?",
             )?
             .query_row([source.id, line], |r| {
-                <(u64, u64, [u8; 8], Option<u64>, u64)>::try_from(r)
+                <(u64, u64, [u8; 8], Option<u64>, u64, Option<i64>, Option<u64>)>::try_from(r)
             })?;
         anyhow::ensure!(
             length <= MAX_RECORD as u64,
             "the record has {length} bytes, more than the {MAX_RECORD} that are read of one"
         );
         let Some(offset) = offset else {
-            return (self.databases).read(&source.agent, &source.path, line, length, digest);
+            return (self.shared).read(&source.agent, &source.path, line, length, digest);
         };
+        if let Some(packed) = pack.zip(start) {
+            return self.shared.read_packed(packed, offset, length, digest);
+        }
         let mut bytes = Vec::new();
         read_verified_into(
             &source.path,
@@ -719,7 +734,7 @@ pub fn show(db: &Connection, ask: &Ask, room: Room) -> Result<Reading> {
         db,
         logs: Logs {
             db,
-            databases: Databases::new(db, std::time::Instant::now() + crate::BUDGET),
+            shared: Shared::new(db, std::time::Instant::now() + crate::BUDGET)?,
             open: None,
         },
         ask,
@@ -759,6 +774,7 @@ pub fn show(db: &Connection, ask: &Ask, room: Room) -> Result<Reading> {
                     break;
                 }
                 page.reading.failed += 1;
+                page.reading.coverage.source_of(&e);
             }
         }
     }
@@ -773,7 +789,6 @@ pub fn show(db: &Connection, ask: &Ask, room: Room) -> Result<Reading> {
     } else {
         format!("{} of {} targets", here.len(), ask.targets.len())
     };
-    reading.coverage.unreadable = page.logs.databases.unreadable;
     reading.coverage.incomplete |=
         reading.failed > 0 || reading.cut.is_some() || reading.next.is_some();
     Ok(reading)
@@ -1245,7 +1260,7 @@ impl Page<'_> {
         let mut named = self
             .db
             .prepare_cached(
-                "SELECT s.session_kind,s.cwd,r.ts_ms FROM transcripts s JOIN records r ON r.transcript_id=s.id WHERE s.id=? AND r.line_no=?",
+                &format!("SELECT s.session_kind,s.cwd,r.ts_ms,{ARCHIVED} FROM transcripts s JOIN records r ON r.transcript_id=s.id WHERE s.id=? AND r.line_no=?"),
             )?
             .query_row([source.id, line], |r| {
                 Ok(Named {
@@ -1253,6 +1268,7 @@ impl Page<'_> {
                     session_id: source.session_id.clone(),
                     session_kind: r.get(0)?,
                     path: source.path.clone(),
+                    archived: r.get(3)?,
                     cwd: r.get::<_, Option<String>>(1)?.filter(|cwd| !cwd.is_empty()),
                     line_no: line,
                     ts: milliseconds(r.get(2)?),

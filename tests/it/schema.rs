@@ -193,6 +193,8 @@ fn index_replaces_an_earlier_schema_that_no_query_touches() {
         let old = dir.path().join(format!("v{version}.db"));
         earlier_index(&old, version, &transcript);
         let before = fs::read(&old).unwrap();
+        let error =
+            format!("{EARLIER}; give `sessidx index` the same --db, --root as this command");
         for args in [
             &["search", "needle"][..],
             &["grep", "needle", "--agent", "codex"],
@@ -203,7 +205,7 @@ fn index_replaces_an_earlier_schema_that_no_query_touches() {
         ] {
             let rows = run(&old, args, 2);
             assert_eq!(rows.len(), 1, "v{version} {args:?}");
-            assert_eq!(rows[0]["error"], EARLIER, "v{version} {args:?}");
+            assert_eq!(rows[0]["error"], error.as_str(), "v{version} {args:?}");
         }
         assert!(fs::read(&old).unwrap() == before, "v{version}");
         run(&old, &["index"], 0);
@@ -274,7 +276,9 @@ fn a_replacement_cut_off_after_the_old_tables_goes_on() {
     let lock = store.lock(None).unwrap().unwrap();
     let second = stream(&query(&["index"]), 2);
     assert_eq!(second[0]["writer_busy"], true);
-    assert_eq!(stream(&query(&["sql", "SELECT 1"]), 2)[0]["error"], EARLIER);
+    let refused = stream(&query(&["sql", "SELECT 1", "--archive", "packs"]), 2);
+    let options = "give `sessidx index` the same --db, --root, --archive as this command";
+    assert_eq!(refused[0]["error"], format!("{EARLIER}; {options}"));
     drop(lock);
     assert!(fs::read(&path).unwrap() == before);
 
@@ -422,7 +426,7 @@ fn a_newer_or_foreign_database_is_refused_and_left_as_it_is() {
         (
             &newer,
             format!(
-                "a newer Sessidx wrote {}; upgrade Sessidx, or delete that file and run `sessidx index`",
+                "a newer Sessidx wrote {}; upgrade Sessidx, or delete that file and run `sessidx index`; give `sessidx index` the same --db as this command",
                 newer.display()
             ),
         ),

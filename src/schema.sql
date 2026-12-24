@@ -9,6 +9,28 @@ INSERT INTO index_identity(id,instance) SELECT 1,lower(hex(randomblob(16))) WHER
 CREATE TABLE IF NOT EXISTS index_changes (
  id INTEGER PRIMARY KEY AUTOINCREMENT, transcript_id INTEGER NOT NULL, last_line INTEGER NOT NULL
 ) STRICT;
+-- The sealed packs of the archive whose manifests were read, each while it looked like this.
+-- `settled` is the sum of the parser versions under which every log in it was found to be read,
+-- from the agent's file or from a pack, and 0 while one may not be. Rule: docs/formats.md
+-- `packed_log`.
+CREATE TABLE IF NOT EXISTS packs (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE,
+ dev INTEGER NOT NULL, inode INTEGER NOT NULL, size INTEGER NOT NULL, stamp TEXT NOT NULL,
+ sealed_at TEXT NOT NULL, settled INTEGER NOT NULL DEFAULT 0
+) STRICT;
+-- Every copy of a log that a pack holds, whether or not the agent's file is still there: its
+-- original path, and where its bytes lie in the decoded pack. `modified` is when the file it was
+-- made of had been written, as `files.stamp` states it, and `emptied` how many bytes the values had
+-- that the pack leaves empty. `file_name` is stated for an agent that moves its logs between
+-- directories. Rules: docs/formats.md `packed_log`, `packed_places`, `packed_moved`.
+CREATE TABLE IF NOT EXISTS pack_members (
+ pack_id INTEGER NOT NULL REFERENCES packs(id) ON DELETE CASCADE, byte_off INTEGER NOT NULL,
+ byte_len INTEGER NOT NULL, modified TEXT NOT NULL, emptied INTEGER NOT NULL,
+ source TEXT NOT NULL, path TEXT NOT NULL, file_name TEXT,
+ PRIMARY KEY(pack_id,byte_off)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS pack_members_path ON pack_members(path);
+CREATE INDEX IF NOT EXISTS pack_members_name ON pack_members(file_name) WHERE file_name IS NOT NULL;
 -- What Sessidx opens: an agent's log, or the log of typed commands. One look at it decides
 -- whether its rows are current. Rules: docs/formats.md `ctime_invalidation`, `parser_version`.
 CREATE TABLE IF NOT EXISTS files (
@@ -25,8 +47,14 @@ CREATE TABLE IF NOT EXISTS files (
  -- ready, deferred_tail and budget_exhausted tell an expected live tail from staleness.
  status TEXT NOT NULL CHECK(status IN ('ready','deferred_tail','budget_exhausted','unreadable','unsupported')),
  reason TEXT CHECK((reason IS NOT NULL)=(status IN ('unreadable','unsupported'))),
- state_json TEXT NOT NULL DEFAULT 'null'     -- what a log's parser carries to the next record; the shell log's last line
+ state_json TEXT NOT NULL DEFAULT 'null',    -- what a log's parser carries to the next record; the shell log's last line
+ pack_id INTEGER REFERENCES packs(id)        -- the pack whose copy its rows describe, once the agent's file is gone
 ) STRICT;
+-- A refresh reads the files that are not in a pack, and of all it sums the errors and counts the
+-- last lines without an end.
+CREATE INDEX IF NOT EXISTS files_pack ON files(pack_id);
+CREATE INDEX IF NOT EXISTS files_parse_errors ON files(parse_errors) WHERE parse_errors>0;
+CREATE INDEX IF NOT EXISTS files_deferred_tail ON files(status) WHERE status='deferred_tail';
 -- A session as stored at one path, identified by its own header or name rather than by history
 -- copied into it. A session that goes on in another file has a transcript for each. Rule:
 -- docs/formats.md `transcript_identity`.
@@ -209,7 +237,8 @@ CREATE INDEX IF NOT EXISTS typed_commands_day ON typed_rows(day);
 -- plans quote them. Rule: docs/formats.md `sql_join_views`.
 CREATE VIEW IF NOT EXISTS sessions AS
  SELECT sessions_row.agent,sessions_row.session_id,sessions_row.parent_session_id,sessions_row.session_kind,
- sessions_row.id AS transcript_id,sessions_row.path,sessions_row.cwd,sessions_row.started_at,sessions_row.min_ts,sessions_row.max_ts
+ sessions_row.id AS transcript_id,sessions_row.path,sessions_row.cwd,sessions_row.started_at,sessions_row.min_ts,sessions_row.max_ts,
+ (SELECT sessions_file.pack_id IS NOT NULL FROM files sessions_file WHERE sessions_file.id=sessions_row.file_id) AS archived
  FROM transcripts sessions_row;
 CREATE VIEW IF NOT EXISTS events_base AS
  SELECT events_row.id,events_row.transcript_id,events_row.line_no,events_row.ordinal,events_row.ts,events_row.model,

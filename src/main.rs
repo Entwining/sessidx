@@ -21,13 +21,13 @@ use sessidx::{
     query::{self, Ask, Block, Coverage, EndedBy, Filters, Terms, shown},
     reads,
     sources::{self, Asked},
-    store::{Refresh, Store},
+    store::{ArchiveDir, Refresh, Store},
 };
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::Instant,
 };
 
@@ -46,6 +46,9 @@ struct Cli {
     /// Print JSON Lines from search, grep, show, and memory, which print text; the other commands always do
     #[arg(long, global = true)]
     json: bool,
+    /// Archive directory to use instead of ~/.local/share/sessidx/archive; with --root, only one that this names or that the index has read is read
+    #[arg(long, global = true, value_name = "DIR")]
+    archive: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -55,10 +58,12 @@ fn products() -> String {
     names.join(", ")
 }
 
-/// The roots a command reads, and whether `--root` gave them.
+/// The roots a command reads, whether `--root` gave them, and the archive.
 struct Roots {
     list: Vec<Root>,
     given: bool,
+    archive: PathBuf,
+    archive_given: bool,
 }
 
 impl std::ops::Deref for Roots {
@@ -69,6 +74,30 @@ impl std::ops::Deref for Roots {
 }
 
 impl Roots {
+    /// What `--root` and `--archive` gave, or else the defaults. The index and
+    /// the manifest of a pack name a log by its path, which has to be the same
+    /// from every directory. Rule: docs/formats.md `root_absolute`.
+    fn new(roots: Vec<Root>, archive: Option<PathBuf>, home: &Path) -> Result<Self> {
+        let given = !roots.is_empty();
+        let mut list = if given {
+            roots
+        } else {
+            discovery::defaults(home)
+        };
+        for root in &mut list {
+            root.path = absolute(&root.path)?;
+        }
+        Ok(Self {
+            list,
+            given,
+            archive_given: archive.is_some(),
+            archive: match archive {
+                Some(archive) => absolute(&archive)?,
+                None => home.join(".local/share/sessidx/archive"),
+            },
+        })
+    }
+
     /// Refuses an agent asked for that `--root` leaves out, whose answer would
     /// be empty and say it is complete. Rule: docs/formats.md
     /// `source_root_left_out`.
@@ -93,6 +122,16 @@ impl Roots {
         Ok(())
     }
 
+    /// Has `store` read the archive too. Roots of the caller's own replace the
+    /// default one with the default roots. Rule: docs/formats.md `packed_log`.
+    fn with_archive(&self, mut store: Store) -> Store {
+        store.archive = (self.archive_given || !self.given).then(|| ArchiveDir {
+            path: self.archive.clone(),
+            given: self.archive_given,
+        });
+        store
+    }
+
     fn asked<'a>(&self, agents: &'a [&'static Adapter], typed: bool) -> Asked<'a> {
         Asked {
             given: self.given,
@@ -100,6 +139,19 @@ impl Roots {
             typed,
         }
     }
+}
+
+/// One name for a directory from wherever it is given. Only a path that goes
+/// up needs the file system for that, since what is above a link is above its
+/// target, so any other keeps its links. Rule: docs/formats.md `root_absolute`.
+fn absolute(path: &Path) -> Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    if path.components().any(|part| part == Component::ParentDir)
+        && let Ok(real) = fs::canonicalize(&path)
+    {
+        return Ok(real);
+    }
+    Ok(path)
 }
 
 /// How many sessions, hits, or sections a page holds unless `--limit` says.
@@ -125,7 +177,7 @@ enum Command {
     },
     /// Find every record that a regex matches, in the original logs
     Grep {
-        /// Regular expression matched against the original source bytes
+        /// Regular expression matched against the bytes of the log; an archived session lacks the reasoning that only its vendor can read
         pattern: String,
         #[command(flatten)]
         filters: Filters,
@@ -181,9 +233,6 @@ enum Command {
     Doctor,
     /// Copy the session logs of Claude Code, Codex, and Pi that have been idle for 90 days into compressed packs, unredacted, but without the reasoning that only a vendor can read
     Archive {
-        /// Archive directory to use instead of ~/.local/share/sessidx/archive
-        #[arg(long, global = true, value_name = "PATH")]
-        archive: Option<PathBuf>,
         #[command(subcommand)]
         command: ArchiveCommand,
     },
@@ -382,15 +431,7 @@ fn run(cli: Cli, command: &Invocation) -> Result<i32> {
     let path = cli
         .db
         .unwrap_or_else(|| home.join(".cache/sessidx/index.db"));
-    let given = !cli.roots.is_empty();
-    let roots = Roots {
-        list: if given {
-            cli.roots
-        } else {
-            discovery::defaults(&home)
-        },
-        given,
-    };
+    let roots = Roots::new(cli.roots, cli.archive, &home)?;
     let call = Call {
         path: &path,
         roots: &roots,
@@ -442,7 +483,7 @@ fn run(cli: Cli, command: &Invocation) -> Result<i32> {
         } => {
             // Rule: docs/formats.md `memory_sources`.
             anyhow::ensure!(
-                !given,
+                !roots.given,
                 "memory reads the memory files under HOME, which --root does not replace; run it with HOME set to another directory to search that one"
             );
             memory(
@@ -455,10 +496,7 @@ fn run(cli: Cli, command: &Invocation) -> Result<i32> {
         }
         Command::Index { full } => index(&path, &roots, full),
         Command::Doctor => doctor(&path, &roots),
-        Command::Archive { archive, command } => {
-            let archive = archive.unwrap_or_else(|| home.join(".local/share/sessidx/archive"));
-            run_archive(&home, &archive, &roots, command)
-        }
+        Command::Archive { command } => run_archive(&home, &roots, command),
         Command::Skill {
             command: SkillCommand::Show { reference },
         } => {
@@ -487,7 +525,7 @@ fn refreshed_snapshot(
     agents: &[&'static Adapter],
 ) -> Result<(Store, Refresh)> {
     roots.cover(agents)?;
-    let mut store = Store::open(path)?;
+    let mut store = roots.with_archive(Store::open(path)?);
     let mut refresh = store.refresh_and_snapshot(roots, sessidx::BUDGET)?;
     refresh.changed = sources::changed(&store.db, &refresh.observed, agents)?;
     refresh.answer(&roots.asked(agents, false));
@@ -605,7 +643,7 @@ fn nothing(command: &Invocation, terms: &Terms, why: Option<&query::Nothing>) ->
         lines.push(format!(
             "{} is a session: {}",
             shown(id),
-            show.verb("show", &["--root"])
+            show.verb("show", &[])
         ));
     }
     let hidden = why.and_then(|why| why.filtered_out.as_ref());
@@ -633,7 +671,6 @@ fn nothing(command: &Invocation, terms: &Terms, why: Option<&query::Nothing>) ->
     let sought = unknown.first().map_or(each[0], |term| term.as_str());
     let words: Vec<String> = sought.split_whitespace().map(regex::escape).collect();
     let kept = [
-        "--root",
         "--agent",
         "--role",
         "--session-kind",
@@ -681,10 +718,13 @@ fn list(page: &Page, store: &mut Store, filters: &Filters, limit: usize) -> Resu
     Ok(i32::from(returned == 0))
 }
 
+/// Names the sources that failed only when their records were read. Rule:
+/// docs/formats.md `source_read`.
 fn source_errors(refresh: &mut Refresh, coverage: &mut Coverage, asked: &Asked) {
     if coverage.unreadable.is_empty() {
         return;
     }
+    let known: Vec<String> = refresh.sources.iter().map(|s| s.path.clone()).collect();
     for (file, reason) in std::mem::take(&mut coverage.unreadable) {
         if !refresh.problems.iter().any(|(path, ..)| path == &file) {
             refresh
@@ -693,6 +733,11 @@ fn source_errors(refresh: &mut Refresh, coverage: &mut Coverage, asked: &Asked) 
         }
     }
     refresh.answer(asked);
+    refresh.told = coverage.unavailable_source.as_ref().and_then(|file| {
+        let mut paths = refresh.sources.iter().map(|s| &s.path);
+        let told = paths.find(|path| file.starts_with(path) && !known.contains(path));
+        told.cloned()
+    });
 }
 
 fn grep(
@@ -800,7 +845,7 @@ fn show(call: &Call, asked: Show) -> Result<i32> {
         ));
     }
     if let Some(record) = &reading.cut {
-        let whole = call.command.clone().verb("show", &["--root", "--raw"]);
+        let whole = call.command.clone().verb("show", &["--raw"]);
         incomplete.push(format!(
             "the record {record} is longer than a page, so a part of it is left out; {} prints it whole",
             whole.operands(vec![record.clone()])
@@ -872,6 +917,7 @@ fn doctor(path: &Path, roots: &Roots) -> Result<i32> {
         &refresh.observed,
         &refresh.problems,
         &refresh.changed,
+        refresh.archive.as_ref(),
         roots.given
     )?);
     finish(
@@ -959,7 +1005,7 @@ fn memory(
 }
 
 fn index(path: &Path, roots: &Roots, full: bool) -> Result<i32> {
-    let mut store = Store::open_for_index(path)?;
+    let mut store = roots.with_archive(Store::open_for_index(path)?);
     let mut report = store.refresh(roots, full, None)?;
     // A run that another's lock turned away may have no current tables to read.
     if !report.writer_busy {
@@ -982,20 +1028,25 @@ fn index(path: &Path, roots: &Roots, full: bool) -> Result<i32> {
 }
 
 /// Rule: docs/formats.md `archive_status`.
-fn run_archive(home: &Path, archive: &Path, roots: &Roots, command: ArchiveCommand) -> Result<i32> {
+fn run_archive(home: &Path, roots: &Roots, command: ArchiveCommand) -> Result<i32> {
+    let archive = &roots.archive;
+    // The real session directories stay closed when `--root` names others.
+    let closed = [discovery::defaults(home), roots.to_vec()].concat();
     let mut report = None;
     let packs = match command {
         ArchiveCommand::Pack => {
+            // Rule: docs/formats.md `archive_root_given`.
+            anyhow::ensure!(
+                !roots.given || roots.archive_given,
+                "pack with --root would mix the logs of other directories into the archive that every query reads; add --archive with a directory for them"
+            );
+            archive::outside(archive, &closed)?;
             let (pack, left) = archive::pack(archive, roots, roots.given)?;
             report = Some(left);
             Vec::from_iter(pack)
         }
         ArchiveCommand::Verify => archive::verify(archive)?,
-        ArchiveCommand::Restore { target, to } => {
-            // The real session directories stay closed when `--root` names others.
-            let closed = [discovery::defaults(home), roots.to_vec()].concat();
-            archive::restore(archive, &target, &to, &closed)?
-        }
+        ArchiveCommand::Restore { target, to } => archive::restore(archive, &target, &to, &closed)?,
     };
     let coverage = Coverage {
         incomplete: packs.iter().any(|pack| pack.error.is_some())
@@ -1108,7 +1159,7 @@ fn main() {
             Ok(code) => code,
             Err(e) if closed_stdout(&e) => 0,
             Err(e) => {
-                let _ = answer::fail(&command, json, &format!("{e:#}"));
+                let _ = answer::fail(&command, json, &command.same_index(&format!("{e:#}")));
                 2
             }
         },

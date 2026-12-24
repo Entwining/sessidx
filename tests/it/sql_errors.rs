@@ -5,6 +5,7 @@ use crate::common::{indexed, indexed_files};
 use sessidx::adapters::CODEX;
 use sessidx::{
     counting, join_views,
+    output::Invocation,
     sql_timeout::{HISTORY, Work, causes},
     store::Store,
 };
@@ -265,13 +266,22 @@ fn possible_causes_come_from_the_plan_alone() {
 #[test]
 fn a_query_that_runs_out_of_time_names_its_cause_before_its_plan() {
     let (_dir, mut store) = store();
-    let err = counting::sql(
-        &mut store.db,
-        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000000) SELECT count(*) AS n FROM n CROSS JOIN events e ON e.tool LIKE '%'||n.i",
-        None,
-    )
-    .unwrap_err()
-    .to_string();
+    let slow = |store: &mut Store| {
+        counting::sql(
+            &mut store.db,
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000000) SELECT count(*) AS n FROM n CROSS JOIN events e ON e.tool LIKE '%'||n.i",
+            None,
+        )
+        .unwrap_err()
+        .to_string()
+    };
+    let written = |store: &Store, records: &str| {
+        let sql = format!("UPDATE index_identity SET written={records}");
+        store.db.execute_batch(&sql).unwrap();
+    };
+    written(&store, "0");
+    let err = slow(&mut store);
+    assert!(!err.contains("`sessidx index`"), "{err}");
     let (cause, plan) = err
         .strip_prefix("SQL exceeded two seconds. Causes, strongest first: (1) it stepped through ")
         .and_then(|rest| {
@@ -285,6 +295,40 @@ fn a_query_that_runs_out_of_time_names_its_cause_before_its_plan() {
         "{cause}"
     );
     assert!(plan.contains("SCAN events_row"), "{plan}");
+    // Rows written since the last compaction can be what is slow.
+    written(&store, "1000000");
+    let err = slow(&mut store);
+    assert!(
+        err.contains("run `sessidx index` to compact it, and try again"),
+        "{err}"
+    );
+}
+
+/// Rule: docs/formats.md `next_command`.
+#[test]
+fn a_recovery_by_index_is_for_the_index_that_was_read() {
+    let said = |args: &[&str], text: &str| {
+        let args = args.iter().map(|arg| (*arg).to_owned());
+        Invocation::new(args).same_index(text)
+    };
+    let advice = "run `sessidx index` to compact it";
+    let elsewhere = [
+        "search",
+        "x",
+        "--db",
+        "a",
+        "--root=pi=b",
+        "--root",
+        "codex=c",
+        "--archive",
+        "d",
+    ];
+    assert_eq!(said(&["search", "x", "--json"], advice), advice);
+    assert_eq!(said(&elsewhere, "add terms"), "add terms");
+    assert_eq!(
+        said(&elsewhere, advice),
+        format!("{advice}; give `sessidx index` the same --db, --root, --archive as this command")
+    );
 }
 
 #[test]
