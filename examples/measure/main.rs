@@ -22,15 +22,14 @@
 //! one, its most recent that a more recent transcript has not already
 //! supplied, since a session that retries a query with small changes would
 //! otherwise fill a verb's sample by itself. An untimed run of each command per
-//! binary drops the command when a binary exits 2 within the two-second query
-//! budget, having refused the invocation before doing the work, as for an
-//! option renamed since it was recorded. A run that exits 2 at or past the
-//! budget ran out of it, so its command is kept and timed. A refresh that
-//! spends its own budget first, as when another process writes session logs,
-//! can make a refused invocation look like one that ran out; `exit_2` then
-//! shows it. Every binary reads only the roots that all of them accept,
-//! because a binary from before a source existed, such as the `shell` log,
-//! rejects its `--root` even when the path is absent; the header's
+//! binary drops the command when a binary exits 2 in less than two seconds,
+//! which counts as refusing the invocation, as for an option renamed since it
+//! was recorded. A command that exits 2 later is kept and timed, since a query
+//! that fails at its time limit does so. A refresh that spends its own budget
+//! first, as when another process writes session logs, can keep a refused
+//! invocation too; `exit_2` then shows it. Every binary reads only the roots
+//! that all of them accept, because a binary from before a source existed, such
+//! as the `shell` log, rejects its `--root` even when the path is absent; the header's
 //! `sources_left_out` names what a comparison left out, which the candidate
 //! measured alone or against a baseline that reads it covers. The candidate
 //! must accept every root, so a malformed `--root` fails the run before the
@@ -68,9 +67,9 @@
 //!   invocations cannot be replayed faithfully; and how many commands each
 //!   binary refused, a command any binary refused being dropped.
 //! - `timing` per condition, verb, and binary: p50, nearest-rank p95, and
-//!   maximum seconds over every run of the verb's commands, runs that ran out
-//!   of the budget included; each command's p50 in workload order, the same
-//!   order for every binary; the runs that exited 0, 1, and 2; the runs whose
+//!   maximum seconds over every run of the verb's commands, however long it
+//!   took; each command's p50 in workload order, the same order for every
+//!   binary; the runs that exited 0, 1, and 2; the runs whose
 //!   answer was not complete, a page with a cursor to continue included, since
 //!   `grep` returns one both at its limit and at its deadline; the stale runs;
 //!   the runs that refreshed something, with the records they indexed; and
@@ -79,17 +78,19 @@
 //!   binary whose pages return more cannot be compared by seconds per run
 //!   alone: a `grep` page of excerpts holds more hits than one of whole
 //!   records, so it reads further before it fills. Runs that took at least the
-//!   two-second query budget are also counted apart in `past_budget`, with the
-//!   source bytes they searched per second, and `p95_seconds_within_budget`
-//!   leaves them out: `grep` starts its deadline after the refresh, so a page
-//!   its deadline ended takes the refresh plus two seconds however fast the
-//!   scan is.
+//!   two seconds of `sessidx::BUDGET` are also counted apart in `past_budget`,
+//!   with the source bytes they searched per second, and
+//!   `p95_seconds_within_budget` leaves them out. That is one reference for
+//!   every verb and binary, not a sign that a deadline ended the run: a `grep`
+//!   page may read for `sessidx::GREP_BUDGET` after its refresh, or for less in
+//!   an earlier release, so one counted there can be complete, and one that its
+//!   deadline ended takes that long however fast the scan is.
 //! - `agreement` per verb when a baseline is given: over the warm runs, paired
 //!   by run number so that each pair ran back to back, the commands whose data
 //!   records differed in more than half of the pairs, and those the baseline
 //!   answered completely and the candidate did not in more than half, so that
-//!   doing less cannot pass for being faster while one run that ran out of the
-//!   budget, which `exit_2` and `incomplete` show, does not pass for a
+//!   doing less cannot pass for being faster while one run that its time limit
+//!   ended, which `exit_2` and `incomplete` show, does not pass for a
 //!   difference. A difference is a lead, not a verdict: a `sql` query without
 //!   `ORDER BY`, or a page both binaries cut at their deadline, can
 //!   legitimately differ.

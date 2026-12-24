@@ -1,7 +1,7 @@
 use super::{
     named_one,
     page::{CURSOR_MISMATCH, Coverage, Cut, RECORDS, SELECTOR, What, is_false, milliseconds},
-    ranges::{Shared, display_range, read_verified_into},
+    ranges::{Log, Shared, display_range},
     session::{ARCHIVED, ASSISTANT_MESSAGES, Head, USER_MESSAGES, start},
     split_reference,
 };
@@ -525,15 +525,13 @@ impl Logs<'_> {
             return self.shared.read_packed(packed, offset, length, digest);
         }
         let mut bytes = Vec::new();
-        read_verified_into(
-            &source.path,
-            (dev, inode),
-            digest,
-            offset,
-            length,
-            &mut self.open,
-            &mut bytes,
-        )?;
+        let mut log = Log {
+            path: &source.path,
+            expected: (dev, inode),
+            source: &mut self.open,
+        };
+        log.check()?;
+        log.read(offset, length, digest, &mut bytes)?;
         Ok(bytes)
     }
 }
@@ -1114,7 +1112,7 @@ impl Page<'_> {
             Ok(None) => return Ok(None),
             Err(e) if named => return Err(e.context(format!("cannot show {}", source.at(line)))),
             Err(e) => {
-                self.reading.coverage.unavailable(&e);
+                self.reading.coverage.unavailable(1, &e);
                 Body::Unavailable(redact(&format!("{e:#}")))
             }
         };
@@ -1348,7 +1346,7 @@ impl Page<'_> {
         for event in cut {
             let Some(text) = (outputs.get_mut(event.ordinal as usize)).and_then(Option::take)
             else {
-                self.reading.coverage.unavailable(&anyhow::anyhow!(
+                self.reading.coverage.unavailable(1, &anyhow::anyhow!(
                     "only earlier records say that it holds an output, so the beginning of that is here; show its reference with --raw for all of it"
                 ));
                 continue;
@@ -1370,7 +1368,7 @@ impl Page<'_> {
         let bytes = match self.logs.bytes(source, line) {
             Ok(bytes) => bytes,
             Err(e) => {
-                self.reading.coverage.unavailable(&e);
+                self.reading.coverage.unavailable(1, &e);
                 return Ok(None);
             }
         };

@@ -342,6 +342,11 @@ pub fn date(s: &str) -> Result<Timestamp> {
     Ok(Offset::UTC.to_timestamp(time)?)
 }
 
+/// Whether a statement ended because its time ran out.
+fn interrupted(error: &rusqlite::Error) -> bool {
+    error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
+}
+
 /// Runs `work` with SQLite interrupting any statement still running at
 /// `deadline`, and returns `None` when it interrupted one. The handler is
 /// removed after an error too, because a caller may query the connection past
@@ -356,15 +361,7 @@ pub(crate) fn with_deadline<T>(
     db.progress_handler(0, None::<fn() -> bool>)?;
     match result {
         Ok(value) => Ok(Some(value)),
-        Err(e)
-            if matches!(
-                e.downcast_ref::<rusqlite::Error>(),
-                Some(rusqlite::Error::SqliteFailure(f, _))
-                    if f.code == rusqlite::ErrorCode::OperationInterrupted
-            ) =>
-        {
-            Ok(None)
-        }
+        Err(e) if e.downcast_ref::<rusqlite::Error>().is_some_and(interrupted) => Ok(None),
         Err(e) => Err(e),
     }
 }

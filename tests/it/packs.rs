@@ -200,6 +200,11 @@ fn shown(store: &Store, session: &str) -> Vec<String> {
 }
 
 fn grep(store: &mut Store, pattern: &str) -> (Vec<String>, usize) {
+    let (refs, coverage) = scan(store, pattern);
+    (refs, coverage.unavailable_ranges)
+}
+
+fn scan(store: &mut Store, pattern: &str) -> (Vec<String>, query::Coverage) {
     let filters = Filters {
         agent: vec![&CLAUDE, &CODEX, &PI],
         ..Filters::default()
@@ -215,7 +220,7 @@ fn grep(store: &mut Store, pattern: &str) -> (Vec<String>, usize) {
     )
     .unwrap();
     let refs = hits.into_iter().map(|hit| hit.reference).collect();
-    (refs, coverage.unavailable_ranges)
+    (refs, coverage)
 }
 
 #[test]
@@ -546,11 +551,15 @@ fn a_pack_that_is_gone_or_damaged_leaves_answers_incomplete_and_is_named() {
     assert_eq!(snapshot(&store), rows);
     let (hits, coverage) = records(&store.db, "c1", 0).unwrap();
     assert_eq!((hits.len(), coverage.unavailable_ranges), (3, 3));
-    let reason = coverage.unavailable_reason.unwrap();
-    assert!(
-        reason.contains(name) && reason.contains("put it back"),
-        "{reason}"
-    );
+    let (refs, searched) = scan(&mut store, "word");
+    assert_eq!((refs.len(), searched.unavailable_ranges), (0, 9));
+    for coverage in [coverage, searched] {
+        let reason = coverage.unavailable_reason.unwrap();
+        assert!(
+            reason.contains(name) && reason.contains("put it back"),
+            "{reason}"
+        );
+    }
     let first = hits[0].reference.clone();
     let error = records(&store.db, &first, 0).unwrap_err();
     assert!(format!("{error:#}").contains(name), "{error:#}");

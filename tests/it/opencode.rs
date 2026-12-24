@@ -666,6 +666,102 @@ fn opencode_records_left_count_the_one_at_line_zero() {
     assert_eq!(coverage.records_left, usize::try_from(held).ok());
 }
 
+/// Rule: docs/formats.md `grep_progress`.
+#[test]
+fn opencode_records_are_not_read_once_the_time_is_over() {
+    let (dir, _db, mut store, [opencode]) = home(DUMP);
+    let logs = dir.path().join("claude");
+    fs::create_dir(&logs).unwrap();
+    let log = |n| {
+        json!({"type":"user","uuid":format!("u{n}"),"sessionId":"claude","timestamp":"2026-10-01T00:00:00Z","message":{"role":"user","content":"x"}}).to_string() + "\n"
+    };
+    // With the end of their log, as many as are read before the threads start.
+    fs::write(
+        logs.join("claude.jsonl"),
+        (0..63).map(log).collect::<String>(),
+    )
+    .unwrap();
+    let claude = Root {
+        source: RootKind::Agent(&sessidx::adapters::CLAUDE),
+        path: logs,
+    };
+    let roots = [claude, opencode];
+    for roots in [&roots[..1], &roots] {
+        store.refresh(roots, false, None).unwrap();
+    }
+    let count = "SELECT count(*) FROM records";
+    let all = usize::try_from(scalar(&store, count)).unwrap();
+
+    // The index takes the page's time to name the first record of OpenCode 2.
+    let budget = Duration::from_secs(1);
+    let slept = std::sync::atomic::AtomicBool::new(false);
+    let slow = move |ctx: &mut rusqlite::functions::Context<'_>| {
+        if ctx.get::<i64>(0)? > 1 && !slept.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(budget);
+        }
+        ctx.get::<Vec<u8>>(1)
+    };
+    let flags = rusqlite::functions::FunctionFlags::SQLITE_UTF8;
+    (store.db)
+        .create_scalar_function("slow", 2, flags, slow)
+        .unwrap();
+    store
+        .db
+        .execute_batch("CREATE TEMP VIEW records AS SELECT transcript_id,line_no,ts_ms,byte_off,byte_len,slow(transcript_id,digest) AS digest FROM main.records")
+        .unwrap();
+    let mut page = |from: Option<&query::Continuation>, budget| {
+        let filters = Filters::default();
+        query::scan(&mut store.db, "nothing", &filters, 1, from, ROOM, budget)
+            .unwrap()
+            .1
+    };
+    // Whoever opens the database first removes what a killed reader left.
+    let left = dir.path().join("index.db.clone-1-1");
+    fs::create_dir(&left).unwrap();
+    fs::write(left.join("copy.db"), "").unwrap();
+    let first = page(None, budget);
+    assert!(first.out_of_time && left.exists(), "{first:?}");
+    let rest = page(first.continuation.as_ref(), Duration::from_secs(60));
+    assert_eq!((rest.incomplete, rest.unavailable_ranges), (false, 0));
+    assert_eq!(first.records + rest.records, all);
+    assert!(!left.exists());
+}
+
+/// The main thread reads them a chunk at a time, and no decoder goes on from one
+/// to the next. Rule: docs/formats.md `grep_traversal`.
+#[test]
+fn a_session_of_more_records_than_one_job_reads_is_searched_to_its_end() {
+    let (_dir, db, mut store, roots) = home(DUMP);
+    db.execute_batch(
+        "INSERT INTO session_v2 (id,project_id,slug,directory,version,time_created,time_updated)
+           VALUES ('ses_long','p','s','/demo','2',1,1);
+         WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<699)
+         INSERT INTO session_message
+           SELECT 'long'||i,'ses_long','user',i,1,1,json_object('text','pear '||i) FROM n;
+         INSERT INTO event_sequence (aggregate_id,seq) VALUES ('ses_long',699);",
+    )
+    .unwrap();
+    store.refresh(&roots, false, None).unwrap();
+    let filters = Filters {
+        session: Some("ses_long".into()),
+        ..Filters::default()
+    };
+    let budget = Duration::from_secs(60);
+    let (hits, coverage) = query::scan(
+        &mut store.db,
+        "pear 69[89]",
+        &filters,
+        20,
+        None,
+        ROOM,
+        budget,
+    )
+    .unwrap();
+    let hits: Vec<_> = hits.into_iter().map(|hit| hit.reference).collect();
+    assert_eq!(hits, ["ses_long:698", "ses_long:699"]);
+    assert_eq!((coverage.records, coverage.incomplete), (700, false));
+}
+
 fn scalar(store: &Store, sql: &str) -> i64 {
     store.db.query_row(sql, [], |r| r.get(0)).unwrap()
 }

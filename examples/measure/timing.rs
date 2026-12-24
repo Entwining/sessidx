@@ -50,14 +50,15 @@ pub fn finished(seconds: f64, out: &Output) -> Option<Run> {
     })
 }
 
-/// A binary refused the invocation: it exited 2 before the query could have
-/// run out of its budget.
+/// The run counts as a refused invocation: it exited 2 in less than the
+/// reference of [`past_budget`].
 fn refusal(run: &Run) -> bool {
     run.exit == 2 && !past_budget(run)
 }
 
-/// The run took at least the query budget, as a `grep` page that its deadline
-/// ended does: the deadline starts after the refresh.
+/// The run took at least two seconds, the reference that every verb and binary
+/// is held to. It does not say that a deadline ended the run: a `grep` page may
+/// read for longer and still be complete.
 fn past_budget(run: &Run) -> bool {
     run.seconds >= sessidx::BUDGET.as_secs_f64()
 }

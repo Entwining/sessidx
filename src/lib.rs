@@ -1,7 +1,11 @@
 #![warn(clippy::unwrap_used)]
 
-/// What a query may spend refreshing the index, and then answering (`docs/cli.md`).
+/// What a query may spend refreshing the index, and then again answering, except
+/// that `grep` reads logs for up to [`GREP_BUDGET`] (`docs/cli.md`).
 pub const BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What a page of `grep` may spend reading logs once the index is refreshed.
+pub const GREP_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub mod adapters;
 pub mod archive;

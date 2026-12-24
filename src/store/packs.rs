@@ -6,7 +6,7 @@ use super::{
     files::{FileCoverage, FileMeta, Held, Look, Member},
 };
 use crate::{
-    archive::{self, AGENTS, Newer, Pack, Reader},
+    archive::{self, AGENTS, Newer, Pack, Reader, Table},
     discovery::{Presence, RootKind},
     sources::{Archive, Status},
 };
@@ -15,7 +15,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::{
     cell::RefCell,
     collections::{BTreeSet, HashSet},
-    fs,
+    fs::{self, File},
+    io,
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -151,10 +152,14 @@ fn same(sealed_at: &str, pack: &Pack) -> bool {
 
 /// Opens the pack at `path` for a caller that has its catalog, if the file is
 /// still the one that `look` describes.
-pub(crate) fn open_known(path: &Path, look: &Look) -> Result<Reader> {
-    let now = fs::metadata(path).context("it is gone")?;
-    anyhow::ensure!(Look::of(&now) == *look, "it is not the file that was read");
-    Reader::open(path)
+pub(crate) fn open_known(path: &Path, look: &Look) -> Result<File> {
+    let file = File::open(path).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => anyhow::anyhow!("it is gone"),
+        _ => e.into(),
+    })?;
+    let now = Look::of(&file.metadata()?);
+    anyhow::ensure!(now == *look, "it is not the file that was read");
+    Ok(file)
 }
 
 /// What `packs.settled` says of a pack whose logs are all read as this version
@@ -508,7 +513,9 @@ impl Store {
             }
             let reader = match &reader {
                 Some(reader) => reader,
-                None => match open_known(&pack.path, &pack.look) {
+                None => match open_known(&pack.path, &pack.look)
+                    .and_then(|file| Ok(Table::read(&file)?.reader(file)))
+                {
                     Ok(opened) => reader.insert(RefCell::new(opened)),
                     Err(e) => {
                         problem.get_or_insert(format!("{e:#}"));

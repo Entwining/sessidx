@@ -30,6 +30,7 @@ mod pages;
 mod privacy;
 mod reading;
 mod refresh;
+mod scans;
 mod schema;
 mod skill;
 mod sources;

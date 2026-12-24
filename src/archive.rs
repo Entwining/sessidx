@@ -11,7 +11,7 @@ mod trees;
 use crate::{discovery::Root, source};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use container::{FRAME, Hashing, Writer, copy, threads};
-pub(crate) use container::{Newer, Pack, Reader};
+pub(crate) use container::{Newer, Pack, Reader, Table};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::{

@@ -1,41 +1,56 @@
+mod plan;
+mod pool;
+mod read;
+#[cfg(test)]
+mod tests;
+
 use super::{
     Filters, IN_FLIGHT_LOOKUP, Role,
     page::{Coverage, Cut, Hit, RECORDS, record, record_columns},
-    ranges::{CachedSource, Packed, Shared, display_range, read_verified_into},
+    ranges::{CachedSource, Checks, Log, Packed, Shared},
     resume::{Continuation, Reach},
     search::{EXCERPT_BYTES, match_window},
     session_transcripts, with_deadline,
 };
 use crate::{model::name, output::Room, store::MAX_RECORD};
 use anyhow::{Context, Result};
+use plan::Planner;
+use pool::Pool;
+use read::{
+    Bytes, Done, Excerpt, Job, JobKey, Key, Part, Passed, Piece, Row, Search, Slot, Source, Step,
+    Turn,
+};
 use regex::Regex;
 use rusqlite::{Connection, params_from_iter, types::Value};
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
-/// Rows scanned serially before switching to bounded parallel chunks, so early
-/// hits (`--limit 1`, narrow matches) stop on the first rows with zero
-/// prefetching.
-const SERIAL_PREFIX_ROWS: usize = 64;
+/// Records read and ends of transcripts reached one after another before the
+/// threads start, so that an early hit (`--limit 1`, a common word) reads
+/// nothing behind it. A file in a pack ends them, since its frame is decoded in
+/// any case.
+const SERIAL_ROWS: usize = 64;
 
-const GREP_WORKERS: usize = 4;
+const THREADS: usize = 4;
+/// Jobs sent ahead, so that no thread waits for the statement that reads the
+/// next records of the index.
+const JOBS: usize = 2 * THREADS;
+/// How many frames of a pack are decoded at once, each of which takes its
+/// decoded and its compressed size. `docs/decisions.md` has the figures.
+const FRAMES: usize = 2;
 
 /// How long a scan that ran out of time may count what it left.
 const COUNT_BUDGET: Duration = Duration::from_millis(250);
 
-/// Upper bound on rows and logical source bytes loaded into one parallel chunk,
-/// keeping SQLite reads bounded and cursor progress moving under the deadline.
-/// The byte limit is checked before adding the next row, so a chunk stays
-/// within `CHUNK_BYTES` unless one record alone exceeds it, in which case that
-/// record runs alone in its own chunk.
-const CHUNK_ROWS: usize = 256;
-const CHUNK_BYTES: u64 = 2 * 1024 * 1024;
-
 /// The file of a selected transcript, and the last line to read of it.
-#[derive(Clone)]
 struct SelectedFile {
     transcript_id: i64,
     path: String,
@@ -43,18 +58,12 @@ struct SelectedFile {
     dev: u64,
     inode: u64,
     pack: Option<Packed>,
+    /// How many bytes the pack holds of it.
+    length: u64,
     last: i64,
-    compressed: Option<bool>,
 }
 
 impl SelectedFile {
-    fn is_compressed(&mut self) -> bool {
-        let compressed = self
-            .compressed
-            .unwrap_or_else(|| !self.shared() && !Path::new(&self.path).exists());
-        *self.compressed.insert(compressed)
-    }
-
     /// Whether its records are read from a source it shares with other
     /// sessions, on the one thread that has it open.
     fn shared(&self) -> bool {
@@ -62,39 +71,35 @@ impl SelectedFile {
             || crate::adapters::named(&self.agent)
                 .is_some_and(|a| matches!(a.find, crate::adapters::Find::Database(_)))
     }
-}
 
-struct RangeRow {
-    line: i64,
-    byte_off: Option<u64>,
-    text: Option<Result<Vec<u8>>>,
-    byte_len: u64,
-    digest: [u8; 8],
-}
-
-impl RangeRow {
-    fn load(&mut self, file: &SelectedFile, shared: &mut Shared) {
-        self.text = Some(match (file.pack, self.byte_off) {
-            (Some(pack), Some(offset)) => {
-                shared.read_packed(pack, offset, self.byte_len, self.digest)
-            }
-            (None, Some(_)) => return,
-            (_, None) => shared.read(
-                &file.agent,
-                &file.path,
-                self.line,
-                self.byte_len,
-                self.digest,
-            ),
-        });
+    /// Whether its jobs follow one another, because it decodes only from its
+    /// start.
+    fn compressed(&self) -> bool {
+        !self.shared() && !Path::new(&self.path).exists()
     }
 
+    fn load(&self, row: &Row, shared: &mut Shared) -> Result<Vec<u8>> {
+        match (self.pack, row.offset) {
+            (Some(pack), Some(offset)) => shared.read_packed(pack, offset, row.length, row.digest),
+            _ => shared.read(&self.agent, &self.path, row.line, row.length, row.digest),
+        }
+    }
+
+    fn log<'a>(&'a self, source: &'a mut Option<CachedSource>) -> Log<'a> {
+        Log {
+            path: &self.path,
+            expected: (self.dev, self.inode),
+            source,
+        }
+    }
+}
+
+impl Row {
     fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             line: row.get(0)?,
-            byte_off: row.get(1)?,
-            text: None,
-            byte_len: row.get(2)?,
+            offset: row.get(1)?,
+            length: row.get(2)?,
             digest: row.get(3)?,
         })
     }
@@ -104,39 +109,7 @@ impl RangeRow {
 /// `i64::MAX` once it was read to its end.
 type Place = (i64, i64);
 
-struct WorkChunk {
-    file: SelectedFile,
-    rows: Vec<RangeRow>,
-    file_done: bool,
-    source: Option<CachedSource>,
-}
-
-struct RowOutcome {
-    line: i64,
-    /// How many bytes were read, or why the range is unavailable.
-    bytes: Result<u64>,
-    hit: Option<Excerpt>,
-}
-
-/// What a hit shows of its record's redacted JSON text.
-struct Excerpt {
-    text: String,
-    cut: Vec<Cut>,
-    /// Whether the match stands in the redacted text.
-    located: bool,
-}
-
-struct ChunkOutcome {
-    transcript_id: i64,
-    file_done: bool,
-    rows: Vec<RowOutcome>,
-    stopped_early: bool,
-    error: Option<anyhow::Error>,
-    source: Option<CachedSource>,
-}
-
 struct ScanState {
-    shared: Shared,
     next: Place,
     hits: Vec<Hit>,
     coverage: Coverage,
@@ -149,9 +122,9 @@ struct ScanState {
 
 /// Matches `pattern` against the source ranges of the selected records from
 /// `from` on, each transcript in line order, until `limit` hits or `budget`.
-/// Scans an initial prefix serially so early hits stop with minimal work,
-/// then scans bounded chunks in parallel while committing coverage and cursors
-/// in exact order. Rule: docs/formats.md `grep_traversal`.
+/// Threads read and match ahead; what they found counts, for the page, its
+/// coverage and its cursor alike, only once all before it does. Rule:
+/// docs/formats.md `grep_traversal`.
 pub fn scan(
     db: &mut Connection,
     pattern: &str,
@@ -170,8 +143,8 @@ pub fn scan(
         None => None,
     };
     let reach = Reach::new(db, from)?;
+    let mut shared = Shared::new(db, deadline)?;
     let mut state = ScanState {
-        shared: Shared::new(db, deadline)?,
         next: match (from, &session) {
             (Some(from), _) => from.at,
             (None, Some(session)) => (session[0], 0),
@@ -185,8 +158,14 @@ pub fn scan(
         full: false,
     };
     let stopped = with_deadline(db, deadline, |db| -> Result<bool> {
-        let pattern = Regex::new(pattern).context("invalid grep regex")?;
-        let mut files = selected_files(db, filters, session.as_deref(), state.next.0, &reach)?;
+        let search = Search {
+            pattern: Regex::new(pattern).context("invalid grep regex")?,
+            deadline,
+            limit,
+            room: room.bytes,
+            over: AtomicBool::new(false),
+        };
+        let files = selected_files(db, filters, session.as_deref(), state.next.0, &reach)?;
         let (records, record_args) = record_sql(filters);
         let mut stmt = db.prepare(&format!(
             "SELECT e.line_no,e.byte_off,e.byte_len,e.digest FROM records e
@@ -200,15 +179,23 @@ pub fn scan(
             "SELECT {} FROM {RECORDS} WHERE r.transcript_id=? AND r.line_no=?",
             record_columns()
         ))?;
-        scan_files(
-            &mut stmt,
-            &mut display,
-            &mut files,
-            &record_args,
-            &pattern,
-            deadline,
-            &mut state,
-        )
+        let line = match files.first() {
+            Some(file) if file.transcript_id == state.next.0 => state.next.1,
+            _ => 0,
+        };
+        let files = files.into_iter().map(Arc::new).collect();
+        let mut plan = Planner::new(&mut stmt, &record_args, &mut shared, files, line, deadline);
+        if let Some(stopped) = scan_start(&mut plan, &mut display, &search, &mut state)? {
+            return Ok(stopped);
+        }
+        plan.first = state.coverage.records == 0;
+        thread::scope(|scope| {
+            let search = &search;
+            let mut threads = Pool::start(scope, THREADS, |job: Job| job.run(search));
+            let stopped = scan_rest(&mut plan, &mut threads, &mut display, &mut state);
+            search.over.store(true, Ordering::Relaxed);
+            stopped
+        })
     })?
     .unwrap_or(true);
     if stopped {
@@ -261,316 +248,263 @@ fn records_left(
     Ok(left)
 }
 
-fn scan_files(
-    stmt: &mut rusqlite::Statement<'_>,
+/// Reads the first records on this thread. Returns whether the scan stopped
+/// before its end, or `None` when it goes on.
+fn scan_start(
+    plan: &mut Planner<'_, '_>,
     display: &mut rusqlite::Statement<'_>,
-    files: &mut [SelectedFile],
-    record_args: &[Value],
-    pattern: &Regex,
-    deadline: Instant,
+    search: &Search,
     state: &mut ScanState,
-) -> Result<bool> {
-    let mut file_idx = 0;
-    let mut read_pos = state.next;
-    let mut serial_left = SERIAL_PREFIX_ROWS;
-    let mut source: Option<CachedSource> = None;
+) -> Result<Option<bool>> {
+    let mut left = SERIAL_ROWS;
     let mut buf = Vec::new();
-
-    'serial: while file_idx < files.len() {
-        let file = &files[file_idx];
-        let mut rows = file.ranges(stmt, read_pos, record_args)?;
+    while let Some(file) = plan.files.get(plan.at.0).cloned() {
+        if file.pack.is_some() {
+            return Ok(None);
+        }
+        let range = [file.transcript_id, plan.line, file.last].map(Value::Integer);
+        let args = range.into_iter().chain(plan.args.iter().cloned());
+        let mut rows = plan.rows.query(params_from_iter(args))?;
         loop {
-            if Instant::now() >= deadline {
-                return Ok(true);
+            if Instant::now() >= search.deadline {
+                return Ok(Some(true));
             }
+            if left == 0 {
+                return Ok(None);
+            }
+            left -= 1;
             let Some(row) = rows.next()? else {
-                state.next = (file.transcript_id, i64::MAX);
-                read_pos = state.next;
-                file_idx += 1;
                 break;
             };
-            serial_left -= 1;
-            let mut row = RangeRow::read(row)?;
-            row.load(file, &mut state.shared);
-            read_pos = (file.transcript_id, row.line + 1);
-            let outcome = eval_row(file, row, pattern, &mut source, &mut buf)?;
-            if commit_row(file.transcript_id, outcome, state, display)? {
+            let row = Row::read(row)?;
+            plan.line = row.line + 1;
+            let mut log = file.log(&mut plan.source);
+            let mut bytes = if file.shared() {
+                let text = file.load(&row, plan.shared);
+                Bytes::Held {
+                    texts: vec![text].into_iter(),
+                    buf: &mut buf,
+                }
+            } else {
+                Bytes::Log {
+                    log: &mut log,
+                    checks: Checks::Each,
+                    buf: &mut buf,
+                }
+            };
+            let piece = Piece {
+                key: plan.at,
+                file: file.clone(),
+                rows: vec![row],
+                last: false,
+                cut: false,
+                first: true,
+            };
+            let part = Turn::new(search).read(&piece, &mut bytes);
+            if state.commit(file.transcript_id, part, display)? {
+                return Ok(Some(true));
+            }
+        }
+        state.next = (file.transcript_id, i64::MAX);
+        drop(rows);
+        plan.leave_file();
+    }
+    Ok(Some(false))
+}
+
+/// What was read but not yet what is before it.
+#[derive(Default)]
+struct Ready {
+    parts: BTreeMap<Key, Part>,
+    /// How many hits the parts before `counted` have.
+    hits: usize,
+    counted: Key,
+}
+
+impl Ready {
+    fn insert(&mut self, key: Key, part: Part) {
+        if key < self.counted {
+            self.hits += part.hits();
+        }
+        self.parts.insert(key, part);
+    }
+
+    fn take(&mut self, key: Key) -> Option<Part> {
+        let part = self.parts.remove(&key)?;
+        if key < self.counted {
+            self.hits -= part.hits();
+        }
+        Some(part)
+    }
+
+    /// How many hits a file has in the parts up to `key`.
+    fn hits_in_file(&self, key: Key) -> usize {
+        let parts = self.parts.range((key.0, 0)..=key);
+        parts.map(|(_, part)| part.hits()).sum()
+    }
+
+    /// Counts the hits up to `key`, which only goes on.
+    fn count_to(&mut self, key: Key) {
+        let passed = self.parts.range(self.counted..key);
+        self.hits += passed.map(|(_, part)| part.hits()).sum::<usize>();
+        self.counted = key;
+    }
+}
+
+/// Reads the rest on `threads`. Returns whether the scan stopped before its
+/// end.
+fn scan_rest(
+    plan: &mut Planner<'_, '_>,
+    threads: &mut Pool<JobKey, Job, Done>,
+    display: &mut rusqlite::Statement<'_>,
+    state: &mut ScanState,
+) -> Result<bool> {
+    let mut ready = Ready::default();
+    let mut head = plan.at;
+    // Only one until the first frame was read, whose hits often fill the page.
+    // Rule: docs/formats.md `packed_frames`.
+    let mut slots = vec![None];
+    let mut later = FRAMES - 1;
+    // The part of a log that was read last, and the log.
+    let mut read = None;
+    loop {
+        while let Some(part) = ready.take(head) {
+            let last = part.last;
+            if state.commit(plan.files[head.0].transcript_id, part, display)? {
                 return Ok(true);
             }
-            if serial_left == 0 {
-                break 'serial;
-            }
+            head = if last {
+                state.next = (plan.files[head.0].transcript_id, i64::MAX);
+                (head.0 + 1, 0)
+            } else {
+                (head.0, head.1 + 1)
+            };
         }
-    }
-
-    if file_idx >= files.len() {
-        return Ok(false);
-    }
-
-    // Carry any open compressed decoder into the chunked parallel phase so a
-    // `.jsonl.zst` file never restarts decompression from byte 0.
-    let mut compressed_sources: HashMap<i64, CachedSource> = HashMap::new();
-    if let Some(cached) = source
-        && files[file_idx].is_compressed()
-    {
-        compressed_sources.insert(files[file_idx].transcript_id, cached);
-    }
-
-    while file_idx < files.len() {
-        if Instant::now() >= deadline {
-            return Ok(true);
+        if head.0 == plan.files.len() {
+            return Ok(false);
         }
-        let mut batch = load_chunk_batch(
-            stmt,
-            files,
-            &mut file_idx,
-            &mut read_pos,
-            record_args,
-            &mut compressed_sources,
-            deadline,
-        )?;
-        if batch.is_empty() {
-            return Ok(true);
+        if let Some((key, source)) = read.take()
+            && !state.filled_by(ready.hits_in_file(key))
+            && let Some(job) = plan.go_on(key.0, source)?
+        {
+            threads.send(job.key, job)?;
         }
-        for chunk in &mut batch {
-            if !chunk.file.shared() {
+        // What was read can end the page, so it comes before each step ahead.
+        // Rule: docs/formats.md `grep_index_steps`.
+        let done = match threads.ended()? {
+            Some(done) => done,
+            None if threads.running < JOBS
+                && read_ahead(plan, threads, &mut slots, &mut ready, state)? =>
+            {
                 continue;
             }
-            for row in &mut chunk.rows {
-                if Instant::now() >= deadline {
-                    return Ok(true);
-                }
-                row.load(&chunk.file, &mut state.shared);
-            }
-        }
-        let outcomes = run_chunk_batch(batch, pattern, deadline)?;
-        for outcome in outcomes {
-            if let Some(src) = outcome.source
-                && !outcome.file_done
-            {
-                compressed_sources.insert(outcome.transcript_id, src);
-            }
-            for row in outcome.rows {
-                if commit_row(outcome.transcript_id, row, state, display)? {
-                    return Ok(true);
-                }
-            }
-            if let Some(err) = outcome.error {
-                return Err(err);
-            }
-            if outcome.stopped_early {
-                return Ok(true);
-            }
-            if outcome.file_done {
-                state.next = (outcome.transcript_id, i64::MAX);
-            }
-        }
-    }
-    Ok(false)
-}
-
-/// Whether `batch` already holds a chunk of `transcript_id`. A compressed file
-/// gets one chunk per batch, because its decoder only reads forward.
-fn decoder_busy(batch: &[WorkChunk], transcript_id: i64) -> bool {
-    batch.iter().any(|c| c.file.transcript_id == transcript_id)
-}
-
-/// Pulls up to [`GREP_WORKERS`] bounded chunks from the ordered file stream.
-/// A compressed file contributes at most one chunk per batch so its forward
-/// zstd decoder stays sequential; plain files can contribute multiple bounded
-/// chunks when one large transcript spans several MiB.
-fn load_chunk_batch(
-    stmt: &mut rusqlite::Statement<'_>,
-    files: &mut [SelectedFile],
-    file_idx: &mut usize,
-    read_pos: &mut Place,
-    record_args: &[Value],
-    compressed_sources: &mut HashMap<i64, CachedSource>,
-    deadline: Instant,
-) -> Result<Vec<WorkChunk>> {
-    let mut batch = Vec::with_capacity(GREP_WORKERS);
-    while *file_idx < files.len() {
-        if Instant::now() >= deadline {
-            break;
-        }
-        let file = &mut files[*file_idx];
-        let compressed = file.is_compressed();
-        if batch.len() >= GREP_WORKERS || (compressed && decoder_busy(&batch, file.transcript_id)) {
-            break;
-        }
-        let mut rows = file.ranges(stmt, *read_pos, record_args)?;
-        let mut chunk_rows = Vec::new();
-        let mut chunk_bytes = 0u64;
-        let mut more_in_file = false;
-        while let Some(row) = rows.next()? {
-            if chunk_rows.len() >= CHUNK_ROWS {
-                more_in_file = true;
-                break;
-            }
-            let item = RangeRow::read(row)?;
-            if !chunk_rows.is_empty() && chunk_bytes.saturating_add(item.byte_len) > CHUNK_BYTES {
-                more_in_file = true;
-                break;
-            }
-            chunk_bytes = chunk_bytes.saturating_add(item.byte_len);
-            *read_pos = (file.transcript_id, item.line + 1);
-            chunk_rows.push(item);
-        }
-        let file_done = !more_in_file;
-        if file_done {
-            *read_pos = (file.transcript_id, i64::MAX);
-            *file_idx += 1;
-        }
-        let source = if compressed {
-            compressed_sources.remove(&file.transcript_id)
-        } else {
-            None
+            None if threads.running == 0 => return Ok(true),
+            None => threads.wait()?,
         };
-        batch.push(WorkChunk {
-            file: file.clone(),
-            rows: chunk_rows,
-            file_done,
-            source,
-        });
-    }
-    Ok(batch)
-}
-
-fn run_chunk_batch(
-    batch: Vec<WorkChunk>,
-    pattern: &Regex,
-    deadline: Instant,
-) -> Result<Vec<ChunkOutcome>> {
-    if batch.len() == 1 {
-        let chunk = batch.into_iter().next().expect("batch has one chunk");
-        return Ok(vec![scan_chunk(chunk, pattern, deadline)]);
-    }
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = batch
-            .into_iter()
-            .map(|chunk| scope.spawn(move || scan_chunk(chunk, pattern, deadline)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join()
-                    .map_err(|_| anyhow::anyhow!("grep worker panicked"))
-            })
-            .collect()
-    })
-}
-
-fn scan_chunk(chunk: WorkChunk, pattern: &Regex, deadline: Instant) -> ChunkOutcome {
-    let mut source = chunk.source;
-    let mut buf = Vec::new();
-    let mut rows = Vec::with_capacity(chunk.rows.len());
-    let mut stopped_early = false;
-    let mut error = None;
-    for row in chunk.rows {
-        if Instant::now() >= deadline {
-            stopped_early = true;
-            break;
+        state.coverage.decoded_frames += done.decodes;
+        if let Some(slot) = done.slot {
+            slots.push(slot);
+            slots.extend((0..std::mem::take(&mut later)).map(|_| None));
         }
-        match eval_row(&chunk.file, row, pattern, &mut source, &mut buf) {
-            Ok(outcome) => rows.push(outcome),
-            Err(e) => {
-                error = Some(e);
-                break;
-            }
+        for (key, part) in done.parts {
+            ready.insert(key, part);
         }
-    }
-    ChunkOutcome {
-        transcript_id: chunk.file.transcript_id,
-        file_done: chunk.file_done,
-        rows,
-        stopped_early,
-        error,
-        source: if chunk.file.compressed == Some(true) {
-            source
-        } else {
-            None
-        },
+        read = done.log;
     }
 }
 
-/// Evaluates one indexed range against its verified source file and `pattern`.
-/// Shared by both serial and chunked paths so verification and `display_range`
-/// error propagation are identical. A record that did not parse is no hit.
-/// Rule: docs/formats.md `record_rows`.
-fn eval_row(
-    file: &SelectedFile,
-    row: RangeRow,
-    pattern: &Regex,
-    source: &mut Option<CachedSource>,
-    buf: &mut Vec<u8>,
-) -> Result<RowOutcome> {
-    let read = if file.shared() {
-        match row.text {
-            Some(Ok(text)) => {
-                *buf = text;
-                Ok(buf.as_slice())
-            }
-            Some(Err(e)) => Err(e),
-            None => Err(anyhow::anyhow!("the record was not read")),
-        }
-    } else {
-        read_verified_into(
-            &file.path,
-            (file.dev, file.inode),
-            row.digest,
-            row.byte_off.context("a log's record has no offset")?,
-            row.byte_len,
-            source,
-            buf,
-        )
-        .map(|()| buf.as_slice())
-    };
-    let hit = if let Ok(bytes) = read
-        && matches_bytes(pattern, bytes)
-    {
-        display_range(&file.agent, bytes)
-            .with_context(|| format!("cannot print {}:{}", file.path, row.line))?
-            .map(|record| excerpt(record.to_string(), pattern))
-    } else {
-        None
-    };
-    Ok(RowOutcome {
-        line: row.line,
-        bytes: read.map(|bytes| bytes.len() as u64),
-        hit,
-    })
-}
-
-/// Commits one evaluated row into `state`, returning `true` when the page is
-/// full or `limit` has been reached.
-fn commit_row(
-    transcript_id: i64,
-    outcome: RowOutcome,
-    state: &mut ScanState,
-    display: &mut rusqlite::Statement<'_>,
+/// Takes one step ahead: in the index, unless a job is planned, and then sends
+/// the job if there is one and room for its frame. Returns whether to go on.
+fn read_ahead(
+    plan: &mut Planner<'_, '_>,
+    threads: &mut Pool<JobKey, Job, Done>,
+    slots: &mut Vec<Slot>,
+    ready: &mut Ready,
+    state: &ScanState,
 ) -> Result<bool> {
-    let RowOutcome { line, bytes, hit } = outcome;
-    if let Some(excerpt) = hit {
-        let mut item = display.query_row([transcript_id, line], record)?;
-        item.text = excerpt.text;
-        item.cut = excerpt.cut;
-        item.match_located = excerpt.located;
-        let size = state.room.len(&item);
-        if !state.hits.is_empty() && state.used + size > state.room.bytes {
-            state.full = true;
-            return Ok(true);
+    if plan.planned.is_none() {
+        if state.filled_by(ready.hits) {
+            return Ok(false);
         }
-        state.used += size;
-        state.hits.push(item);
+        let went = plan.step(ready)?;
+        ready.count_to(plan.at);
+        if plan.planned.is_none() {
+            return Ok(went);
+        }
     }
-    state.next = (transcript_id, line + 1);
-    state.coverage.records += 1;
-    match bytes {
-        Ok(bytes) => state.coverage.bytes += bytes,
-        Err(e) => state.coverage.unavailable(&e),
+    let room = |job: &mut Job| !matches!(job.source, Source::Frame(_)) || !slots.is_empty();
+    let Some(mut job) = plan.planned.take_if(room) else {
+        return Ok(false);
+    };
+    if let Source::Frame(frame) = &mut job.source {
+        frame.slot = slots.pop().flatten();
     }
-    state.full = state.hits.len() >= state.limit;
-    Ok(state.full)
+    threads.send(job.key, job)?;
+    Ok(true)
+}
+
+impl ScanState {
+    /// Whether the hits that wait for their turn end the page before anything
+    /// that would be read next. Rule: docs/formats.md `grep_waiting`.
+    fn filled_by(&self, waiting: usize) -> bool {
+        self.hits.len() + waiting >= self.limit
+    }
+
+    /// Takes what was found in a part whose predecessors were all taken.
+    /// Returns whether the scan ends here: the page is full, or the part was
+    /// not read to its end.
+    fn commit(
+        &mut self,
+        transcript_id: i64,
+        part: Part,
+        display: &mut rusqlite::Statement<'_>,
+    ) -> Result<bool> {
+        for step in part.steps {
+            match step {
+                Step::Passed(Passed {
+                    next,
+                    records,
+                    bytes,
+                    unavailable,
+                }) => {
+                    self.next = (transcript_id, next);
+                    self.coverage.records += records;
+                    self.coverage.bytes += bytes;
+                    if let Some((count, reason)) = unavailable {
+                        self.coverage.unavailable(count, &reason);
+                    }
+                }
+                Step::Hit {
+                    line,
+                    bytes,
+                    excerpt,
+                } => {
+                    let mut item = display.query_row([transcript_id, line], record)?;
+                    item.text = excerpt.text;
+                    item.cut = excerpt.cut;
+                    item.match_located = excerpt.located;
+                    let size = self.room.len(&item);
+                    if !self.hits.is_empty() && self.used + size > self.room.bytes {
+                        self.full = true;
+                        return Ok(true);
+                    }
+                    self.used += size;
+                    self.hits.push(item);
+                    self.next = (transcript_id, line + 1);
+                    self.coverage.records += 1;
+                    self.coverage.bytes += bytes;
+                    self.full = self.hits.len() >= self.limit;
+                    if self.full {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        match part.error {
+            Some(error) => Err(error),
+            None => Ok(!part.whole),
+        }
+    }
 }
 
 fn matches_bytes(pattern: &Regex, bytes: &[u8]) -> bool {
@@ -603,27 +537,6 @@ fn excerpt(display: String, pattern: &Regex) -> Excerpt {
         display[window].to_owned()
     };
     Excerpt { text, cut, located }
-}
-
-impl SelectedFile {
-    /// The ranges to read of this file, all or from the place reading stands
-    /// at in it.
-    fn ranges<'s>(
-        &self,
-        stmt: &'s mut rusqlite::Statement<'_>,
-        read_pos: Place,
-        record_args: &[Value],
-    ) -> Result<rusqlite::Rows<'s>> {
-        let first = if self.transcript_id == read_pos.0 {
-            read_pos.1
-        } else {
-            0
-        };
-        let range = [self.transcript_id, first, self.last].map(Value::Integer);
-        Ok(stmt.query(params_from_iter(
-            range.into_iter().chain(record_args.iter().cloned()),
-        ))?)
-    }
 }
 
 /// The filters on records `e` themselves: time, and role, where a record has
@@ -683,7 +596,7 @@ fn selected_files(
     }
     let mut files = db
         .prepare(&format!(
-            "SELECT s.id,s.path,s.agent,f.dev,f.inode,m.pack_id,m.byte_off FROM transcripts s JOIN files f ON f.id=s.file_id LEFT JOIN pack_members m ON m.path=s.path AND m.pack_id=f.pack_id WHERE {} ORDER BY s.id",
+            "SELECT s.id,s.path,s.agent,f.dev,f.inode,m.pack_id,m.byte_off,coalesce(m.byte_len,0) FROM transcripts s JOIN files f ON f.id=s.file_id LEFT JOIN pack_members m ON m.path=s.path AND m.pack_id=f.pack_id WHERE {} ORDER BY s.id",
             conditions.join(" AND ")
         ))?
         .query_map(params_from_iter(args), |r| {
@@ -695,8 +608,8 @@ fn selected_files(
                 dev: r.get(3)?,
                 inode: r.get(4)?,
                 pack: r.get::<_, Option<i64>>(5)?.zip(r.get(6)?),
+                length: r.get(7)?,
                 last: reach.of(transcript_id),
-                compressed: None,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
