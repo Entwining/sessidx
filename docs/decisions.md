@@ -15,9 +15,43 @@ Choices that were argued and measured, each with what it rejected, so that a lat
 ## Archive
 
 - **Old logs are kept in `tar` packs that are written once.** The user wants ten years of sessions kept, online, and small, with only recent months in the agents' directories. A pack restores with `zstd` and `tar` alone, so the archive does not depend on Sessidx, and a sealed pack is never opened for writing, so a defect in a later run cannot reach it. A database of compressed records was rejected for both reasons.
-- **Reasoning that only a vendor's API can read is left out.** It is Claude Code's `signature`, Codex's `encrypted_content` of `reasoning`, and Pi's `thinkingSignature`: 12% of the decoded logs below and, since it hardly compresses, 46% of a lossless pack, 279.4 MB against 151.3 MB. No reader of old logs can use it, and the user chose size over continuing an archived session. The rules match agent, record type, and path, so that nothing else can be lost by a name. About 99,000 of Pi's values on the maintainer's two Macs also hold readable text, and all of it stands in `thinking` too. The same values occur again in Claude Code's `api-request-blob` records and in the histories of Codex's `compacted` records, and leaving only the first copy out would have kept them, so they go too. Codex's other encrypted values, such as the state it continues from after a compaction, stay, since they may stand for content that is nowhere else. A pack is never rewritten, so each names its rules, and other rules need another name.
-- **Frames of 64 MiB at level 19.** The maintainer's sessions last active from 1 to 25 September 2026, 1.50 GB as stored, on an Apple M4: 16 MiB frames gave 172.4 MB and decode in 6 ms each (median), 64 MiB gave 151.3 MB in 24 ms, and 128 MiB gave 143.6 MB in 48 ms. The last step saves 5% and doubles what reading one record costs, and the memory of a run.
-- **One pack a run, however large.** All history older than 90 days on one of the maintainer's Macs, 6.8 GB decoded in 10,387 files, became one pack of 863 MB in 17 minutes. Smaller packs would only save part of that time after an interruption, and a run has no one waiting for it. A damaged frame costs the files in its 64 MiB either way. If the damage is in the manifest, `zstd` and `tar` still restore the rest. Restoring one session took 0.1 s from that pack and 0.05 s from one of 1,228 files, the difference being the longer manifest.
+- **Reasoning that only a vendor's API can read is left out.** It is Claude Code's `signature`, Codex's `encrypted_content` of `reasoning`, and Pi's `thinkingSignature`: 12% of the maintainer's decoded logs of 25 days and, since it hardly compresses, 46% of a lossless pack of them, 279.4 MB against 151.3 MB. No reader of old logs can use it, and the user chose size over continuing an archived session. The rules match agent, record type, and path, so that nothing else can be lost by a name. About 99,000 of Pi's values on the maintainer's two Macs also hold readable text, and all of it stands in `thinking` too. The same values occur again in Claude Code's `api-request-blob` records and in the histories of Codex's `compacted` records, and leaving only the first copy out would have kept them, so they go too. Codex's other encrypted values, such as the state it continues from after a compaction, stay, since they may stand for content that is nowhere else. A pack is never rewritten, so each names its rules, and other rules need another name.
+- **Frames of 128 MiB at level 12, with a window as wide.** A match far back in a wide window saves more here than a deeper search nearby, and costs far less time. All history older than 90 days on one of the maintainer's Macs, 6.2 GB as stored in 10,387 files, compressed on an Apple M5 Pro, in the order used before the one below:
+
+  | Level | Frame and window | Codex sorted by | Pack, bytes | CPU, s |
+  | --- | --- | --- | --- | --- |
+  | 19 | 64 MiB | path | 862,065,753 | 1,022 |
+  | 12 | 128 MiB | path | 868,133,614 | 82 |
+  | **12** | **128 MiB** | **session** | **858,982,322** | **80** |
+  | 9 | 128 MiB | session | 872,500,258 | 46 |
+  | 15 | 128 MiB | session | 855,018,243 | 241 |
+  | 16 | 128 MiB | session | 837,414,271 | 452 |
+  | 17 | 128 MiB | session | 833,879,199 | 594 |
+  | 19 | 128 MiB | session | 819,956,267 | 1,041 |
+  | 12 | 64 MiB | session | 890,110,724 | 81 |
+
+  With the first row, compression was 92% of a run. The price of the wider frame is that decoding one, which is what reading one record costs, takes about 48 ms instead of 24. 128 MiB is the widest window `zstd -d` accepts without being told; one of 2 GiB would save 9% but needs `zstd --long=31`, 2 GiB of memory, and decoding from the start. A trained dictionary made frames of 16 MiB or more larger, and `xz -6` was 4% larger and ten times slower than level 12.
+- **Frames are compressed on up to four threads, one frame a thread.** One thread fills the frames, and with level 12 it is the limit: eight threads were no faster than four. More threads do not replace the lower level: level 19 on eight threads took 74 s where the same data at level 12 took 9 s. zstd's own threads inside a frame were 1.5 to 3 times slower than one frame a thread and gave a slightly larger pack.
+- **The logs are read on as many threads, except for the `tar`.** With compression out of the way, 60% of a run went to the three other readings of each original: 16% to choose it, 26% for its length, and 18% beside the pack. On 1.4 GB of synthetic logs on a busy Apple M4, four threads took them from 2, 6, and 11 s to 0.7, 2, and 4 s, with the same CPU time. The whole history of the table took 121 s before that, at a load average of 12 to 14, and 53 s after, at 7.7. Building the `tar` was another 26% and stays on one thread, because each file starts where the one before it ended.
+- **Sorted by agent, then by month, project, and session.** A search over packs has to decode every frame that holds a log it selects, and searches are narrowed by month or project. The order of the level table, Claude Code by path and Codex and Pi by session, spreads a month of Claude Code over all its projects and a project of Codex over all months. All history older than 90 days on the maintainer's two Macs, at level 12 with frames of 128 MiB; the first two columns for the M5 Pro are whole packs that two builds wrote, while the M4's row and the last column come from a script that took the month from a session tree's first timestamp, not its last write:
+
+  | | Path or session | **Month, project** | Project, month |
+  | --- | --- | --- | --- |
+  | Pack, Apple M4, bytes | 858,982,322 | **851,099,288** | |
+  | Pack, Apple M5 Pro, bytes | 1,571,915,771 | **1,574,088,945** | 1,571,070,085 |
+  | Decoded for July, August, September (M5 Pro), MiB | 3,584, 5,504, 5,248 | **2,432, 4,096, 3,328** | September 6,016 |
+  | Decoded for the 12 largest projects, one search each, MiB | 39,168 | **26,624** | 13,312 |
+  | The same within September, MiB | 13,440 | **5,632** | |
+
+  Project before month was rejected because it reads half as much for a project over all months but more than either other order for September; month first helps both, for a pack 0.14% larger on the M5 Pro. The month is that of a tree's last write because that is known without parsing. A copied file with a wrong time can move its whole tree to another month, as it can already change when the tree is old enough to be archived. Sorting by session within a project puts the rollouts of one Codex session from `sessions` and `archived_sessions` together, which is what the level table shows for Codex. Sorting by similar content made packs 5 to 7% larger.
+- **One pack a run, however large.** All history older than 90 days on the maintainer's two Macs, one pack each, with frames of 64 MiB at level 19 on one thread and as it is now, but for the order on the M4, which was still the one of the level table:
+
+  | Mac, files, as stored | Before | Now |
+  | --- | --- | --- |
+  | Apple M4, 10,387, 6.2 GB | 801 s, 747 s of user CPU time, 763 MB of memory, 863 MB pack | 53 s, 135 s, 1,859 MB, 860 MB |
+  | Apple M5 Pro, 24,523, 12.4 GB | 1,371 s, 1,347 s, 732 MB, 1,598 MB pack | 58 s, 183 s, 1,810 MB, 1,574 MB |
+
+  The price is memory, about 1.1 GB more at the peak, for the frames and compressors of four threads. A second run with nothing new took 4.1 and 3.0 s, and `verify` 4.7 and 7.4 s. An agent usually starts the run, and Claude Code ends a Bash call after 120 s unless told otherwise, which loses all of it. That is why a run is made fast, but a busy machine leaves almost no room: at a load average of 31 the M4 took 117 s, against the 53 s of the table at 7.7. Smaller packs would only keep the part done before an interruption. A damaged frame costs the files in its 128 MiB either way. If the damage is in the manifest, `zstd` and `tar` still restore the rest. Restoring one session took 0.1 s from either pack.
 - **Only the three agents whose old logs are large.** OpenCode keeps all sessions in one live database, which has no file per session to archive, and Antigravity CLI keeps part of a conversation in a database of its own. Neither they nor Copilot CLI had an old session on the maintainer's machine to try it on.
 
 ## Redaction and stored text

@@ -4,10 +4,12 @@ use crate::{
     discovery::RootKind,
 };
 use serde_json::json;
-use std::{io::Write, os::unix::fs::PermissionsExt};
+use std::{io::Write, os::unix::fs::PermissionsExt, sync::Barrier};
 
 const MAIN: &str = "00000000-0000-4000-8000-000000000001";
 const OTHER: &str = "00000000-0000-4000-8000-000000000002";
+/// 90 to 100 days before it, all files are of one month.
+const SEALED_AT: &str = "2026-12-24T00:00:00Z";
 
 struct Home {
     dir: tempfile::TempDir,
@@ -35,7 +37,7 @@ impl Home {
         Self {
             dir,
             roots: roots.into(),
-            now: SystemTime::now(),
+            now: SEALED_AT.parse::<Timestamp>().unwrap().try_into().unwrap(),
         }
     }
 
@@ -67,8 +69,7 @@ impl Home {
     }
 
     fn seal(&self, writing: &Writing, batch: &mut Batch) -> Option<Summary> {
-        let now = "2026-12-24T00:00:00Z".parse().unwrap();
-        writing.seal(batch, now).unwrap()
+        writing.seal(batch, SEALED_AT.parse().unwrap()).unwrap()
     }
 
     fn members(&self, pack: &Summary) -> Vec<(String, String)> {
@@ -103,6 +104,8 @@ fn a_session_tree_is_archived_whole_once_all_of_it_is_old() {
         (format!("{project}/{MAIN}.jsonl"), 100),
         (format!("{project}/{MAIN}/subagents/agent-a1.jsonl"), 95),
         (format!("{project}/{MAIN}/tool-results/b.txt"), 91),
+        // Sorted by project, not by session.
+        (".claude/projects/-other/s9.jsonl".into(), 100),
         // Not old enough: its subagent wrote a day too late.
         (format!("{project}/{OTHER}.jsonl"), 100),
         (format!("{project}/{OTHER}/subagents/agent-a2.jsonl"), 89),
@@ -123,6 +126,12 @@ fn a_session_tree_is_archived_whole_once_all_of_it_is_old() {
         rollout("c3", Some("c2")),
         100,
     );
+    // A session of its own, sorted behind all of the first one's files.
+    home.write(
+        ".codex/archived_sessions/rollout-2026-09-01T00-00-00-c5.jsonl",
+        rollout("c5", None),
+        100,
+    );
     // Codex is replacing this one with its compressed form.
     home.write(&format!("{codex}-c2.jsonl"), rollout("c2", Some("c1")), 100);
     home.write(&format!("{codex}-c4.jsonl.tmp"), "x", 100);
@@ -136,6 +145,7 @@ fn a_session_tree_is_archived_whole_once_all_of_it_is_old() {
     let dir = "codex/sessions/2026/09/01/rollout-2026-09-01T00-00-00";
     let archived = "codex/archived_sessions/rollout-2026-09-02T00-00-00-c3.jsonl";
     let expected = [
+        ("claude/projects/-other/s9.jsonl".into(), "s9"),
         (format!("claude/projects/-work/{MAIN}.jsonl"), MAIN),
         (
             format!("claude/projects/-work/{MAIN}/subagents/agent-a1.jsonl"),
@@ -148,12 +158,16 @@ fn a_session_tree_is_archived_whole_once_all_of_it_is_old() {
         (archived.into(), "c1"),
         (format!("{dir}-c1.jsonl"), "c1"),
         (format!("{dir}-c2.jsonl"), "c1"),
-        ("pi/sessions/--work--/t_p1.jsonl".into(), "p1"),
+        (
+            "codex/archived_sessions/rollout-2026-09-01T00-00-00-c5.jsonl".into(),
+            "c5",
+        ),
         ("pi/sessions/--work--/t_p2.jsonl".into(), "t_p2"),
+        ("pi/sessions/--work--/t_p1.jsonl".into(), "p1"),
     ]
     .map(|(path, session)| (path, session.to_owned()));
     assert_eq!(home.members(&pack), expected);
-    assert_eq!((pack.sessions, pack.members), (4, 8));
+    assert_eq!((pack.sessions, pack.members), (6, 10));
     assert_eq!(report.recent_sessions, 1);
     assert!(report.left.is_empty());
 
@@ -165,6 +179,59 @@ fn a_session_tree_is_archived_whole_once_all_of_it_is_old() {
     assert_eq!(restored, rollout("c2", Some("c1")));
     assert!(to.join(archived).exists());
     assert!(!to.join(PI.name).exists());
+}
+
+/// So that a search narrowed by either decodes few frames. Rule:
+/// docs/formats.md `archive_order`.
+#[test]
+fn a_pack_is_sorted_by_the_month_and_the_project_of_whole_trees() {
+    let home = Home::new();
+    let (august, september) = (120, 95);
+    let codex = |id, parent, cwd| rollout(id, parent).replace("/work", cwd);
+    // In the order of the pack.
+    let files = [
+        (".claude/projects/-b/s2.jsonl", "s2".into(), august),
+        (".claude/projects/-a/s3.jsonl", "s3".into(), september),
+        // Its last write and both of its projects count for all of it.
+        (
+            &format!(".claude/projects/-a/{MAIN}.jsonl"),
+            "main".into(),
+            august,
+        ),
+        (
+            &format!(".claude/projects/-c/{MAIN}/subagents/agent-a1.jsonl"),
+            "agent".into(),
+            september,
+        ),
+        (".claude/projects/-b/s1.jsonl", "s1".into(), september),
+        (
+            &format!(".claude/projects/-a/{MAIN}/tool-results/b.txt"),
+            "side".into(),
+            august,
+        ),
+        (
+            ".codex/sessions/r-c9.jsonl",
+            codex("c9", None, "/ab"),
+            september,
+        ),
+        // The main session's project counts, not the subagent's.
+        (
+            ".codex/sessions/r-c1.jsonl",
+            codex("c1", None, "/b"),
+            august,
+        ),
+        (
+            ".codex/sessions/r-c2.jsonl",
+            codex("c2", Some("c1"), "/a"),
+            september,
+        ),
+    ];
+    for (path, data, days) in &files {
+        home.write(path, data, *days);
+    }
+    let members = home.members(&home.pack().0.unwrap());
+    let paths = members.iter().map(|(path, _)| format!(".{path}"));
+    assert_eq!(Vec::from_iter(paths), files.map(|(path, ..)| path));
 }
 
 /// Rule: docs/formats.md `archive_increment`.
@@ -299,6 +366,10 @@ fn a_pack_that_differs_from_the_originals_is_not_sealed() {
     assert!(!check(&member, &thinking("")).unwrap());
 }
 
+fn measured(batch: &Batch) -> Vec<Stored> {
+    measure(batch).unwrap().expect("nothing changed")
+}
+
 /// Rule: docs/formats.md `archive_changed_original`.
 #[test]
 fn an_original_that_changes_leaves_its_tree_for_the_next_run() {
@@ -307,17 +378,18 @@ fn an_original_that_changes_leaves_its_tree_for_the_next_run() {
     home.write(&changing, "one\n", 100);
     let side = format!(".claude/projects/-work/{MAIN}/tool-results/b.txt");
     home.write(&side, "side", 100);
-    home.write(
-        &format!(".claude/projects/-work/{OTHER}.jsonl"),
-        "kept\n",
-        100,
-    );
+    let other = format!(".claude/projects/-work/{OTHER}.jsonl");
+    home.write(&other, "kept\n", 100);
     for later in ["one\ntwo\n", "eno\n"] {
         let (writing, mut batch) = home.choose();
         // Seen by the comparison after the pack is written, and by the writing.
         let now = Timestamp::UNIX_EPOCH;
         let unsealed = home.archive().join(UNSEALED);
-        assert!(write(&unsealed, &batch, now).unwrap().is_ok());
+        assert!(
+            write(&unsealed, &batch, measured(&batch), now)
+                .unwrap()
+                .is_ok()
+        );
         home.write(&changing, later, 0);
         assert_eq!(compare(&unsealed, &batch).unwrap().len(), 1);
 
@@ -332,12 +404,40 @@ fn an_original_that_changes_leaves_its_tree_for_the_next_run() {
         home.write(&changing, "one\n", 100);
     }
 
-    // With nothing else to archive, no pack is sealed.
+    // Codex moves a log between its length being taken and its data. Any other
+    // error ends the run, since it can be one of the output.
     let (writing, mut batch) = home.choose();
+    let unsealed = home.archive().join(UNSEALED);
+    let original = home.dir.path().join(&changing);
+    let [first, second] = [measured(&batch), measured(&batch)];
+    let write = |stored| write(&unsealed, &batch, stored, Timestamp::UNIX_EPOCH);
+    fs::set_permissions(&original, fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(write(first).is_err());
+    fs::remove_file(original).unwrap();
+    assert_eq!(write(second).unwrap().err().unwrap().0.1, MAIN);
+    // Every session with a change is named at once, and once.
+    home.write(&side, "edis", 0);
+    home.write(&other, "tpek\n", 0);
+    let changed = measure(&batch).unwrap().err().unwrap();
+    let sessions = changed.iter().map(|(tree, _)| &*tree.1);
+    assert_eq!(Vec::from_iter(sessions), [MAIN, OTHER]);
+
+    // With nothing else to archive, no pack is sealed.
     batch.chosen.retain(|c| c.tree.1 == MAIN);
-    fs::remove_file(home.dir.path().join(&changing)).unwrap();
     assert!(home.seal(&writing, &mut batch).is_none());
     assert_eq!(fs::read_dir(home.archive()).unwrap().count(), 0);
+}
+
+/// Two items at a time, so that no thread makes all that follow one another.
+#[test]
+fn each_keeps_the_order_and_turns_a_panic_into_an_error() {
+    let together = Barrier::new(threads().min(2));
+    let same = |n: u32| {
+        together.wait();
+        n
+    };
+    assert_eq!(each(0..40, same).unwrap(), Vec::from_iter(0..40));
+    assert!(each(0..40, |_| panic!("in every thread")).is_err());
 }
 
 /// Rule: docs/formats.md `archive_left`.
@@ -473,7 +573,7 @@ fn an_interrupted_run_leaves_no_pack_and_the_next_one_starts_clean() {
     );
     let (writing, batch) = home.choose();
     let unsealed = home.archive().join(UNSEALED);
-    let _ = write(&unsealed, &batch, Timestamp::UNIX_EPOCH).unwrap();
+    let _ = write(&unsealed, &batch, measured(&batch), Timestamp::UNIX_EPOCH).unwrap();
     // A longer file than the next run writes: none of it may stay.
     let mut cut_off = OpenOptions::new().append(true).open(&unsealed).unwrap();
     cut_off.write_all(&[7; 100_000]).unwrap();

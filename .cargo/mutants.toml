@@ -97,6 +97,14 @@ exclude_re = [
   # it again, so a log that only grew is compared from its start: more work, the
   # same rows.
   'src/store/files\.rs:\d+:\d+: replace - with \+ in read_record',
+  # Only how many frames are compressed at once changes, never above four: the
+  # same pack at another speed.
+  'src/archive/container\.rs:\d+:\d+: replace threads -> usize with 1',
+  'src/archive/container\.rs:\d+:\d+: replace / with (%|\*) in threads',
+  # Which members a thread compares one after another: other groups decode the
+  # same frames more often and find the same differences.
+  'src/archive\.rs:\d+:\d+: replace / with (%|\*) in compare',
+  'src/archive\.rs:\d+:\d+: replace == with != in compare$',
   # A reader that never reports end of input hangs; the timeout is the detection.
   'replace read_record -> io::Result<\(u64, bool\)> with Ok\(\([01], true\)\)',
   'src/archive/container\.rs:\d+:\d+: replace <impl Read for Hashing<R>>::read -> io::Result<usize> with Ok\(1\)',

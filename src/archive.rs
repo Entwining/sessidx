@@ -9,8 +9,8 @@ mod tests;
 mod trees;
 
 use crate::{discovery::Root, source};
-use anyhow::{Context, Result, bail, ensure};
-use container::{FRAME, Hashing, Pack, Writer, copy};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use container::{FRAME, Hashing, Pack, Writer, copy, threads};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -20,6 +20,8 @@ use std::{
     io::{self, BufReader, Read},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
+    sync::Mutex,
+    thread,
     time::{Duration, SystemTime},
 };
 use trees::{Original, Tree};
@@ -171,6 +173,8 @@ fn sealed(archive: &Path) -> Result<Vec<PathBuf>> {
 struct Chosen {
     file: Original,
     tree: Tree,
+    /// The month its tree was last written in, and its main session's projects.
+    group: (String, BTreeSet<String>),
     digest: Digest,
 }
 
@@ -183,6 +187,15 @@ struct Stored {
 }
 
 impl Chosen {
+    /// What a pack is sorted by, so that the logs of a month or a project lie
+    /// in few frames. The files of a session can lie in several directories, so
+    /// its ID goes before the path. Rule: docs/formats.md `archive_order`.
+    fn place(&self) -> impl Ord {
+        let (agent, session) = &self.tree;
+        let kind = (*agent, !self.file.transcript);
+        (kind, &self.group, session, &self.file.member)
+    }
+
     fn rules(&self) -> Vec<&'static opaque::Rule> {
         if self.file.transcript {
             opaque::rules(self.tree.0)
@@ -232,6 +245,36 @@ impl Chosen {
         );
         Ok(same)
     }
+}
+
+/// What `run` makes of each of `items`, in their order, on several threads.
+/// They take one item after another, since files differ in size by orders of
+/// magnitude.
+fn each<T, R: Send>(
+    items: impl IntoIterator<Item = T, IntoIter: Send>,
+    run: impl Fn(T) -> R + Sync,
+) -> Result<Vec<R>> {
+    let items = Mutex::new(items.into_iter().enumerate());
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let next = items.lock().expect("no panic while it is held").next();
+            let Some((at, item)) = next else {
+                return done;
+            };
+            done.push((at, run(item)));
+        }
+    };
+    let ended: Vec<_> = thread::scope(|scope| {
+        let running: Vec<_> = (0..threads()).map(|_| scope.spawn(work)).collect();
+        running.into_iter().map(|thread| thread.join()).collect()
+    });
+    let mut done = Vec::new();
+    for thread in ended {
+        done.extend(thread.map_err(|_| anyhow!("reading the logs panicked"))?);
+    }
+    done.sort_by_key(|(at, _)| *at);
+    Ok(done.into_iter().map(|(_, made)| made).collect())
 }
 
 struct Batch {
@@ -296,6 +339,7 @@ impl Writing {
         let trees::Found {
             roots,
             trees,
+            mut projects,
             mut broken,
             links,
             report,
@@ -306,23 +350,26 @@ impl Writing {
             links,
             report,
         };
+        let mut idle = Vec::new();
         for (tree, files) in trees {
             let broken = broken.remove(&tree);
-            let old = |file: &Original| now.duration_since(file.modified).is_ok_and(|a| a >= AGE);
-            if !files.iter().all(old) {
+            let written = files.iter().map(|file| file.modified).max();
+            let written = written.expect("a tree has a file");
+            if !now.duration_since(written).is_ok_and(|age| age >= AGE) {
                 batch.report.recent_sessions += 1;
                 continue;
             }
-            if let Some(left) = broken {
-                batch.report.left.extend(left);
-                continue;
-            }
+            let month = Timestamp::try_from(written)?.strftime("%Y-%m").to_string();
+            let projects = projects.remove(&tree).unwrap_or_default();
+            idle.push((tree, (month, projects), broken.map_or(Ok(files), Err)));
+        }
+        let read = each(idle, |(tree, group, files)| -> Result<_, Vec<Left>> {
             let mut chosen = Vec::new();
             let mut held = 0;
-            let read = files.into_iter().try_for_each(|file| {
+            for file in files? {
                 let digest = match file.digest() {
-                    Err(e) if trees::gone(&e) => return Ok(()),
-                    digest => digest.map_err(|e| Left::new(&file.path, e))?,
+                    Err(e) if trees::gone(&e) => continue,
+                    digest => digest.map_err(|e| vec![Left::new(&file.path, e)])?,
                 };
                 if archived.get(&file.member) == Some(&digest) {
                     held += 1;
@@ -330,27 +377,27 @@ impl Writing {
                     chosen.push(Chosen {
                         file,
                         tree: tree.clone(),
+                        group: group.clone(),
                         digest,
                     });
                 }
-                Ok(())
-            });
-            match read {
-                Ok(()) => {
+            }
+            Ok((held, chosen))
+        })?;
+        for tree in read {
+            match tree {
+                Ok((held, chosen)) => {
                     batch.report.archived_files += held;
                     batch.chosen.extend(chosen);
                 }
-                Err(left) => batch.report.left.push(left),
+                Err(left) => batch.report.left.extend(left),
             }
         }
         // Nothing says how old these are.
         (batch.report.left).extend(broken.into_values().flatten());
-        // Like beside like compresses better, and a reader of transcripts need
-        // not decode the side files.
-        batch.chosen.sort_by(|a, b| {
-            let key = |c: &Chosen| (c.tree.0, !c.file.transcript);
-            (key(a), &a.file.member).cmp(&(key(b), &b.file.member))
-        });
+        // Like beside like compresses better, and hardly any frame holds both
+        // transcripts and side files.
+        batch.chosen.sort_by(|a, b| a.place().cmp(&b.place()));
         Ok(batch)
     }
 
@@ -377,15 +424,18 @@ impl Writing {
             if batch.chosen.is_empty() {
                 break None;
             }
-            let changed = match write(&unsealed, batch, now)? {
-                Ok(manifest) => {
-                    let changed = compare(&unsealed, batch)?;
-                    if changed.is_empty() {
-                        break Some(manifest);
+            let changed = match measure(batch)? {
+                Ok(stored) => match write(&unsealed, batch, stored, now)? {
+                    Ok(manifest) => {
+                        let changed = compare(&unsealed, batch)?;
+                        if changed.is_empty() {
+                            break Some(manifest);
+                        }
+                        changed
                     }
-                    changed
-                }
-                Err(changed) => vec![changed],
+                    Err(changed) => vec![changed],
+                },
+                Err(changed) => changed,
             };
             for (tree, left) in changed {
                 batch.chosen.retain(|c| c.tree != tree);
@@ -428,11 +478,39 @@ fn changed(chosen: &Chosen) -> Changed {
     (chosen.tree.clone(), left)
 }
 
-/// Writes the batch to `path` and syncs it. The inner error is an original
+/// What the pack will store of each file, since the length stands before the
+/// data in a `tar`. The inner error has one file of each tree with an original
 /// that is no longer what was chosen.
+fn measure(batch: &Batch) -> Result<std::result::Result<Vec<Stored>, Vec<Changed>>> {
+    let measured = each(&batch.chosen, |chosen| {
+        match chosen.store(|data| io::copy(data, &mut io::sink())) {
+            Ok((_, stored)) if stored.original == chosen.digest => Ok(stored),
+            _ => Err(changed(chosen)),
+        }
+    })?;
+    let mut stored = Vec::new();
+    let mut different = BTreeMap::new();
+    for file in measured {
+        match file {
+            Ok(file) => stored.push(file),
+            Err((tree, left)) => {
+                different.entry(tree).or_insert(left);
+            }
+        }
+    }
+    Ok(if different.is_empty() {
+        Ok(stored)
+    } else {
+        Err(different.into_iter().collect())
+    })
+}
+
+/// Writes the batch to `path` and syncs it. The inner error is an original
+/// that is no longer what was measured.
 fn write(
     path: &Path,
     batch: &Batch,
+    stored: Vec<Stored>,
     now: Timestamp,
 ) -> Result<std::result::Result<Manifest, Changed>> {
     let out = OpenOptions::new()
@@ -443,17 +521,18 @@ fn write(
         .open(path)?;
     let mut pack = Writer::new(out, FRAME);
     let mut members = Vec::new();
-    for chosen in &batch.chosen {
+    for (chosen, stored) in batch.chosen.iter().zip(stored) {
         let file = &chosen.file;
         let modified = Timestamp::try_from(file.modified)?;
-        // The length stands before the data in a `tar`.
-        let Ok((_, stored)) = chosen.store(|data| io::copy(data, &mut io::sink())) else {
-            return Ok(Err(changed(chosen)));
-        };
         let length = stored.digest.length;
-        let (offset, written) =
-            chosen.store(|data| pack.append(&file.member, length, modified, data))?;
-        if written != stored || written.original != chosen.digest {
+        let appended = chosen.store(|data| pack.append(&file.member, length, modified, data));
+        let (offset, written) = match appended {
+            // All were measured before the first was written, which is time
+            // enough for an agent to move one.
+            Err(e) if trees::gone(&e) => return Ok(Err(changed(chosen))),
+            appended => appended?,
+        };
+        if written != stored {
             return Ok(Err(changed(chosen)));
         }
         let emptied = (stored.values > 0).then(|| Emptied {
@@ -502,12 +581,23 @@ fn compare(path: &Path, batch: &Batch) -> Result<Vec<Changed>> {
         "{} does not hold what was written to it",
         path.display()
     );
-    let mut reader = pack.reader();
-    let mut different = Vec::new();
-    for (member, chosen) in members.iter().zip(&batch.chosen) {
-        if !chosen.check(member, reader.member(member))? {
-            different.push(changed(chosen));
+    // By frame, so that few are decoded by more than one thread.
+    let both: Vec<_> = members.iter().zip(&batch.chosen).collect();
+    let frame = |member: &Member| member.offset / FRAME as u64;
+    let by_frame = both.chunk_by(|a, b| frame(a.0) == frame(b.0));
+    let checked = each(by_frame, |both| -> Result<_> {
+        let mut reader = pack.reader();
+        let mut different = Vec::new();
+        for (member, chosen) in both {
+            if !chosen.check(member, reader.member(member))? {
+                different.push(changed(chosen));
+            }
         }
+        Ok(different)
+    })?;
+    let mut different = Vec::new();
+    for frame in checked {
+        different.extend(frame?);
     }
     Ok(different)
 }

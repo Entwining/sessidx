@@ -1,4 +1,11 @@
 use super::*;
+use std::{
+    sync::{
+        Arc,
+        mpsc::{self, RecvTimeoutError},
+    },
+    time::Duration,
+};
 
 fn member(path: &str, offset: u64, data: &[u8]) -> Member {
     Member {
@@ -61,6 +68,10 @@ fn a_member_across_a_frame_boundary_is_read_from_its_frames_alone() {
 
     // With the first frame gone, only what lies in it is.
     let mut bytes = std::fs::read(&path).unwrap();
+    assert!(
+        bytes[4] & 4 != 0,
+        "a checksum, by which `zstd` finds damage"
+    );
     bytes[..pack.frames[0].compressed as usize].fill(0);
     std::fs::write(&path, bytes).unwrap();
     assert!(read(a).is_err());
@@ -77,7 +88,7 @@ fn an_offset_above_4_gib_is_written_and_read() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pack");
     let mut writer = Writer::new(File::create(&path).unwrap(), 4096);
-    let frame = compress(&vec![0; ZEROS]).unwrap();
+    let Done { frame, .. } = compress(compressor().unwrap(), vec![0; ZEROS]).unwrap();
     let frames = writer.tar.get_mut();
     for _ in 0..65 {
         frames.put(&frame, ZEROS).unwrap();
@@ -104,9 +115,8 @@ fn a_member_above_8_gib_states_its_size() {
     writer
         .append("large", LENGTH, Timestamp::UNIX_EPOCH, io::empty())
         .unwrap();
-    let mut frames = writer.tar.into_inner().unwrap();
-    frames.cut().unwrap();
-    let headers = zstd::decode_all(frames.out.as_slice()).unwrap();
+    let pack = writer.tar.into_inner().unwrap().finish().unwrap();
+    let headers = zstd::decode_all(pack.as_slice()).unwrap();
     let mut tar = tar::Archive::new(headers.as_slice());
     let mut entry = tar.entries().unwrap().next().unwrap().unwrap();
     assert_eq!(entry.size(), LENGTH);
@@ -143,4 +153,70 @@ fn check_compares_each_member_with_the_manifest() {
         writer.finish(&manifest(members)).unwrap();
         assert_eq!(Pack::open(&path).unwrap().check().is_ok(), sound);
     }
+}
+
+/// Each frame that is not written yet is held in memory.
+#[test]
+fn no_more_frames_are_held_than_threads_are_allowed() {
+    let mut frames = Frames::new(Vec::new(), 1);
+    frames.threads = 1;
+    frames.write_all(b"0123456789").unwrap();
+    assert_eq!(frames.running.0.len(), 1);
+}
+
+/// The first frame is compressed only once the second is done.
+#[test]
+fn frames_are_written_in_order_whichever_is_done_first() {
+    let mut frames = Frames::new(Vec::new(), 4096);
+    let (done, second) = mpsc::channel();
+    frames.running.0.push_back(thread::spawn(move || {
+        second.recv().unwrap();
+        compress(compressor()?, b"first ".into())
+    }));
+    frames.running.0.push_back(thread::spawn(move || {
+        let frame = compress(compressor()?, b"second ".into());
+        done.send(()).unwrap();
+        frame
+    }));
+    frames.write_all(b"third").unwrap();
+    let pack = frames.finish().unwrap();
+    assert_eq!(zstd::decode_all(&*pack).unwrap(), b"first second third");
+}
+
+/// A full disk.
+struct Full(#[expect(dead_code, reason = "its drop is what the test sees")] mpsc::Sender<()>);
+
+impl Write for Full {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::StorageFull.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_failure_ends_the_run_and_its_threads() {
+    let mut frames = Frames::new(Vec::new(), 4096);
+    (frames.running.0).push_back(thread::spawn(|| panic!("in a thread that compresses")));
+    assert!(frames.finish().is_err());
+
+    // The second thread still runs when the first one's frame cannot be
+    // written: it waits for the output to be dropped.
+    let (sender, dropped) = mpsc::channel();
+    let mut frames = Frames::new(Full(sender), 4096);
+    let running = Arc::new(());
+    let held = running.clone();
+    let threads = &mut frames.running.0;
+    threads.push_back(thread::spawn(|| compress(compressor()?, b"first".into())));
+    threads.push_back(thread::spawn(move || {
+        let _held = held;
+        let ended = dropped.recv_timeout(Duration::from_secs(10));
+        assert_eq!(ended, Err(RecvTimeoutError::Disconnected));
+        compress(compressor()?, vec![0; 16 << 20])
+    }));
+    let error = frames.finish().err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+    assert_eq!(Arc::strong_count(&running), 1);
 }
