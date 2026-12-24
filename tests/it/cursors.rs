@@ -1,4 +1,4 @@
-use crate::common::{indexed_files, serial, sessidx, show, stream, texts, three_agents};
+use crate::common::{indexed_files, records, serial, sessidx, show, stream, texts, three_agents};
 use serde_json::json;
 use sessidx::{
     adapters::{CLAUDE, CODEX},
@@ -226,7 +226,12 @@ fn cursors_survive_changes_to_files_they_already_read() {
     };
     let (_dir, store, roots) = indexed_files(
         &CLAUDE,
-        &[("a", &line("a")), ("b", &line("b")), ("c", &line("c"))],
+        &[
+            ("a", &line("a")),
+            ("b", &line("b")),
+            ("c", &line("c")),
+            ("d", &line("d")),
+        ],
     );
     let root = roots[0].path.clone();
     let run = |args: &[&str], exit| {
@@ -243,18 +248,22 @@ fn cursors_survive_changes_to_files_they_already_read() {
             .unwrap()
             .contains("restart without --cursor")
     };
-    // grep reads transcripts in ID order, here a, b, then c.
+    // grep reads transcripts in ID order, here a, b, c, then d.
     let grep = ["grep", "pageneedle", "--agent", "claude", "--limit"];
     let first = run(&[&grep[..], &["2"]].concat(), 0);
     let cursor = first.last().unwrap()["next"].as_str().unwrap().to_owned();
-    fs::remove_file(root.join("a.jsonl")).unwrap();
-    let rest = run(&[&grep[..], &["2", "--cursor", &cursor]].concat(), 0);
-    assert_eq!(rest.len(), 2);
-    assert!(rest[0]["ref"].as_str().unwrap().starts_with("c:"));
-    assert_eq!(rest[1]["complete"], true);
+    // Without b, the page starts in another transcript than the cursor names.
+    for gone in ["a.jsonl", "b.jsonl"] {
+        fs::remove_file(root.join(gone)).unwrap();
+        let rest = run(&[&grep[..], &["3", "--cursor", &cursor]].concat(), 0);
+        assert_eq!(rest.len(), 3, "{gone}");
+        assert!(rest[0]["ref"].as_str().unwrap().starts_with("c:"));
+        assert!(rest[1]["ref"].as_str().unwrap().starts_with("d:"));
+        assert_eq!(rest[2]["complete"], true);
+    }
     let first = run(&[&grep[..], &["1"]].concat(), 0);
     let cursor = first.last().unwrap()["next"].as_str().unwrap().to_owned();
-    fs::remove_file(root.join("c.jsonl")).unwrap();
+    fs::remove_file(root.join("d.jsonl")).unwrap();
     assert!(refused(&run(
         &[&grep[..], &["1", "--cursor", &cursor]].concat(),
         2
@@ -444,6 +453,9 @@ fn an_id_opens_every_transcript_of_a_thread_in_the_order_they_began() {
     let conversation = texts(&show(&store.db, "session").unwrap());
     let said = ["a", "b", "c", "d", "e"].map(|word| format!("needle {word}"));
     assert_eq!(conversation, said);
+    // Each file's records are read from that file.
+    let (raw, coverage) = records(&store.db, "session", 0).unwrap();
+    assert_eq!((raw.len(), coverage.unavailable_ranges), (7, 0));
     // What the thread gains after the first page stays out of the later ones,
     // and what happens to other sessions does not concern them.
     let elsewhere = |root: &Path| {

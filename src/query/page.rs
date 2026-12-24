@@ -173,19 +173,21 @@ pub struct Coverage {
     pub unreadable: std::collections::BTreeMap<std::path::PathBuf, String>,
     pub records: usize,
     pub bytes: u64,
+    /// How many frames of packs `grep` decoded, which no output states.
+    pub decoded_frames: usize,
     /// `end.not_recorded`: what the answer took that an agent never writes.
     pub not_recorded: std::collections::BTreeMap<String, Vec<&'static str>>,
 }
 
 impl Coverage {
-    /// Counts a record whose log could not be read.
-    pub(super) fn unavailable(&mut self, reason: &anyhow::Error) {
+    /// Counts records whose log could not be read, the first for `reason`.
+    pub(super) fn unavailable(&mut self, count: usize, reason: &anyhow::Error) {
         let source = self.source_of(reason);
         if self.unavailable_reason.is_none() {
             self.unavailable_reason = Some(redact(&format!("{reason:#}")));
             self.unavailable_source = source;
         }
-        self.unavailable_ranges += 1;
+        self.unavailable_ranges += count;
         self.incomplete = true;
     }
 

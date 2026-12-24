@@ -210,6 +210,8 @@ fn formats_rows_name_existing_fixtures_and_tests() {
                 "src/archive/tests.rs",
                 "src/archive/container/tests.rs",
                 "src/archive/opaque/tests.rs",
+                "src/query/grep/tests.rs",
+                "src/query/ranges/tests.rs",
             ]
             .map(str::to_owned),
         )

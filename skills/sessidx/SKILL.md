@@ -21,7 +21,7 @@ Search with the most distinctive words of the request: identifiers, error text, 
 
 Each result says when and where the session ran and what it was first asked, then shows excerpts, each under its reference `SESSION:LINE`.
 
-When nothing fits, change the words before you conclude: fewer terms, a synonym, the other language, an identifier instead of prose. `search` reads messages, tool inputs and the first 2 KiB of each tool output, and not the text an agent's program injected. For an exact string or regular expression anywhere in the logs, run `sessidx grep 'REGEX'`; `(?i)` ignores case. It reads the logs for two seconds a page, so add `--session`, `--cwd`, `--since` or `--agent` where you can, to let it finish.
+When nothing fits, change the words before you conclude: fewer terms, a synonym, the other language, an identifier instead of prose. `search` reads messages, tool inputs and the first 2 KiB of each tool output, and not the text an agent's program injected. For an exact string or regular expression anywhere in the logs, run `sessidx grep 'REGEX'`; `(?i)` ignores case. It reads the logs for up to five seconds a page, so add `--session`, `--cwd`, `--since` or `--agent` where you can, to let it finish.
 
 Before you rely on a standing preference, constraint or earlier decision, or report that none exists, run `sessidx memory 'review preference'`: it reads what Claude Code and Codex keep in their memory files now. A memory is an agent's note, not what the user said. Find the session and read it, because a later statement by the user overrides it.
 

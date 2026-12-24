@@ -38,6 +38,14 @@ fn append(writer: &mut Writer<File>, path: &str, data: &[u8]) -> Member {
     member(path, offset, data)
 }
 
+fn table(path: &Path) -> Result<Table> {
+    Table::read(&File::open(path).unwrap())
+}
+
+fn reader(path: &Path) -> Reader {
+    table(path).unwrap().reader(File::open(path).unwrap())
+}
+
 /// Rule: docs/formats.md `archive_member`.
 #[test]
 fn a_member_across_a_frame_boundary_is_read_from_its_frames_alone() {
@@ -66,6 +74,25 @@ fn a_member_across_a_frame_boundary_is_read_from_its_frames_alone() {
     assert_eq!(read(d).unwrap(), b"last");
     assert_eq!(read(b).unwrap(), long);
 
+    // Each frame gives its part of a range that lies in several. Rule:
+    // docs/formats.md `packed_frames`.
+    let table = table(&path).unwrap();
+    let mut reader = self::reader(&path);
+    let range = b.offset..b.offset + long.len() as u64;
+    assert!(reader.held(range.clone()).is_err());
+    let mut joined = Vec::new();
+    for frame in table.frame(range.start)..=table.frame(range.end - 1) {
+        reader.hold(table.range(frame).start);
+        joined.extend_from_slice(reader.held(range.clone()).unwrap());
+    }
+    assert_eq!(joined, long);
+    assert!(reader.held(a.offset..a.offset + 1).is_err());
+    let end = pack.frames.last().unwrap().end();
+    assert_eq!(
+        (table.frame(end), table.range(table.frame(end))),
+        (pack.frames.len(), 0..0)
+    );
+
     // With the first frame gone, only what lies in it is.
     let mut bytes = std::fs::read(&path).unwrap();
     assert!(
@@ -74,7 +101,8 @@ fn a_member_across_a_frame_boundary_is_read_from_its_frames_alone() {
     );
     bytes[..pack.frames[0].compressed as usize].fill(0);
     std::fs::write(&path, bytes).unwrap();
-    assert!(read(a).is_err());
+    // It is said to be damaged, not to end too early.
+    assert_eq!(read(a).unwrap_err().kind(), io::ErrorKind::Other);
     assert_eq!(read(d).unwrap(), b"last");
 }
 
@@ -239,7 +267,7 @@ fn a_range_is_read_from_the_frame_table_alone() {
     std::fs::write(&path, bytes).unwrap();
     assert!(Pack::open(&path).is_err());
 
-    let mut reader = Reader::open(&path).unwrap();
+    let mut reader = reader(&path);
     let mut data = Vec::new();
     (reader.range(long_member.offset + 4000, 9000))
         .read_to_end(&mut data)
@@ -256,6 +284,6 @@ fn a_frame_too_large_to_hold_is_refused_before_it_is_decoded() {
         let mut frames = Frames::new(File::create(&path).unwrap(), 4096);
         frames.put(b"not zstd", decoded).unwrap();
         frames.finish().unwrap();
-        assert_eq!(Reader::open(&path).is_ok(), read);
+        assert_eq!(table(&path).is_ok(), read);
     }
 }

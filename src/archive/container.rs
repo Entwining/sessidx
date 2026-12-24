@@ -14,6 +14,7 @@ use std::{
     fs::File,
     io::{self, Read, Write},
     mem,
+    ops::Range,
     os::unix::fs::FileExt,
     path::Path,
     sync::Arc,
@@ -458,6 +459,40 @@ impl Decoder {
     }
 }
 
+/// Where the frames of a pack lie, for a caller that knows where in it to read.
+/// It keeps no file open. Rule: docs/formats.md `packed_frames`.
+#[derive(Clone)]
+pub struct Table {
+    frames: Arc<[Frame]>,
+}
+
+impl Table {
+    pub fn read(file: &File) -> Result<Self> {
+        let frames = frames(file)?;
+        Ok(Self { frames })
+    }
+
+    /// Reads `file`, which has to be the one that the table was read from.
+    pub fn reader(&self, file: File) -> Reader {
+        Reader::new(Arc::new(file), self.frames.clone())
+    }
+
+    /// The frame that holds the byte at `offset`, or the number of frames when
+    /// none does.
+    pub fn frame(&self, offset: u64) -> usize {
+        frame_at(&self.frames, offset)
+    }
+
+    /// What a frame holds of the decoded pack.
+    pub fn range(&self, frame: usize) -> Range<u64> {
+        self.frames.get(frame).map_or(0..0, |f| f.start..f.end())
+    }
+}
+
+fn frame_at(frames: &[Frame], offset: u64) -> usize {
+    frames.partition_point(|frame| frame.end() <= offset)
+}
+
 /// Reads the decoded pack, holding one frame of it at a time.
 pub struct Reader {
     file: Arc<File>,
@@ -467,17 +502,11 @@ pub struct Reader {
     /// The index of the frame decoded last, and why it does not decode if so,
     /// so that a damaged one is not decoded again for each of its records.
     decoded: Option<(usize, Result<(), String>)>,
+    /// How many frames were decoded whole.
+    pub decodes: usize,
 }
 
 impl Reader {
-    /// Opens a pack by its frame table alone, for a caller that knows where in
-    /// it to read.
-    pub fn open(path: &Path) -> Result<Self> {
-        let file = Arc::new(File::open(path)?);
-        let frames = frames(&file)?;
-        Ok(Self::new(file, frames))
-    }
-
     fn new(file: Arc<File>, frames: Arc<[Frame]>) -> Self {
         Self {
             decoder: Decoder::new(&frames),
@@ -485,7 +514,36 @@ impl Reader {
             frames,
             position: 0,
             decoded: None,
+            decodes: 0,
         }
+    }
+
+    /// Decodes the frame that holds the byte at `offset`, unless it is the one
+    /// decoded last.
+    pub fn hold(&mut self, offset: u64) {
+        let index = frame_at(&self.frames, offset);
+        if let Some(frame) = self.frames.get(index)
+            && self.decoded.as_ref().is_none_or(|(i, _)| *i != index)
+        {
+            self.decodes += 1;
+            let decoded = self.decoder.decode(&self.file, frame);
+            self.decoded = Some((index, decoded.map_err(|e| e.to_string())));
+        }
+    }
+
+    /// What the frame that is held has of `range`, which can begin before it and
+    /// go on behind it. Rule: docs/formats.md `packed_frames`.
+    pub fn held(&self, range: Range<u64>) -> io::Result<&[u8]> {
+        let (index, decoded) = (self.decoded.as_ref()).ok_or(io::ErrorKind::UnexpectedEof)?;
+        if let Err(e) = decoded {
+            return Err(io::Error::other(e.clone()));
+        }
+        let frame = &self.frames[*index];
+        let (from, to) = (range.start.max(frame.start), range.end.min(frame.end()));
+        if from >= to {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(&self.decoder.data[(from - frame.start) as usize..(to - frame.start) as usize])
     }
 
     /// The bytes of one member, for which only the frames that hold them are
@@ -502,19 +560,11 @@ impl Reader {
 
 impl Read for Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let index = self.frames.partition_point(|f| f.end() <= self.position);
-        let Some(frame) = self.frames.get(index) else {
+        if frame_at(&self.frames, self.position) == self.frames.len() {
             return Ok(0);
-        };
-        if self.decoded.as_ref().is_none_or(|(i, _)| *i != index) {
-            let decoded = self.decoder.decode(&self.file, frame);
-            self.decoded = Some((index, decoded.map_err(|e| e.to_string())));
         }
-        if let Some((_, Err(e))) = &self.decoded {
-            return Err(io::Error::other(e.clone()));
-        }
-        let mut data = &self.decoder.data[(self.position - frame.start) as usize..];
-        let read = data.read(buf)?;
+        self.hold(self.position);
+        let read = self.held(self.position..u64::MAX)?.read(buf)?;
         self.position += read as u64;
         Ok(read)
     }

@@ -759,7 +759,7 @@ fn grep(
         limit,
         from.as_ref(),
         room,
-        sessidx::BUDGET,
+        sessidx::GREP_BUDGET,
     )?;
     let roots = call.roots.asked(&filters.agent, false);
     source_errors(&mut refresh, &mut coverage, &roots);
@@ -1148,6 +1148,12 @@ fn part_of_a_session(command: &Invocation, error: &clap::Error) -> Option<&'stat
 }
 
 fn main() {
+    // A panic's own message can quote log text that no redaction has passed.
+    std::panic::set_hook(Box::new(|panic| {
+        let at = panic.location().map(ToString::to_string);
+        let at = at.unwrap_or_default();
+        let _ = writeln!(io::stderr(), "sessidx panicked at {at}");
+    }));
     let args = std::env::args_os().skip(1);
     let args: Vec<String> = args.map(|arg| arg.to_string_lossy().into_owned()).collect();
     // Also where the parser refuses what stands around it.
