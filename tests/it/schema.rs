@@ -1,11 +1,18 @@
 use crate::common::{indexed, serial, sessidx, stream};
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use sessidx::adapters::{CLAUDE, CODEX};
 use sessidx::discovery::RootKind;
 use sessidx::{
     discovery::Root,
     store::{SCHEMA_VERSION, Store},
 };
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Stdio, time::Duration};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 
 #[test]
 fn table_changes_raise_the_schema_version() {
@@ -170,6 +177,14 @@ fn contents(path: &Path) -> Vec<String> {
     all
 }
 
+/// The page size and the journal mode of an index.
+fn layout(path: &Path) -> (i64, String) {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let pragma = "SELECT page_size,journal_mode FROM pragma_page_size,pragma_journal_mode";
+    db.query_row(pragma, [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+}
+
 #[test]
 fn index_replaces_an_earlier_schema_that_no_query_touches() {
     let serial = serial();
@@ -189,6 +204,7 @@ fn index_replaces_an_earlier_schema_that_no_query_touches() {
     };
     let fresh = dir.path().join("fresh.db");
     run(&fresh, &["index"], 0);
+    assert_eq!(layout(&fresh), (16384, "wal".into()));
     for version in 1..SCHEMA_VERSION {
         let old = dir.path().join(format!("v{version}.db"));
         earlier_index(&old, version, &transcript);
@@ -210,6 +226,7 @@ fn index_replaces_an_earlier_schema_that_no_query_touches() {
         assert!(fs::read(&old).unwrap() == before, "v{version}");
         run(&old, &["index"], 0);
         assert_eq!(contents(&old), contents(&fresh), "v{version}");
+        assert_eq!(layout(&old), layout(&fresh), "v{version}");
         assert_eq!(
             fs::metadata(&old).unwrap().len(),
             fs::metadata(&fresh).unwrap().len(),
@@ -285,6 +302,11 @@ fn a_replacement_cut_off_after_the_old_tables_goes_on() {
     // A spent budget stops right after the old tables went.
     let cut = store.refresh(&roots, false, Some(Duration::ZERO)).unwrap();
     assert_eq!(cut.continuation.as_deref(), transcript.to_str());
+    let free: i64 = store
+        .db
+        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(free, 0);
     let mut reader = Store::open(&path).unwrap();
     let next = reader.refresh(&roots, false, Some(Duration::ZERO)).unwrap();
     assert!(next.stale && next.continuation.is_some(), "{next:?}");
@@ -303,6 +325,178 @@ fn a_replacement_cut_off_after_the_old_tables_goes_on() {
         assert!(!store.refresh(&roots, false, None).unwrap().stale);
     }
     assert!(contents(&path) == contents(&fresh));
+}
+
+/// An index of the last schema, and the log it holds.
+fn replaceable() -> (tempfile::TempDir, PathBuf, [Root; 1]) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("logs");
+    fs::create_dir(&root).unwrap();
+    let transcript = root.join("one.jsonl");
+    fs::write(&transcript, include_str!("../fixtures/codex.jsonl")).unwrap();
+    let roots = [Root {
+        source: RootKind::Agent(&CODEX),
+        path: root,
+    }];
+    let path = dir.path().join("index.db");
+    earlier_index(&path, SCHEMA_VERSION - 1, &transcript);
+    (dir, path, roots)
+}
+
+#[test]
+fn a_replacement_waits_for_a_reader_that_ends() {
+    let (_dir, path, roots) = replaceable();
+    let reader = Store::open_for_index(&path).unwrap();
+    let ends = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        drop(reader);
+    });
+    let mut store = Store::open_for_index(&path).unwrap();
+    store.refresh(&roots, false, None).unwrap();
+    ends.join().unwrap();
+    assert_eq!(layout(&path), (16384, "wal".into()));
+}
+
+#[test]
+fn a_replacement_beside_a_reader_keeps_its_page_size() {
+    let (_dir, path, roots) = replaceable();
+    let checkpoint = |store: &Store| {
+        let pragma = |sql| -> i64 { store.db.query_row(sql, [], |r| r.get(0)).unwrap() };
+        pragma("PRAGMA page_size") * pragma("PRAGMA wal_autocheckpoint")
+    };
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let held = || -> i64 {
+        reader
+            .query_row("SELECT length(state_json) FROM files", [], |r| r.get(0))
+            .unwrap()
+    };
+    let before = held();
+
+    let mut store = Store::open_for_index(&path).unwrap();
+    assert!(!store.refresh(&roots, false, None).unwrap().stale);
+    assert_eq!(layout(&path), (4096, "wal".into()));
+    assert_eq!(checkpoint(&store), 40_960_000);
+    assert_eq!(held(), before);
+
+    drop(reader);
+    assert!(!store.refresh(&roots, false, None).unwrap().stale);
+    assert_eq!(layout(&path), (4096, "wal".into()));
+    assert!(!store.refresh(&roots, true, None).unwrap().stale);
+    assert_eq!(layout(&path), (16384, "wal".into()));
+    assert_eq!(checkpoint(&store), 40_960_000);
+}
+
+/// Runs `index` until SQLite refuses the step `at`, and returns its error.
+fn stopped(path: &Path, roots: &[Root], full: bool, at: &'static str) -> String {
+    let mut store = Store::open_for_index(path).unwrap();
+    store
+        .db
+        .authorizer(Some(move |context: AuthContext<'_>| {
+            let step = match context.action {
+                AuthAction::Pragma {
+                    pragma_name,
+                    pragma_value: Some(value),
+                } => format!("{pragma_name}={value}"),
+                AuthAction::Attach { .. } => "VACUUM".into(),
+                _ => String::new(),
+            };
+            if step == at {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }))
+        .unwrap();
+    format!("{:#}", store.refresh(roots, full, None).unwrap_err())
+}
+
+#[test]
+fn a_replacement_stopped_before_its_file_is_ready_goes_on() {
+    let serial = serial();
+    for (at, left) in [
+        ("journal_mode=DELETE", (4096, "wal")),
+        ("page_size=16384", (4096, "delete")),
+        ("VACUUM", (4096, "delete")),
+        ("journal_mode=WAL", (16384, "delete")),
+    ] {
+        let (dir, path, roots) = replaceable();
+        let error = stopped(&path, &roots, false, at);
+        assert!(error.contains("run `sessidx index`"), "{at}: {error}");
+        assert_eq!(layout(&path), (left.0, left.1.into()), "{at}");
+        // An earlier release refuses this version, and would replace a lower one.
+        let version: i64 = rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION, "{at}");
+
+        let out = sessidx(&serial, &path, &roots, &["index"])
+            .output()
+            .unwrap();
+        stream(&out, 0);
+        assert_eq!(layout(&path), (16384, "wal".into()), "{at}");
+        let mut fresh = Store::open(&dir.path().join("fresh.db")).unwrap();
+        fresh.refresh(&roots, false, None).unwrap();
+        assert!(contents(&path) == contents(&fresh.path), "{at}");
+    }
+}
+
+#[test]
+fn a_query_that_waited_goes_on_with_a_stopped_replacement() {
+    let (_dir, path, roots) = replaceable();
+    // An index of this schema with the pages of an earlier one, not in WAL mode.
+    stopped(&path, &roots, false, "page_size=16384");
+    let mut query = Store::open(&path).unwrap();
+    let instance = || -> String {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT instance FROM index_identity", [], |r| r.get(0))
+            .unwrap()
+    };
+    let before = instance();
+    stopped(&path, &roots, true, "journal_mode=DELETE");
+    let emptied = instance();
+    assert_ne!(emptied, before);
+    assert_eq!(layout(&path), (4096, "delete".into()));
+
+    let report = query
+        .refresh_and_snapshot(&roots, Duration::from_secs(60))
+        .unwrap();
+    assert!(!report.stale && report.files_changed == 1, "{report:?}");
+    assert_eq!(instance(), emptied);
+    assert_eq!(layout(&path), (4096, "wal".into()));
+}
+
+#[test]
+fn a_query_refuses_the_version_it_finds_after_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    for busy in [false, true] {
+        for (version, refusal) in [
+            (SCHEMA_VERSION - 1, EARLIER),
+            (SCHEMA_VERSION + 1, "a newer Sessidx wrote"),
+        ] {
+            let path = dir.path().join(format!("{version}-{busy}.db"));
+            let mut query = Store::open(&path).unwrap();
+            if version < SCHEMA_VERSION {
+                earlier_index(&path, version, dir.path());
+            } else {
+                let db = rusqlite::Connection::open(&path).unwrap();
+                db.execute_batch(include_str!("../../src/schema.sql"))
+                    .unwrap();
+                db.pragma_update(None, "user_version", version).unwrap();
+            }
+            let before = contents(&path);
+            let lock = busy.then(|| query.lock(None).unwrap().unwrap());
+            let error = query
+                .refresh_and_snapshot(&[], Duration::ZERO)
+                .unwrap_err()
+                .to_string();
+            assert!(error.starts_with(refusal), "{busy}: {error}");
+            drop(lock);
+            assert!(contents(&path) == before, "{version} {busy}");
+        }
+    }
 }
 
 #[test]
@@ -486,6 +680,11 @@ fn initial_schema_creation_respects_the_writer_lock() {
     let mut second = Store::open(&path).unwrap();
     let r = second.refresh(&[], false, None).unwrap();
     assert!(r.writer_busy && r.stale);
+    let error = Store::open(&path)
+        .unwrap()
+        .refresh_and_snapshot(&[], Duration::ZERO)
+        .unwrap_err();
+    assert!(error.to_string().contains("run this one again"), "{error}");
     let roots = [Root {
         source: RootKind::Agent(&CODEX),
         path: dir.path().into(),

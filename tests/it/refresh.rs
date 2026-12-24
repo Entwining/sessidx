@@ -398,15 +398,15 @@ fn an_index_that_wrote_most_records_stores_each_table_contiguously() {
     // any data; its other pages follow one another.
     let compacted = |store: &Store| {
         ["event_rows", "event_texts"].map(|table| {
-            let (pages, span): (i64, i64) = store
+            let (pages, span, bytes): (i64, i64, i64) = store
                 .db
                 .query_row(
-                    "SELECT count(*),max(pageno)-min(pageno)+1 FROM dbstat WHERE name=?1 AND pageno<>(SELECT rootpage FROM sqlite_schema WHERE name=?1)",
+                    "SELECT count(*),max(pageno)-min(pageno)+1,sum(pgsize) FROM dbstat WHERE name=?1 AND pageno<>(SELECT rootpage FROM sqlite_schema WHERE name=?1)",
                     [table],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| r.try_into(),
                 )
                 .unwrap();
-            assert!(pages > 10, "{table}: {pages} pages");
+            assert!(bytes > 40_960, "{table}: {bytes} bytes");
             pages == span
         }) == [true, true]
     };
@@ -421,8 +421,14 @@ fn an_index_that_wrote_most_records_stores_each_table_contiguously() {
     write(20..40);
     store.refresh(&roots, false, None).unwrap();
     assert!(!compacted(&store));
-    // Once most of the index is new since the last compaction, it compacts.
+    // Once most of the index is new since the last compaction, a refresh
+    // before a query leaves compacting to the next `index`.
     write(40..60);
+    let query = store
+        .refresh(&roots, false, Some(Duration::from_secs(60)))
+        .unwrap();
+    assert_eq!(query.files_changed, 20);
+    assert!(!compacted(&store));
     store.refresh(&roots, false, None).unwrap();
     assert!(compacted(&store));
 }
@@ -674,6 +680,65 @@ fn a_replaced_log_keeps_its_rows_up_to_the_first_difference() {
         assert_eq!(now[..kept], first[..kept], "{words:?}");
         assert_fresh(&store, &roots);
     }
+}
+
+#[test]
+fn a_long_text_is_stored_once_while_an_event_has_it() {
+    let text = |bytes: usize, end: &str| {
+        let words = "long words ".repeat(bytes / 11 + 1);
+        words[..bytes - end.len()].to_owned() + end
+    };
+    let (long, other, short) = (text(8193, "a"), text(8193, "b"), text(8192, "c"));
+    let (long, other, short) = (long.as_str(), other.as_str(), short.as_str());
+    let two = [short, long, long];
+    let (_dir, mut store, roots) = indexed_files(
+        &CLAUDE,
+        &[("one", &log(&[long, other, short])), ("two", &log(&two))],
+    );
+    let path = |name: &str| roots[0].path.join(name);
+    let stored = |store: &Store| -> Vec<String> {
+        store
+            .db
+            .prepare("SELECT text FROM long_texts ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let check = |store: &Store, one: &[&str]| {
+        let texts: Vec<String> = events(store).into_iter().map(|(text, _)| text).collect();
+        assert!(texts == [one, &two].concat());
+        assert!(stored(store) == [long, other]);
+    };
+    check(&store, &[long, other, short]);
+    let found = "SELECT count(*) FROM fts WHERE fts MATCH 'long'";
+    let found: i64 = store.db.query_row(found, [], |r| r.get(0)).unwrap();
+    assert_eq!(found, 6);
+
+    // The event that brought the text goes, and others still have it.
+    replace(&path("one.jsonl"), &log(&[other]));
+    store.refresh(&roots, false, None).unwrap();
+    check(&store, &[other]);
+    assert_fresh(&store, &roots);
+
+    // Two texts of one digest stay two texts.
+    store
+        .db
+        .execute(
+            "UPDATE long_texts SET digest=(SELECT digest FROM long_texts WHERE text=?)",
+            [other],
+        )
+        .unwrap();
+    append(&path("one.jsonl"), &log(&[other]));
+    store.refresh(&roots, false, None).unwrap();
+    check(&store, &[other, other]);
+
+    for name in ["one.jsonl", "two.jsonl"] {
+        fs::remove_file(path(name)).unwrap();
+    }
+    store.refresh(&roots, false, None).unwrap();
+    assert!(stored(&store).is_empty());
 }
 
 /// A log written again in place is longer than before when the refresh sees

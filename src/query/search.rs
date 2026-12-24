@@ -732,7 +732,7 @@ fn page(
     room: Room,
     deadline: Instant,
 ) -> Result<(Vec<Session>, bool)> {
-    let mut body = db.prepare("SELECT text,truncated FROM event_texts WHERE event_id=?")?;
+    let mut body = db.prepare("SELECT text,truncated FROM events_text_base WHERE event_id=?")?;
     let mut highlighter = None;
     let mut read = |hits: &mut [Hit]| -> Result<()> {
         for hit in hits.iter_mut() {

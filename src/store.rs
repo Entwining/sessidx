@@ -186,6 +186,8 @@ impl Store {
         WriterLock::acquire(&self.path, deadline)
     }
 
+    /// Refreshes as `index` does: `full`, or an earlier schema, has the index
+    /// replaced.
     pub fn refresh(
         &mut self,
         roots: &[Root],
@@ -196,17 +198,28 @@ impl Store {
         let Some(lock) = self.lock(deadline)? else {
             return self.busy_refresh(roots);
         };
-        self.refresh_locked(&lock, roots, full, budget, deadline)
+        // The next refresh finds this version, and goes on from the files
+        // already indexed. Read under the lock, so that two replacements cannot
+        // follow one another.
+        let version = schema_version(&self.db, &self.path, true)?;
+        let reset = full || (version != 0 && version != SCHEMA_VERSION);
+        self.refresh_locked(&lock, roots, reset, budget, deadline)
     }
 
     /// Refreshes within `budget`, then begins the read transaction a query
     /// answers from before another process can write. It reads what is
-    /// committed when the writer lock was not to be had.
+    /// committed when the writer lock was not to be had. It never replaces an
+    /// index.
     pub fn refresh_and_snapshot(&mut self, roots: &[Root], budget: Duration) -> Result<Refresh> {
         let deadline = Some(Instant::now() + budget);
         let lock = self.lock(deadline)?;
         let report = match &lock {
-            Some(lock) => self.refresh_locked(lock, roots, false, Some(budget), deadline)?,
+            Some(lock) => {
+                // Another Sessidx can have written the index since this one
+                // opened it.
+                schema_version(&self.db, &self.path, false)?;
+                self.refresh_locked(lock, roots, false, Some(budget), deadline)?
+            }
             None => self.busy_refresh(roots)?,
         };
         self.begin_snapshot(&report)?;
@@ -217,16 +230,10 @@ impl Store {
         &mut self,
         lock: &WriterLock,
         roots: &[Root],
-        full: bool,
+        reset: bool,
         budget: Option<Duration>,
         deadline: Option<Instant>,
     ) -> Result<Refresh> {
-        // An older index is replaced as by a full rebuild. The next refresh
-        // then finds this version, and goes on from the files already indexed.
-        // Read under the lock, so that two replacements cannot follow one
-        // another.
-        let version = schema_version(&self.db, &self.path, true)?;
-        let reset = full || (version != 0 && version != SCHEMA_VERSION);
         // The writer lock keeps the metadata snapshot stable while the roots
         // are walked. Neither read depends on the other.
         let (discovered, metadata) = std::thread::scope(|scope| {
@@ -259,7 +266,7 @@ impl Store {
         if reset {
             refuse_reset(&observed, packs.as_ref())?;
         }
-        self.initialize(lock, reset, packs.as_ref())?;
+        self.initialize(lock, reset, packs.as_ref(), budget.is_some())?;
         if reset {
             packs = self.list_packs()?;
         }

@@ -930,7 +930,7 @@ fn search_excerpts_many_long_hits_without_stopping_early() {
             },
         )
         .unwrap();
-    store.db.execute_batch("CREATE TEMP VIEW event_texts AS SELECT event_id,count_text(text) AS text,truncated FROM main.event_texts").unwrap();
+    store.db.execute_batch("CREATE TEMP VIEW events_text_base AS SELECT event_id,count_text(text) AS text,truncated FROM main.events_text_base").unwrap();
     let page = query::search(
         &mut store.db,
         &query::Terms::parse("manyneedle").unwrap(),

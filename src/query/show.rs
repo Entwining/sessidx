@@ -1460,7 +1460,7 @@ fn event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
 /// The indexed text of an event, and whether it is only a prefix.
 fn indexed(db: &Connection, event: i64) -> Result<(String, bool)> {
     Ok(db
-        .prepare_cached("SELECT text,truncated FROM event_texts WHERE event_id=?")?
+        .prepare_cached("SELECT text,truncated FROM events_text_base WHERE event_id=?")?
         .query_row([event], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?
         .unwrap_or_default())

@@ -76,7 +76,7 @@ impl Head {
         let first = |condition: &str| -> Result<Option<String>> {
             Ok(db
                 .prepare_cached(&format!(
-                    "SELECT t.text FROM event_rows e CROSS JOIN event_texts t ON t.event_id=e.id
+                    "SELECT t.text FROM event_rows e CROSS JOIN events_text_base t ON t.event_id=e.id
                      WHERE e.transcript_id=? AND {condition} ORDER BY e.line_no LIMIT 1"
                 ))?
                 .query_row([transcript], |r| r.get(0))
