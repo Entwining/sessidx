@@ -94,10 +94,35 @@ impl std::fmt::Display for Status {
     }
 }
 
+/// The text of an error, in which redaction has passed all that Sessidx did not
+/// write itself.
+#[derive(Debug)]
+pub struct ErrorText(String);
+
+impl ErrorText {
+    pub fn new(text: &str) -> Self {
+        Self(redact(text))
+    }
+
+    /// Adds Sessidx's own words, of which redaction would withhold a name that
+    /// looks like a credential, such as `cache_write_5m_tokens`.
+    pub fn and(self, own: &str) -> Self {
+        Self(self.0 + own)
+    }
+}
+
+impl std::fmt::Display for ErrorText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ErrorText {}
+
 /// The one line of a command that failed.
-pub fn error_line(verb: Option<&str>, message: &str) -> String {
+pub fn error_line(verb: Option<&str>, error: &ErrorText) -> String {
     let verb = verb.map(|v| format!(" {v}")).unwrap_or_default();
-    format!("sessidx{verb}: ERROR: {}", one_line(&redact(message)))
+    format!("sessidx{verb}: ERROR: {}", one_line(&error.0))
 }
 
 /// `text` without control characters other than newline and tab, which could

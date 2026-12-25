@@ -1,6 +1,7 @@
 use crate::{
     join_views,
     model::name,
+    output::ErrorText,
     query::{Filters, fts_query, session_binding, with_deadline},
     sql_timeout,
     store::{COMPACT, DAILY_COUNTS, PROGRAM_COUNTS, Rollup, compaction_due},
@@ -660,10 +661,11 @@ fn with_relations(db: &Connection, error: anyhow::Error) -> anyhow::Error {
             Some(format!("{relation}({})", columns.join(", ")))
         })
         .collect();
-    anyhow::anyhow!(
-        "{message}. The relations and their columns: {}; fts(text) for MATCH. If a skill taught you this name, it is older than this binary: run `sessidx skill show sql`",
+    let relations = format!(
+        ". The relations and their columns: {}; fts(text) for MATCH. If a skill taught you this name, it is older than this binary: run `sessidx skill show sql`",
         listed.join("; ")
-    )
+    );
+    ErrorText::new(&message).and(&relations).into()
 }
 
 /// Upper bounds on the timeout plan text so a large query plan stays readable

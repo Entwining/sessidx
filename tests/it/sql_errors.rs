@@ -1,7 +1,7 @@
 //! `sql` errors name what a caller needs for its next query. Rules:
 //! docs/formats.md `sql_timeout_cause` and `sql_missing_name`.
 
-use crate::common::{indexed, indexed_files};
+use crate::common::{indexed, indexed_files, serial, sessidx, stream};
 use sessidx::adapters::CODEX;
 use sessidx::{
     counting, join_views,
@@ -373,6 +373,26 @@ fn a_name_that_does_not_exist_is_answered_with_every_relation_and_column() {
         .unwrap();
     let names: Vec<&str> = listed.split('`').skip(1).step_by(2).collect();
     assert_eq!(names, counting::RELATIONS);
+}
+
+/// Redaction would take some of the listed columns for credentials, and still
+/// has to withhold one that the statement itself holds.
+#[test]
+fn the_listed_columns_are_printed_whole_and_a_credential_is_not() {
+    let guard = serial();
+    let (_dir, store, roots) = indexed_files(&CODEX, &[]);
+    let secret = "ghp_AlphabeticSyntheticToken";
+    let statement = format!("SELECT {secret} FROM requests");
+    let out = sessidx(&guard, &store.path, &roots, &["sql", &statement]).output();
+    let end = stream(&out.unwrap(), 2).remove(0);
+    let error = end["error"].as_str().unwrap();
+    let (caller, listed) = error.split_once(". The relations").unwrap();
+    assert!(caller.contains("[REDACTED]"), "{error}");
+    assert!(!error.contains(secret), "{error}");
+    for column in ["cache_write_5m_tokens", "cache_write_1h_tokens"] {
+        assert!(listed.contains(column), "{error}");
+    }
+    assert!(!listed.contains("[REDACTED]"), "{error}");
 }
 
 #[test]
