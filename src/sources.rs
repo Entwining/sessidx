@@ -1,5 +1,5 @@
 //! Which sources an answer names, and what it says of each. A source is one
-//! root. Rule: docs/formats.md `source_trouble`.
+//! root. Rules: the `source_` rows of docs/formats.md.
 
 use crate::{
     adapters::{ADAPTERS, Adapter},

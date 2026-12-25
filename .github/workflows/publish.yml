@@ -21,8 +21,14 @@ jobs:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
         run: rustup show active-toolchain
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-nextest@${{ env.CARGO_NEXTEST_VERSION }}
+        env:
+          # renovate: datasource=crate depName=cargo-nextest
+          CARGO_NEXTEST_VERSION: 0.9.148
       - name: Test
-        run: cargo test --locked
+        run: cargo nextest run --locked
 
   release:
     needs: [check, macos]
