@@ -29,9 +29,9 @@ const ROLLOUT: &str = "rollout-2026-09-01T00-00-00-c1.jsonl";
 
 /// A home with old logs of each agent whose packs hold rollouts and values
 /// left empty, and an archive in it.
-struct Home {
+pub struct Home {
     dir: tempfile::TempDir,
-    roots: Vec<Root>,
+    pub roots: Vec<Root>,
 }
 
 fn lines(records: &[Value]) -> String {
@@ -56,7 +56,7 @@ fn rollout() -> String {
 }
 
 impl Home {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let roots = [
             (&CLAUDE, ".claude/projects"),
@@ -114,12 +114,12 @@ impl Home {
         home
     }
 
-    fn path(&self, below: &str) -> PathBuf {
+    pub fn path(&self, below: &str) -> PathBuf {
         self.dir.path().join(below)
     }
 
     /// Writes a log last changed long ago.
-    fn write(&self, below: &str, data: impl AsRef<[u8]>) {
+    pub fn write(&self, below: &str, data: impl AsRef<[u8]>) {
         let path = self.path(below);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, data).unwrap();
@@ -127,7 +127,7 @@ impl Home {
         File::open(&path).unwrap().set_modified(old).unwrap();
     }
 
-    fn archive(&self) -> PathBuf {
+    pub fn archive(&self) -> PathBuf {
         self.path("archive")
     }
 
@@ -144,7 +144,7 @@ impl Home {
         }
     }
 
-    fn store(&self, name: &str, archive: bool) -> Store {
+    pub fn store(&self, name: &str, archive: bool) -> Store {
         let mut store = Store::open(&self.path(name)).unwrap();
         store.archive = archive.then(|| ArchiveDir {
             path: self.archive(),
@@ -158,7 +158,7 @@ impl Home {
     }
 
     #[track_caller]
-    fn settle(&self, store: &mut Store) -> Refresh {
+    pub fn settle(&self, store: &mut Store) -> Refresh {
         let report = self.refresh(store);
         assert!(!report.stale, "{report:?}");
         report
@@ -166,10 +166,19 @@ impl Home {
 
     /// The refreshed `store` holds what an index built from nothing does.
     #[track_caller]
-    fn assert_fresh(&self, store: &Store) {
+    pub fn assert_fresh(&self, store: &Store) {
         let mut fresh = self.store("fresh.db", true);
         self.settle(&mut fresh);
-        assert_eq!(snapshot(store), snapshot(&fresh));
+        let (kept, new) = (snapshot(store), snapshot(&fresh));
+        let only = |a: &[String], b: &[String]| -> Vec<_> {
+            a.iter().filter(|row| !b.contains(row)).cloned().collect()
+        };
+        assert!(
+            kept == new,
+            "only in the index: {:#?}\nonly in a new one: {:#?}",
+            only(&kept, &new),
+            only(&new, &kept)
+        );
         drop(fresh);
         fs::remove_file(self.path("fresh.db")).unwrap();
     }

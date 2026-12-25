@@ -17,6 +17,7 @@ mod cursors;
 mod derived;
 mod docs;
 mod finding;
+mod histories;
 mod identity;
 mod join_views;
 mod lookup;

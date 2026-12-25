@@ -89,7 +89,7 @@ const BOUNDS: &str = "SELECT s.id,
  (SELECT strftime('%Y-%m-%dT%H:%M:%fZ',max(ts_ms)/1000.0,'unixepoch') FROM records WHERE transcript_id=s.id)
  FROM transcripts s";
 
-fn assert_derived(store: &Store, step: &str) {
+pub fn assert_derived(store: &Store, step: &str) {
     let differ = |stored: &str, defined: &str| -> i64 {
         store
             .db
