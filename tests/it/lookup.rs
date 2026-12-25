@@ -1126,6 +1126,58 @@ fn cwd_filter_selects_the_directory_and_children_but_not_a_prefix_sibling() {
     }
 }
 
+// Rules: cwd_prefix
+#[test]
+fn a_relative_cwd_is_read_from_where_the_command_runs() {
+    let guard = serial();
+    let dir = tempfile::tempdir().unwrap();
+    // Agents record the directory without the links on the way to it.
+    let base = dir.path().canonicalize().unwrap();
+    fs::create_dir_all(base.join("proj/child")).unwrap();
+    std::os::unix::fs::symlink("proj/child", base.join("link")).unwrap();
+    let logs = [("here", "proj"), ("below", "proj/child"), ("gone", "old")].map(|(id, cwd)| {
+        let log = serde_json::json!({"type":"user","uuid":id,"sessionId":id,"cwd":base.join(cwd),
+            "timestamp":"2026-10-01T00:00:00Z","message":{"role":"user","content":"cwdneedle"}});
+        (id, format!("{log}\n"))
+    });
+    let logs: Vec<(&str, &str)> = logs.iter().map(|(id, log)| (*id, &**log)).collect();
+    let (_dir, store, roots) = indexed_files(&CLAUDE, &logs);
+    let run = |from: &str, cwd: &str, exit| {
+        let args = ["search", "cwdneedle", "--cwd", cwd];
+        let mut command = sessidx(&guard, &store.path, &roots, &args);
+        let mut found = stream(
+            &command.current_dir(base.join(from)).output().unwrap(),
+            exit,
+        );
+        let end = found.pop().unwrap();
+        let mut ids: Vec<String> = (found.iter())
+            .map(|r| r["session_id"].as_str().unwrap().into())
+            .collect();
+        ids.sort();
+        (ids, end)
+    };
+    // Behind a link, `..` is the parent of the directory it leads to.
+    for (from, cwd) in [
+        ("proj", "."),
+        ("proj/child", ".."),
+        ("", "proj/"),
+        ("", "link/.."),
+    ] {
+        assert_eq!(run(from, cwd, 0).0, ["below", "here"], "{from} {cwd}");
+    }
+    for (from, cwd) in [("proj", "child"), ("", "link")] {
+        assert_eq!(run(from, cwd, 0).0, ["below"], "{from} {cwd}");
+    }
+    let old = base.join("old");
+    assert_eq!(run("proj", old.to_str().unwrap(), 0).0, ["gone"]);
+    // None of these passes for a directory without sessions.
+    fs::write(base.join("proj/file"), "").unwrap();
+    for cwd in ["../old", "file", ""] {
+        let error = run("proj", cwd, 2).1["error"].to_string();
+        assert!(error.contains("give an absolute path"), "{error}");
+    }
+}
+
 // Rules: search_literal_terms
 #[test]
 fn search_terms_are_literal_phrases_joined_with_and() {
