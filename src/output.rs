@@ -152,6 +152,14 @@ pub fn first_chars(text: &str, limit: usize) -> (&str, bool) {
     }
 }
 
+/// The last `limit` characters of `text`, and whether that is all of it.
+pub fn last_chars(text: &str, limit: usize) -> (&str, bool) {
+    match text.char_indices().rev().nth(limit) {
+        Some((before, c)) => (&text[before + c.len_utf8()..], false),
+        None => (text, true),
+    }
+}
+
 /// Appends stored text, each line behind `indent`.
 pub fn push_block(out: &mut String, indent: &str, text: &str) {
     for line in clean(text).trim_end().lines() {
