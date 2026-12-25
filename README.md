@@ -92,7 +92,7 @@ $ sessidx sql "SELECT agent, text FROM events WHERE kind = 'tool_call' AND ok = 
 
 By default, Claude Code deletes sessions after 30 days, and then Sessidx can't find them either. To [keep them](docs/install.md#keep-history-searchable), set that limit well above 90 days and run `sessidx archive pack` now and then. It makes compressed copies of sessions you haven't touched for 90 days, and those stay searchable after the originals are gone. On another Mac, 12.4 GB of old logs became a 1.6 GB archive.
 
-The archive covers Claude Code, Codex, and Pi. Sessions from the other agents stay searchable for as long as the agent keeps them.
+The archive covers Claude Code, Codex, Pi, and GitHub Copilot CLI. Sessions from Antigravity CLI and OpenCode 2 stay searchable for as long as the agent keeps them.
 
 ## How it stays accurate
 

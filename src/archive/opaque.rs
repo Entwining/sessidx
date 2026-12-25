@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::adapters::{Adapter, CLAUDE, CODEX, PI};
+use crate::adapters::{Adapter, CLAUDE, CODEX, COPILOT, PI};
 use serde_json::{Value, value::RawValue};
 use std::{
     collections::BTreeMap,
@@ -13,7 +13,7 @@ use std::{
 
 /// What a manifest calls [`RULES`]. Sealed packs keep the name they were
 /// written with, so other rules need another one.
-pub const NAME: &str = "reasoning-1";
+pub const NAME: &str = "reasoning-2";
 
 pub struct Rule {
     agent: &'static Adapter,
@@ -21,8 +21,9 @@ pub struct Rule {
     record: &'static str,
     /// The keys down to the item, or to a list of items.
     path: &'static [&'static str],
-    /// The `type` of the item, and the key of its string to empty.
-    item: &'static str,
+    /// The `type` of the item, where it has one, and the key of its string to
+    /// empty.
+    item: Option<&'static str>,
     key: &'static str,
 }
 
@@ -30,7 +31,7 @@ const fn rule(
     agent: &'static Adapter,
     record: &'static str,
     path: &'static [&'static str],
-    item: &'static str,
+    item: Option<&'static str>,
     key: &'static str,
 ) -> Rule {
     Rule {
@@ -43,13 +44,17 @@ const fn rule(
 }
 
 #[rustfmt::skip]
-static RULES: [Rule; 6] = [
-    rule(&CLAUDE, "assistant", &["message", "content"], "thinking", "signature"),
-    rule(&CLAUDE, "api-request-blob", &["message", "content"], "thinking", "signature"),
-    rule(&CODEX, "response_item", &["payload"], "reasoning", "encrypted_content"),
-    rule(&CODEX, "compacted", &["payload", "replacement_history"], "reasoning", "encrypted_content"),
-    rule(&CODEX, "compacted", &["payload", "guardian_history"], "reasoning", "encrypted_content"),
-    rule(&PI, "message", &["message", "content"], "thinking", "thinkingSignature"),
+static RULES: [Rule; 10] = [
+    rule(&CLAUDE, "assistant", &["message", "content"], Some("thinking"), "signature"),
+    rule(&CLAUDE, "api-request-blob", &["message", "content"], Some("thinking"), "signature"),
+    rule(&CODEX, "response_item", &["payload"], Some("reasoning"), "encrypted_content"),
+    rule(&CODEX, "compacted", &["payload", "replacement_history"], Some("reasoning"), "encrypted_content"),
+    rule(&CODEX, "compacted", &["payload", "guardian_history"], Some("reasoning"), "encrypted_content"),
+    rule(&PI, "message", &["message", "content"], Some("thinking"), "thinkingSignature"),
+    rule(&COPILOT, "assistant.message", &["data"], None, "reasoningOpaque"),
+    rule(&COPILOT, "assistant.message", &["data"], None, "encryptedContent"),
+    rule(&COPILOT, "assistant.message", &["data", "reasoningBlocks", "blocks"], Some("thinking"), "signature"),
+    rule(&COPILOT, "assistant.message", &["data", "reasoningBlocks", "blocks"], Some("reasoning"), "encrypted_content"),
 ];
 
 /// The rules for the transcripts of the agent with this name.
@@ -152,7 +157,7 @@ fn find<'a>(json: &'a str, path: &[&str], rule: &Rule, found: &mut Vec<&'a str>)
         if let Some(value) = fields.get(*key) {
             find(value.get(), below, rule, found);
         }
-    } else if is(&fields, rule.item)
+    } else if rule.item.is_none_or(|item| is(&fields, item))
         && let Some(value) = fields.get(rule.key)
         && let Some(value) = value.get().strip_prefix('"')
         && let Some(value) = value.strip_suffix('"')
@@ -207,7 +212,7 @@ fn blank(value: &mut Value, path: &[&str], rule: &Rule) -> u64 {
     if let [key, below @ ..] = path {
         return (value.get_mut(*key)).map_or(0, |value| blank(value, below, rule));
     }
-    if value["type"] == rule.item
+    if rule.item.is_none_or(|item| value["type"] == item)
         && let Some(Value::String(text)) = value.get_mut(rule.key)
         && !text.is_empty()
     {

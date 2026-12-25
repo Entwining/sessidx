@@ -231,7 +231,7 @@ enum Command {
     },
     /// Report parse errors and the unknown part of each counted population
     Doctor,
-    /// Copy the session logs of Claude Code, Codex, and Pi that have been idle for 90 days into compressed packs, unredacted, but without the reasoning that only a vendor can read
+    /// Copy the session logs of Claude Code, Codex, Pi, and Copilot CLI that have been idle for 90 days into compressed packs, unredacted, but without the reasoning that only a vendor can read
     Archive {
         #[command(subcommand)]
         command: ArchiveCommand,

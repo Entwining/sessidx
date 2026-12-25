@@ -26,6 +26,11 @@ const PI_LINES: &str = r#"
 {"type":"custom","message":{"content":[{"type":"thinking","thinkingSignature":"kept"}]}}
 "#;
 
+const COPILOT_LINES: &str = r#"
+{"type":"assistant.message","data":{"content":"done","encryptedContent":"VALUE","reasoningOpaque":"VALUE","reasoningText":"plan","reasoningBlocks":{"provider":"p","blocks":[{"type":"thinking","thinking":"plan","signature":"VALUE"},{"type":"reasoning","id":"rs_1","encrypted_content":"VALUE"},{"type":"text","signature":"kept","encrypted_content":"kept"}]},"toolRequests":[{"arguments":{"reasoningOpaque":"kept"}}]},"reasoningOpaque":"kept"}
+{"type":"user.message","data":{"content":"why","encryptedContent":"kept"}}
+"#;
+
 /// The last line has no end, as in a log that was cut off.
 fn original(lines: &str) -> String {
     lines.trim().replace("VALUE", VALUE)
@@ -45,6 +50,7 @@ fn only_the_opaque_reasoning_of_each_agent_is_emptied() {
         (&CLAUDE, CLAUDE_LINES, 3),
         (&CODEX, CODEX_LINES, 3),
         (&PI, PI_LINES, 1),
+        (&COPILOT, COPILOT_LINES, 4),
     ] {
         let original = original(lines);
         let expected = original.replace(VALUE, "");

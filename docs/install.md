@@ -44,7 +44,7 @@ Sessidx finds each supported agent's sessions in their [default directories](cli
 
 ## Keep history searchable
 
-When an agent deletes an old session file, Sessidx drops its rows too, and the session is no longer searchable, unless [`sessidx archive pack`](cli.md#archive) copied it before. That command keeps compressed copies of logs idle for 90 days, which stay searchable and can be restored, but which the agent cannot continue. It covers Claude Code, Codex, and Pi. OpenCode keeps all its sessions in one database, so there is no file per session to archive, and archiving has not been tried on old sessions of Antigravity CLI or GitHub Copilot CLI.
+When an agent deletes an old session file, Sessidx drops its rows too, and the session is no longer searchable, unless [`sessidx archive pack`](cli.md#archive) copied it before. That command keeps compressed copies of logs idle for 90 days, which stay searchable and can be restored, but which the agent cannot continue. It covers Claude Code, Codex, Pi, and GitHub Copilot CLI. OpenCode keeps all its sessions in one database and Antigravity CLI keeps part of each session in one, so copying files would not keep a whole session of either.
 
 Claude Code deletes transcripts older than [`cleanupPeriodDays`](https://code.claude.com/docs/en/claude-directory#cleaned-up-automatically), 30 days by default. Raise it to keep a longer searchable history. To archive those sessions, set it well above 90 and run `sessidx archive pack` regularly, because a session deleted before it has been idle for 90 days never reaches the archive. Transcripts of sessions you started in Claude Desktop or Cowork, or most recently continued there, are kept at any age by default.
 

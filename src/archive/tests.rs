@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    adapters::{CLAUDE, CODEX, PI},
+    adapters::{CLAUDE, CODEX, COPILOT, PI},
     discovery::RootKind,
 };
 use serde_json::json;
@@ -25,6 +25,7 @@ impl Home {
             (&CODEX, ".codex/sessions"),
             (&CODEX, ".codex/archived_sessions"),
             (&PI, ".pi/agent/sessions"),
+            (&COPILOT, ".copilot/session-state"),
         ]
         .map(|(agent, path)| {
             let path = dir.path().join(path);
@@ -142,6 +143,16 @@ fn a_session_tree_is_archived_whole_once_all_of_it_is_old() {
     home.write(".pi/agent/sessions/--work--/t_p1.jsonl", pi, 90);
     // Without a header it can read, a transcript is named by its file.
     home.write(".pi/agent/sessions/--work--/t_p2.jsonl", "{\"ty", 90);
+    // Copilot CLI's directory names the session, whatever its log says.
+    let copilot = ".copilot/session-state";
+    home.write(&format!("{copilot}/g1/events.jsonl"), "{\"ty", 100);
+    home.write(&format!("{copilot}/g1/files/a.jsonl"), "{}\n", 95);
+    home.write(&format!("{copilot}/g1/session.db"), "db", 95);
+    home.write(&format!("{copilot}/g2/events.jsonl"), "{}\n", 100);
+    home.write(&format!("{copilot}/g2/plan.md"), "plan", 89);
+    let lock = format!("{copilot}/.session-operation-locks/g1.lock");
+    home.write(&lock, "", 100);
+    home.write(&format!("{copilot}/notes.md"), "no session", 100);
 
     let (pack, report) = home.pack();
     let pack = pack.unwrap();
@@ -165,13 +176,16 @@ fn a_session_tree_is_archived_whole_once_all_of_it_is_old() {
             "codex/archived_sessions/rollout-2026-09-01T00-00-00-c5.jsonl".into(),
             "c5",
         ),
+        ("copilot/session-state/g1/events.jsonl".into(), "g1"),
+        ("copilot/session-state/g1/files/a.jsonl".into(), "g1"),
+        ("copilot/session-state/g1/session.db".into(), "g1"),
         ("pi/sessions/--work--/t_p2.jsonl".into(), "t_p2"),
         ("pi/sessions/--work--/t_p1.jsonl".into(), "p1"),
     ]
     .map(|(path, session)| (path, session.to_owned()));
     assert_eq!(home.members(&pack), expected);
-    assert_eq!((pack.sessions, pack.members), (6, 10));
-    assert_eq!(report.recent_sessions, 1);
+    assert_eq!((pack.sessions, pack.members), (7, 13));
+    assert_eq!(report.recent_sessions, 2);
     assert!(report.left.is_empty());
 
     // The compressed rollout is stored decoded, and its original path names
@@ -191,6 +205,10 @@ fn a_pack_is_sorted_by_the_month_and_the_project_of_whole_trees() {
     let home = Home::new();
     let (august, september) = (120, 95);
     let codex = |id, parent, cwd| rollout(id, parent).replace("/work", cwd);
+    let copilot = |cwd| {
+        let start = json!({"type":"session.start","data":{"context":{"cwd":cwd}}});
+        format!("{start}\n")
+    };
     // In the order of the pack.
     let files = [
         (".claude/projects/-b/s2.jsonl", "s2".into(), august),
@@ -228,6 +246,17 @@ fn a_pack_is_sorted_by_the_month_and_the_project_of_whole_trees() {
             codex("c2", Some("c1"), "/a"),
             september,
         ),
+        (
+            ".copilot/session-state/g2/events.jsonl",
+            copilot("/a"),
+            august,
+        ),
+        (
+            ".copilot/session-state/g1/events.jsonl",
+            copilot("/b"),
+            august,
+        ),
+        (".copilot/session-state/g1/plan.md", "plan".into(), august),
     ];
     for (path, data, days) in &files {
         home.write(path, data, *days);
