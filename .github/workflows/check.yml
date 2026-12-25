@@ -32,13 +32,14 @@ jobs:
           fetch-depth: 0
       # git ignores every changed line when the -I pattern can match an empty
       # string, so the pattern ends in the line's newline. It passes over
-      # comments, blank lines, and the two lines that register an adapter.
+      # comments, blank lines, the two lines that register an adapter, and one
+      # that exports it.
       # Rule: docs/formats.md `parser_version`.
       - name: Check the parser version
         run: |
           release=$(git describe --tags --abbrev=0 --match 'v*' HEAD)
           version() { git show "$1:$2" 2>/dev/null | sed -n "s/^pub const $3: i64 = \([0-9][0-9]*\);$/\1/p"; }
-          changed() { ! git diff --quiet -I$'^[[:blank:]]*(//.*|mod [a-z0-9_]+;|&[a-z0-9_]+::[A-Z0-9_]+,)?\n' "$release" HEAD -- "$@"; }
+          changed() { ! git diff --quiet -I$'^[[:blank:]]*(//.*|mod [a-z0-9_]+;|pub use [a-z0-9_]+::[A-Z0-9_]+;|&[a-z0-9_]+::[A-Z0-9_]+,)?\n' "$release" HEAD -- "$@"; }
           brush() { git show "$1:Cargo.lock" | sed -n '/^name = "brush-parser"$/{n;p;}'; }
           old_parser=$(version "$release" src/store.rs PARSER_VERSION) new_parser=$(version HEAD src/store.rs PARSER_VERSION)
           old_brush=$(brush "$release") new_brush=$(brush HEAD)

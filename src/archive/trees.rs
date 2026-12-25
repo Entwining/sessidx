@@ -3,7 +3,7 @@
 //! `archive_tree`.
 use super::{Digest, Left, Report, container::digest};
 use crate::{
-    adapters::{Adapter, CLAUDE, CODEX, Find, PI, Transcript},
+    adapters::{Adapter, CLAUDE, CODEX, COPILOT, Find, PI, Transcript},
     discovery::{Presence, Root, RootKind, presence},
     model::{SessionKind, State},
     redaction::Label,
@@ -21,7 +21,7 @@ use std::{
 use walkdir::{DirEntry, WalkDir};
 
 /// The agents whose logs are archived.
-pub const AGENTS: [&Adapter; 3] = [&CLAUDE, &CODEX, &PI];
+pub const AGENTS: [&Adapter; 4] = [&CLAUDE, &CODEX, &PI, &COPILOT];
 
 #[derive(Clone, Debug)]
 pub struct Original {
@@ -157,8 +157,12 @@ fn walk(
             }
             let file = original(root, label, entry, transcript)?;
             if session.is_some() {
-                found.insert(tree.clone(), file);
-                (found.projects.entry(tree.clone()).or_default()).insert(project);
+                found.insert(tree.clone(), file.clone());
+                let project = match project {
+                    None if transcript => Some(header(agent, &file)?.cwd.to_string()),
+                    stated => stated,
+                };
+                (found.projects.entry(tree.clone()).or_default()).extend(project);
                 return Ok(());
             }
             let state = header(agent, &file).inspect_err(|_| {
@@ -251,8 +255,8 @@ fn original(root: &Path, label: &str, entry: DirEntry, transcript: bool) -> io::
 struct Place {
     /// The main session, where the path states it.
     session: Option<String>,
-    /// Empty where the path does not state the session.
-    project: String,
+    /// Where the path states it.
+    project: Option<String>,
     transcript: bool,
 }
 
@@ -262,15 +266,24 @@ fn place(agent: &Adapter, path: &Path) -> Option<Place> {
         return None;
     };
     let transcript = source::plain_path(path).is_some() && !not_session(path);
-    if *agent != CLAUDE {
-        return transcript.then_some(Place {
-            session: None,
-            project: String::new(),
+    let mut parts = path.components().map(Component::as_os_str);
+    if *agent == COPILOT {
+        // Everything below `<session>/`, but not `.session-operation-locks/`.
+        let session = parts.next()?.to_str()?;
+        parts.next()?;
+        return (!session.starts_with('.')).then(|| Place {
+            session: Some(session.to_owned()),
+            project: None,
             transcript,
         });
     }
+    if *agent != CLAUDE {
+        return transcript.then_some(Place {
+            transcript,
+            ..Place::default()
+        });
+    }
     // `<project>/<session>.jsonl`, and everything below `<project>/<session>/`.
-    let mut parts = path.components().map(Component::as_os_str);
     let project = parts.next()?;
     let second = parts.next()?;
     let session = if is_uuid(second.as_encoded_bytes()) {
@@ -281,7 +294,7 @@ fn place(agent: &Adapter, path: &Path) -> Option<Place> {
     };
     Some(Place {
         session: Some(session.to_str()?.to_owned()),
-        project: project.to_string_lossy().into_owned(),
+        project: Some(project.to_string_lossy().into_owned()),
         transcript,
     })
 }

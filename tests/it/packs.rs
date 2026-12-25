@@ -4,7 +4,7 @@
 use crate::common::{ROOM, follow, framed, more, records, serial, sessidx, snapshot, stream, text};
 use serde_json::{Value, json};
 use sessidx::{
-    adapters::{CLAUDE, CODEX, PI, named},
+    adapters::{AGY, CLAUDE, CODEX, COPILOT, PI},
     archive,
     discovery::{Root, RootKind},
     query::{self, Filters},
@@ -24,6 +24,7 @@ use std::{
 const SESSION: &str = "00000000-0000-4000-8000-000000000001";
 const CLAUDE_LOG: &str = ".claude/projects/-work/00000000-0000-4000-8000-000000000001.jsonl";
 const PI_LOG: &str = ".pi/agent/sessions/--work--/t_p1.jsonl";
+const COPILOT_LOG: &str = ".copilot/session-state/g1/events.jsonl";
 const ROLLOUT: &str = "rollout-2026-09-01T00-00-00-c1.jsonl";
 
 /// A home with old logs of each agent whose packs hold rollouts and values
@@ -62,6 +63,7 @@ impl Home {
             (&CODEX, ".codex/sessions"),
             (&CODEX, ".codex/archived_sessions"),
             (&PI, ".pi/agent/sessions"),
+            (&COPILOT, ".copilot/session-state"),
         ]
         .map(|(agent, path)| {
             let path = dir.path().join(path);
@@ -98,6 +100,14 @@ impl Home {
                 json!({"type":"message","id":"m1","timestamp":"2026-09-01T00:00:00Z","message":{"role":"assistant","content":[
                     {"type":"thinking","thinking":"plan","thinkingSignature":"x".repeat(16 << 20)},{"type":"text","text":"longword"}]}}),
                 json!({"type":"message","id":"m2","timestamp":"2026-09-01T00:00:01Z","message":{"role":"user","content":"piword"}}),
+            ]),
+        );
+        home.write(
+            COPILOT_LOG,
+            lines(&[
+                json!({"type":"session.start","id":"g1a","timestamp":"2026-09-01T00:00:00Z","data":{"sessionId":"g1","context":{"cwd":"/work"}}}),
+                json!({"type":"assistant.message","id":"g1b","timestamp":"2026-09-01T00:00:01Z","data":{"content":"copilotword","reasoningText":"plan","reasoningOpaque":"Zm9v"}}),
+                json!({"type":"user.message","id":"g1c","timestamp":"2026-09-01T00:00:02Z","data":{"content":"thanks"}}),
             ]),
         );
         home.pack();
@@ -206,7 +216,7 @@ fn grep(store: &mut Store, pattern: &str) -> (Vec<String>, usize) {
 
 fn scan(store: &mut Store, pattern: &str) -> (Vec<String>, query::Coverage) {
     let filters = Filters {
-        agent: vec![&CLAUDE, &CODEX, &PI],
+        agent: vec![&CLAUDE, &CODEX, &PI, &COPILOT],
         ..Filters::default()
     };
     let (hits, coverage) = query::scan(
@@ -234,18 +244,18 @@ fn a_log_is_read_from_its_pack_once_its_file_is_gone() {
     assert_eq!(snapshot(&store), snapshot(&plain));
     assert!(logs(&home, &store).iter().all(|(_, packed)| !packed));
 
-    let kept = [CLAUDE_LOG, "agent-a1.jsonl", ROLLOUT];
+    let kept = [CLAUDE_LOG, "agent-a1.jsonl", ROLLOUT, COPILOT_LOG];
     let ids = |store: &Store| kept.map(|log| event_ids(store, log));
     let before = ids(&store);
     assert!(before.iter().all(|ids| !ids.is_empty()));
-    let words = "oneword|codexword|subword|piword|\"two\"";
+    let words = "oneword|codexword|copilotword|subword|piword|\"two\"";
     let found = grep(&mut store, words);
     assert_eq!(found.1, 0);
     let codex = shown(&store, "c1");
     home.delete();
     let report = home.settle(&mut store);
     // Only the record that now fits sends its log through the parser again.
-    assert_eq!((report.files_changed, report.records), (4, 2));
+    assert_eq!((report.files_changed, report.records), (5, 2));
     assert!(logs(&home, &store).iter().all(|(_, packed)| *packed));
     home.assert_fresh(&store);
     assert_eq!(ids(&store), before);
@@ -552,7 +562,7 @@ fn a_pack_that_is_gone_or_damaged_leaves_answers_incomplete_and_is_named() {
     let (hits, coverage) = records(&store.db, "c1", 0).unwrap();
     assert_eq!((hits.len(), coverage.unavailable_ranges), (3, 3));
     let (refs, searched) = scan(&mut store, "word");
-    assert_eq!((refs.len(), searched.unavailable_ranges), (0, 9));
+    assert_eq!((refs.len(), searched.unavailable_ranges), (0, 12));
     for coverage in [coverage, searched] {
         let reason = coverage.unavailable_reason.unwrap();
         assert!(
@@ -610,7 +620,7 @@ fn a_pack_that_is_gone_or_damaged_leaves_answers_incomplete_and_is_named() {
     let error = records(&store.db, &first, 0).unwrap_err();
     assert!(format!("{error:#}").contains("damaged"), "{error:#}");
     let (refs, unavailable) = grep(&mut store, "word");
-    assert_eq!((refs.len(), unavailable), (0, 9));
+    assert_eq!((refs.len(), unavailable), (0, 12));
     let mut fresh = home.store("fresh.db", true);
     let (status, reason) = trouble(&home.refresh(&mut fresh));
     assert_eq!(status, "unreadable");
@@ -860,26 +870,25 @@ fn packs_are_read_within_the_budget_and_again_by_another_parser() {
     store.db.execute_batch(wrong).unwrap();
     let report = store.refresh(&home.roots, false, spent).unwrap();
     assert!(report.stale && report.continuation.is_some());
-    assert_eq!(home.settle(&mut store).files_changed, 4);
+    assert_eq!(home.settle(&mut store).files_changed, 5);
     home.assert_fresh(&store);
     // Any parser that changes comes back to every pack.
     let settled: i64 = (store.db)
         .query_row("SELECT settled FROM packs", [], |r| r.get(0))
         .unwrap();
-    let parsers = [&CLAUDE, &CODEX, &PI].map(|agent| RootKind::Agent(agent).version());
+    let parsers = [&CLAUDE, &CODEX, &PI, &COPILOT].map(|agent| RootKind::Agent(agent).version());
     assert_eq!(settled, parsers.iter().sum::<i64>());
 }
 
 /// What goes on while the packs are not all there, for logs that are in none.
 #[test]
 fn a_log_in_no_known_pack_is_kept_only_while_a_pack_is_not_known() {
-    let copilot = named("copilot").unwrap();
     let mut home = Home::packed();
     home.roots.push(Root {
-        source: RootKind::Agent(copilot),
-        path: home.path(".copilot/session-state"),
+        source: RootKind::Agent(&AGY),
+        path: home.path(".gemini/antigravity-cli"),
     });
-    let other = ".copilot/session-state/s1/events.jsonl";
+    let other = ".gemini/antigravity-cli/brain/s1/.system_generated/logs/transcript_full.jsonl";
     let log = ".claude/projects/-work/late.jsonl";
     let kept = |store: &Store| {
         let logs = logs(&home, store).into_iter().map(|(path, _)| path);
@@ -888,7 +897,8 @@ fn a_log_in_no_known_pack_is_kept_only_while_a_pack_is_not_known() {
         left
     };
     let write = || {
-        let start = json!({"type":"session.start","id":"1","timestamp":"2026-09-01T00:00:00Z","data":{"sessionId":"s1"}});
+        let start = json!({"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>\nword\n</USER_REQUEST>"});
+        home.write(".gemini/antigravity-cli/conversations/s1.db", "");
         home.write(other, lines(&[start]));
         home.write(log, lines(&[claude("late", "")]));
     };
@@ -972,7 +982,7 @@ fn a_newer_pack(newer: [(&str, &str); 2]) {
         "{reason}"
     );
     // The logs that are still there are indexed.
-    assert_eq!(logs(&home, &store).len(), 4);
+    assert_eq!(logs(&home, &store).len(), 5);
 }
 
 /// Replaces texts of a pack's manifest by others of the same length.
@@ -1095,7 +1105,7 @@ fn the_default_archive_is_read_with_the_default_roots() {
         };
         (of("archive"), of("claude"))
     };
-    let expected = (json!(["ok", 1, 4]), json!(["ok", 0, 0]));
+    let expected = (json!(["ok", 1, 5]), json!(["ok", 0, 0]));
     assert_eq!(entry("index.db", 0), expected);
 
     fs::rename(&default, home.path("aside")).unwrap();
@@ -1103,13 +1113,10 @@ fn the_default_archive_is_read_with_the_default_roots() {
         let query = ["search", "word", "--agent", agent];
         run("index.db", &[], &query, 1).pop().unwrap()["complete"].clone()
     };
-    // OpenCode has no directory here, which is said of it alone.
-    fs::create_dir_all(home.path(".copilot/session-state")).unwrap();
-    assert_eq!(
-        (status("copilot"), status("pi")),
-        (json!(true), json!(false))
-    );
-    assert_eq!(entry("index.db", 0).0, json!(["missing", 1, 4]));
+    // No pack holds a log of Antigravity CLI.
+    fs::create_dir_all(home.path(".gemini/antigravity-cli")).unwrap();
+    assert_eq!((status("agy"), status("pi")), (json!(true), json!(false)));
+    assert_eq!(entry("index.db", 0).0, json!(["missing", 1, 5]));
     let missing = home.path("nowhere");
     let missing = ["doctor", "--archive", missing.to_str().unwrap()];
     let end = run("new.db", &[], &missing, 0).pop().unwrap();

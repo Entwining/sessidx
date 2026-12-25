@@ -27,6 +27,7 @@ pub use agy::AGY;
 pub use claude::{CLAUDE, WORDING as CLAUDE_WORDING};
 pub use codex::CODEX;
 pub(crate) use codex::{reject, rejection};
+pub use copilot::COPILOT;
 pub use opencode::OPENCODE;
 pub use pi::{PI, WORDING as PI_WORDING};
 
