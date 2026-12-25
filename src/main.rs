@@ -1087,7 +1087,7 @@ fn install_skill(home: &Path) -> Result<i32> {
         .join("share/sessidx/skills/sessidx");
     anyhow::ensure!(
         source.is_dir(),
-        "no skill is packaged at {}; skill install links the skill a package such as Homebrew's installs beside the binary, so install the skill as the README describes instead",
+        "no skill is packaged at {}; skill install links the skill a package such as Homebrew's installs beside the binary, so install it as https://github.com/Entwining/sessidx/blob/main/docs/install.md#other-ways-to-install-the-skill describes instead",
         source.display()
     );
     let dirs = [".agents/skills", ".claude/skills"].map(|dir| home.join(dir));

@@ -1,10 +1,52 @@
-# Installation
+# Install Sessidx
 
-Sessidx supports only Apple Silicon macOS. Install it with Homebrew:
+Sessidx supports only Apple Silicon macOS. These steps use Homebrew. You can also [build it from source](#build-from-source).
+
+1. Install the program:
+
+   ```sh
+   brew install entwining/tap/sessidx
+   ```
+
+2. Build the index. A long history takes several minutes. If the command is cut off, run it again and it continues from the files it finished:
+
+   ```sh
+   sessidx index
+   ```
+
+3. Link the skill, which tells Claude Code, Codex, and Pi when to use Sessidx and how to read its results. An agent needs it only once, so leave this out if yours has it as a [plugin or package](#other-ways-to-install-the-skill):
+
+   ```sh
+   sessidx skill install
+   ```
+
+4. Check that this lists your newest sessions. If its first line says `INCOMPLETE`, it also says what to do:
+
+   ```sh
+   sessidx search
+   ```
+
+Start a new agent session to load the skill.
+
+## Updates
 
 ```sh
-brew install entwining/tap/sessidx
+brew upgrade sessidx
 ```
+
+This updates the program and the linked skill together. Sessidx never updates itself.
+
+Each query first indexes new and changed logs within a two-second budget. Nothing runs in the background. After an upgrade changes how logs are parsed, queries reindex the older files within the same budget, and results stay incomplete until that is done. Run `sessidx index` to finish at once. When an upgrade changes the index's tables, its release notes say to run `sessidx index`, which takes as long as the first one. The [refresh contract](cli.md#refresh) defines coverage and recovery.
+
+## Where it looks
+
+Sessidx finds each supported agent's sessions in their [default directories](cli.md#sources-and-database), and the log of [commands you type](cli.md#typed-commands) if a shell hook writes one. If yours are elsewhere, pass `--root SOURCE=PATH` for each, because `--root` replaces every default.
+
+## Keep history searchable
+
+When an agent deletes an old session file, Sessidx drops its rows too, and the session is no longer searchable, unless [`sessidx archive pack`](cli.md#archive) copied it before. That command keeps compressed copies of logs idle for 90 days, which stay searchable and can be restored, but which the agent cannot continue. It covers Claude Code, Codex, and Pi. OpenCode keeps all its sessions in one database, so there is no file per session to archive, and archiving has not been tried on old sessions of Antigravity CLI or GitHub Copilot CLI.
+
+Claude Code deletes transcripts older than [`cleanupPeriodDays`](https://code.claude.com/docs/en/claude-directory#cleaned-up-automatically), 30 days by default. Raise it to keep a longer searchable history. To archive those sessions, set it well above 90 and run `sessidx archive pack` regularly, because a session deleted before it has been idle for 90 days never reaches the archive. Transcripts of sessions you started in Claude Desktop or Cowork, or most recently continued there, are kept at any age by default.
 
 ## Build from source
 
@@ -16,41 +58,11 @@ cargo install --locked --git https://github.com/Entwining/sessidx --root ~/.loca
 
 This installs `~/.local/bin/sessidx`; put that directory on `PATH`. From a checkout, use `--path .` instead of `--git`.
 
-## Build and update the index
+Then run `sessidx index`. A source build does not include the skill, so `sessidx skill install` fails; install it [as a plugin or package](#other-ways-to-install-the-skill). To update, run the `cargo install` command again.
 
-Build the index once:
+## Other ways to install the skill
 
-```sh
-sessidx index
-```
-
-It reads `~/.claude/projects`, `~/.codex/sessions`, `~/.codex/archived_sessions`, and `~/.pi/agent/sessions`, and, when a shell hook writes one, the log of [commands you type](cli.md#typed-commands) at `~/.local/state/zsh/commands.tsv`; pass a log elsewhere with `--root shell=PATH` and a `--root` for each session directory, because `--root` replaces every default. A long history takes several minutes. An interrupted build resumes from the files it finished.
-
-Each query first indexes new and changed logs within a two-second budget. Nothing runs in the background. Before the first build finishes, two seconds per query cannot cover a long history, so results stay incomplete.
-
-After an upgrade changes how logs are parsed, query refreshes reindex the earlier parser's files within their budget. Results stay incomplete until that work finishes. Run `sessidx index` to finish it without a budget and compact the index when needed. An upgrade that changes the index's tables says in its release notes to run `sessidx index`, which replaces the old index, takes as long as a first index, and goes on when it is run again after an interruption. The [refresh contract](cli.md#refresh) defines coverage and recovery.
-
-## Keep history searchable
-
-When an agent deletes an old session file, Sessidx drops its rows too, and the session is no longer searchable, unless [`sessidx archive pack`](cli.md#archive) copied it before. That command keeps compressed copies of logs idle for 90 days, which stay searchable and can be restored, but which the agent cannot continue.
-
-Claude Code deletes transcripts older than [`cleanupPeriodDays`](https://code.claude.com/docs/en/claude-directory#cleaned-up-automatically), 30 days by default. Raise it to keep a longer searchable history. Transcripts of sessions you started in Claude Desktop or Cowork, or most recently continued there, are kept at any age by default.
-
-## Agent skills
-
-The [`sessidx` skill](../skills/sessidx/SKILL.md) tells an agent when to reach for Sessidx and how to read its results. Choose one installation method below. Start a new session afterwards to load it.
-
-If you installed the skill another way before, remove that copy first. Otherwise the agent finds two and may keep the old one. The skill does not include the `sessidx` binary. The agent runs the one you installed above, so it must be on `PATH`.
-
-### Homebrew
-
-A Homebrew install includes the skill from the same release. Link it into the skills directories that Claude Code (`~/.claude/skills`), Codex, and Pi (`~/.agents/skills`) read:
-
-```sh
-sessidx skill install
-```
-
-The links point into Homebrew's package, so the skill changes together with the binary on every upgrade. `sessidx skill show` prints the same skill. After `brew uninstall sessidx`, remove the two links with `rm -f ~/.agents/skills/sessidx ~/.claude/skills/sessidx`.
+Use these if you built from source, or prefer your agent's own package manager. Give each agent one copy, because an agent that finds two may load the older one. The skill does not include the program, which must be on `PATH`.
 
 ### Claude Code
 
@@ -76,3 +88,12 @@ pi install git:github.com/Entwining/sessidx
 ```
 
 Update it with `pi update git:github.com/Entwining/sessidx`.
+
+## Uninstall
+
+```sh
+rm -f ~/.agents/skills/sessidx ~/.claude/skills/sessidx
+brew uninstall sessidx
+```
+
+The first command removes the links that `sessidx skill install` made. Remove a plugin or package with the agent you installed it in, and a source build with `cargo uninstall --root ~/.local sessidx`. The index stays in `~/.cache/sessidx` until you delete it, and any [archive](cli.md#archive) in `~/.local/share/sessidx`.
