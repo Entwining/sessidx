@@ -43,10 +43,10 @@ struct Cli {
     db: Option<PathBuf>,
     #[arg(long = "root", global = true, value_name = "SOURCE=PATH", value_parser = root, help = format!("Session directory of an agent ({}), or the shell log file (shell), to read instead of the defaults; repeat for each root", adapters::names()))]
     roots: Vec<Root>,
-    /// Print JSON Lines from search, grep, show, and memory, which print text; the other commands always do
+    /// Print JSON Lines instead of text (search, grep, show, memory); the other commands always print them
     #[arg(long, global = true)]
     json: bool,
-    /// Archive directory to use instead of ~/.local/share/sessidx/archive; with --root, only one that this names or that the index has read is read
+    /// Archive directory to use instead of ~/.local/share/sessidx/archive; with --root, only one that this names or that this index has read before is read
     #[arg(long, global = true, value_name = "DIR")]
     archive: Option<PathBuf>,
     #[command(subcommand)]
@@ -190,14 +190,14 @@ enum Command {
     },
     /// Read a session's conversation, a range of its lines, or whole records
     Show(Show),
-    /// Aggregate static sites, native failures, denial events, model requests' token usage, or compactions
+    /// Count shell commands, tool failures, denials, token usage, or compactions by agent, model, role, week, or session kind
     Count {
         #[arg(value_enum)]
         metric: Metric,
         /// Comma-separated grouping; with no value, one total row [default: agent,model,role,week; for usage and compactions agent,model,week]
         #[arg(long, value_enum, value_delimiter = ',', num_args = 0..=1, action = clap::ArgAction::Set)]
         by: Option<Vec<By>>,
-        /// Select shell calls whose static syntax names this program
+        /// Only shell calls that name this program, whether or not it ran
         #[arg(long, value_name = "NAME")]
         program: Option<String>,
         #[command(flatten)]
@@ -205,9 +205,9 @@ enum Command {
     },
     /// Run one read-only SELECT/WITH over the refreshed index
     Sql {
-        /// One SELECT or WITH statement over the views in src/schema.sql
+        /// One SELECT or WITH statement over the relations that `sessidx skill show sql` lists
         query: String,
-        /// Bind one session ID, reference, transcript path, or codex://threads/ link to :session_id and :transcript_id. Use WHERE transcript_id = :transcript_id to filter rows.
+        /// Bind :session_id and :transcript_id to the session of this ID, reference, transcript path, or codex://threads/ link; the statement has to filter by one of them
         #[arg(long, value_name = "ID|PATH")]
         bind_session: Option<String>,
     },
@@ -223,15 +223,15 @@ enum Command {
         #[arg(long, default_value_t = LIMIT, value_parser = limit())]
         limit: usize,
     },
-    /// Refresh the derived index, replacing one an earlier Sessidx wrote
+    /// Index new logs without a time limit, and finish what an upgrade left to do
     Index {
-        /// Rebuild the index and its schema from the raw logs
+        /// Rebuild the whole index from the logs
         #[arg(long)]
         full: bool,
     },
-    /// Report parse errors and the unknown part of each counted population
+    /// Report every source, parse errors, and the unknown part of each counted population
     Doctor,
-    /// Copy the session logs of Claude Code, Codex, Pi, and Copilot CLI that have been idle for 90 days into compressed packs, unredacted, but without the reasoning that only a vendor can read
+    /// Keep unredacted, compressed copies of old session logs (Claude Code, Codex, Pi, Copilot CLI), check them, or restore them
     Archive {
         #[command(subcommand)]
         command: ArchiveCommand,
@@ -273,7 +273,7 @@ struct Show {
 
 #[derive(Subcommand)]
 enum ArchiveCommand {
-    /// Seal the sessions idle for 90 days that the archive does not hold yet as one new pack; the originals stay
+    /// Write the sessions idle for 90 days that the archive does not hold yet as one new pack, without the reasoning that only a vendor can read; the originals stay
     Pack,
     /// Read every pack whole and compare it with its manifest
     Verify,

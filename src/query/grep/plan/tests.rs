@@ -1,6 +1,6 @@
 use super::*;
 
-/// Rule: docs/formats.md `grep_index_steps`.
+// Rules: grep_index_steps
 #[test]
 fn the_chunks_of_a_compressed_log_grow_up_to_the_largest() {
     const MIB: u64 = 1024 * 1024;
@@ -12,7 +12,8 @@ fn the_chunks_of_a_compressed_log_grow_up_to_the_largest() {
 }
 
 /// With an end too far on, a page would read the index rows of every log that
-/// lies before its frame. Rule: docs/formats.md `grep_index_steps`.
+/// lies before its frame.
+// Rules: grep_index_steps
 #[test]
 fn a_log_takes_up_its_own_bytes_of_its_pack() {
     let file = |pack, length| {

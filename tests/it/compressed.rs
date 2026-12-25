@@ -89,6 +89,7 @@ fn shown(store: &Store, target: &str) -> Vec<String> {
     hits.into_iter().map(|h| h.text).collect()
 }
 
+// Rules: codex_compressed_rollout
 #[test]
 fn a_compressed_rollout_is_indexed_shown_and_grepped_under_its_plain_path() {
     let dir = tempfile::tempdir().unwrap();
@@ -108,6 +109,7 @@ fn a_compressed_rollout_is_indexed_shown_and_grepped_under_its_plain_path() {
     assert_eq!(store.refresh(&roots, false, None).unwrap().files_changed, 0);
 }
 
+// Rules: codex_rollout_form_change
 #[test]
 fn compression_and_materialization_keep_one_file_that_equals_a_clean_rebuild() {
     let dir = tempfile::tempdir().unwrap();
@@ -141,6 +143,7 @@ fn compression_and_materialization_keep_one_file_that_equals_a_clean_rebuild() {
     );
 }
 
+// Rules: zstd_multi_frame
 #[test]
 fn every_frame_of_a_multi_frame_rollout_is_indexed() {
     let dir = tempfile::tempdir().unwrap();
@@ -154,6 +157,7 @@ fn every_frame_of_a_multi_frame_rollout_is_indexed() {
     assert_eq!(snapshot(&store), rows);
 }
 
+// Rules: invalid_zstd
 #[test]
 fn an_undecodable_rollout_is_a_parse_error_that_does_not_stop_refresh() {
     let dir = tempfile::tempdir().unwrap();
@@ -176,6 +180,7 @@ fn an_undecodable_rollout_is_a_parse_error_that_does_not_stop_refresh() {
     assert_eq!(store.refresh(&roots, false, None).unwrap().files_changed, 0);
 }
 
+// Rules: session_file_names
 #[test]
 fn only_jsonl_and_jsonl_zst_files_are_sessions() {
     let dir = tempfile::tempdir().unwrap();
@@ -194,6 +199,7 @@ fn only_jsonl_and_jsonl_zst_files_are_sessions() {
     assert!(files(&store).is_empty());
 }
 
+// Rules: decoded_ranges
 #[test]
 fn decoded_records_resume_at_an_offset_and_ranges_reread_backwards() {
     let dir = tempfile::tempdir().unwrap();
@@ -233,6 +239,7 @@ fn decoded_records_resume_at_an_offset_and_ranges_reread_backwards() {
     );
 }
 
+// Rules: rollout_form_race
 #[test]
 fn a_rollout_restored_between_two_opens_is_not_missing() {
     let dir = tempfile::tempdir().unwrap();
@@ -254,6 +261,7 @@ fn a_rollout_restored_between_two_opens_is_not_missing() {
     assert!(source.is_some_and(|s| !s.compressed));
 }
 
+// Rules: unreadable_source
 #[test]
 fn an_unreadable_plain_file_is_an_error_not_a_missing_one() {
     use std::os::unix::fs::PermissionsExt;

@@ -37,6 +37,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// Rules: opencode_header, opencode_reply, opencode_usage, opencode_error_text, opencode_synthetic
+// Rules: opencode_compaction, agy_call_identity, agy_background_end, agy_subagent_task
+// Rules: agy_checkpoint, agy_record_time, agy_session_kind, copilot_agent_prompt
+// Rules: copilot_result_outcome
 #[test]
 fn every_adapter_reads_its_own_store() {
     let stores = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stores");
@@ -344,6 +348,7 @@ fn events(store: &Store) -> Vec<String> {
 /// What an agent's store, with the synthetic records laid over it for what the
 /// store happens to lack, leaves empty in the public relations is what its
 /// adapter lists in `not_recorded`, and nothing it fills is listed.
+// Rules: not_recorded
 #[test]
 fn every_public_fact_is_filled_or_listed_never_both() {
     let stores = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stores");

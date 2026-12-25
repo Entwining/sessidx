@@ -36,7 +36,7 @@ brew upgrade sessidx
 
 This updates the program and the linked skill together. Sessidx never updates itself.
 
-Each query first indexes new and changed logs within a two-second budget. Nothing runs in the background. After an upgrade changes how logs are parsed, queries reindex the older files within the same budget, and results stay incomplete until that is done. Run `sessidx index` to finish at once. When an upgrade changes the index's tables, its release notes say to run `sessidx index`, which takes as long as the first one. The [refresh contract](cli.md#refresh) defines coverage and recovery.
+Nothing runs in the background: each query first indexes new and changed logs, with a budget of two seconds. After an upgrade that reads logs differently, results stay incomplete until the older logs are indexed again; run `sessidx index` to finish at once. When an upgrade changes the index's tables, every query says to run `sessidx index`, which then takes as long as the first time. [Refresh](cli.md#refresh) has the details.
 
 ## Where it looks
 
@@ -50,7 +50,7 @@ Claude Code deletes transcripts older than [`cleanupPeriodDays`](https://code.cl
 
 ## Build from source
 
-You need Rust at or above the `rust-version` in [Cargo.toml](../Cargo.toml). Bundled SQLite needs a C compiler, provided by the Xcode Command Line Tools. The code uses Unix file APIs.
+You need Rust at or above the `rust-version` in [Cargo.toml](../Cargo.toml). Bundled SQLite needs a C compiler, provided by the Xcode Command Line Tools.
 
 ```sh
 cargo install --locked --git https://github.com/Entwining/sessidx --root ~/.local

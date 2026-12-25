@@ -42,6 +42,7 @@ fn session(store: &Store, path: &Path) -> ((String, Option<String>, String), Vec
     (row, events)
 }
 
+// Rules: transcript_identity
 #[test]
 fn transcript_identity_comes_from_its_own_header_not_copied_history() {
     let dir = tempfile::tempdir().unwrap();
@@ -126,6 +127,7 @@ fn transcript_identity_comes_from_its_own_header_not_copied_history() {
     );
 }
 
+// Rules: session_kind
 #[test]
 fn session_kind_comes_only_from_native_evidence() {
     let dir = tempfile::tempdir().unwrap();
@@ -211,6 +213,7 @@ fn session_kind_comes_only_from_native_evidence() {
     }
 }
 
+// Rules: claude_workflow_journal
 #[test]
 fn claude_workflow_journal_is_not_a_session() {
     let dir = tempfile::tempdir().unwrap();
@@ -284,6 +287,7 @@ fn a_session_id_shared_by_transcripts_is_refused_with_their_paths() {
     }
 }
 
+// Rules: events_body_on_demand
 #[test]
 fn events_read_bodies_only_when_a_query_names_them() {
     let dir = tempfile::tempdir().unwrap();

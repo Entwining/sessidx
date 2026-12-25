@@ -1,6 +1,6 @@
 use super::{pool::Pool, read::*, *};
 
-/// Rule: docs/formats.md `grep_threads`.
+// Rules: grep_threads
 #[test]
 fn a_job_that_panics_is_answered_and_its_thread_goes_on() {
     std::thread::scope(|scope| {
@@ -18,7 +18,7 @@ fn a_job_that_panics_is_answered_and_its_thread_goes_on() {
     });
 }
 
-/// Rule: docs/formats.md `grep_threads`.
+// Rules: grep_threads
 #[test]
 fn the_job_that_comes_first_in_the_scan_is_run_first() {
     let (go, wait) = std::sync::mpsc::channel();
@@ -42,7 +42,7 @@ fn the_job_that_comes_first_in_the_scan_is_run_first() {
     });
 }
 
-/// Rule: docs/formats.md `grep_waiting`.
+// Rules: grep_waiting
 #[test]
 fn a_job_stops_at_the_first_hit_that_does_not_fit_on_the_page() {
     // Five lines match, whose texts take 26 bytes each, when what a text page
@@ -111,8 +111,8 @@ fn piece(lines: i64) -> Piece {
     }
 }
 
-/// Nothing is read behind a record that ends the command. Rule: docs/formats.md
-/// `grep_index_steps`.
+/// Nothing is read behind a record that ends the command.
+// Rules: grep_index_steps
 #[test]
 fn a_part_with_a_record_that_cannot_be_printed_is_not_whole() {
     let search = search(9, Instant::now() + Duration::from_secs(60));
@@ -169,7 +169,7 @@ fn records(part: &Part) -> usize {
     part.steps.iter().map(of).sum()
 }
 
-/// Rule: docs/formats.md `grep_progress`.
+// Rules: grep_progress
 #[test]
 fn the_first_record_of_a_page_is_read_however_late_it_is() {
     let late = search(9, Instant::now());
@@ -187,7 +187,7 @@ fn the_first_record_of_a_page_is_read_however_late_it_is() {
     assert_eq!(records(&lines(&mut turn, 4)), 0);
 }
 
-/// Rule: docs/formats.md `grep_waiting`.
+// Rules: grep_waiting
 #[test]
 fn a_job_keeps_no_more_hits_than_a_page_may_have() {
     let search = search(3, Instant::now() + Duration::from_secs(60));
@@ -198,7 +198,7 @@ fn a_job_keeps_no_more_hits_than_a_page_may_have() {
     assert_eq!(parts.map(|part| part.whole), [true, false, false]);
 }
 
-/// Rule: docs/formats.md `grep_waiting`.
+// Rules: grep_waiting
 #[test]
 fn hits_that_wait_fill_a_page_together_with_those_on_it() {
     let db = Connection::open_in_memory().unwrap();
@@ -230,7 +230,7 @@ fn hits_that_wait_fill_a_page_together_with_those_on_it() {
     );
 }
 
-/// Rule: docs/formats.md `grep_waiting`.
+// Rules: grep_waiting
 #[test]
 fn hits_that_wait_are_counted_up_to_where_reading_stands() {
     let search = search(9, Instant::now() + Duration::from_secs(60));

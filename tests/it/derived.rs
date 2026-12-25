@@ -209,6 +209,7 @@ fn newest(store: &Store) -> (i64, i64) {
     store.db.query_row("SELECT (SELECT max(id) FROM event_rows),(SELECT min(id) FROM events WHERE path LIKE '%/other/agent-x.jsonl')", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
 }
 
+// Rules: usage_snapshot, derived_facts, call_pairing, daily_counts
 #[test]
 fn derived_columns_equal_their_definitions_after_every_commit() {
     let dir = tempfile::tempdir().unwrap();
@@ -440,6 +441,7 @@ fn derived_columns_equal_their_definitions_after_every_commit() {
     assert_eq!(derived(&store), derived(&clean));
 }
 
+// Rules: derived_work
 #[test]
 fn deriving_a_new_file_reads_only_the_keys_it_touches() {
     let dir = tempfile::tempdir().unwrap();
@@ -571,6 +573,7 @@ fn deriving_a_new_file_reads_only_the_keys_it_touches() {
     assert!(work_10x < 1000, "{work_10x} progress steps at 10x stats");
 }
 
+// Rules: rollup_work
 #[test]
 fn appended_rows_enter_the_rollups_once() {
     let dir = tempfile::tempdir().unwrap();

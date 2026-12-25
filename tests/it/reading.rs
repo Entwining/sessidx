@@ -66,7 +66,7 @@ fn talk() -> (tempfile::TempDir, Store, Vec<Root>) {
     indexed_files(&CLAUDE, &[("talk", &log)])
 }
 
-/// Rule: docs/formats.md `show_views`.
+// Rules: text_output, show_views
 #[test]
 fn show_prints_a_conversation_a_range_and_a_record() {
     let guard = serial();
@@ -177,7 +177,7 @@ its last line is :8; if line :N below is cut, show talk:N prints it whole
     );
 }
 
-/// Rule: docs/formats.md `record_reading`.
+// Rules: record_reading
 #[test]
 fn an_output_whose_log_is_gone_shows_its_indexed_part_and_says_so() {
     let guard = serial();
@@ -240,7 +240,7 @@ fn pages(guard: &MutexGuard<()>, store: &Store, roots: &[Root], args: &[&str]) -
     }
 }
 
-/// Rule: docs/formats.md `show_page_room`.
+// Rules: show_page_room
 #[test]
 fn a_page_that_holds_everything_gives_its_room_to_the_cut_texts() {
     let guard = serial();
@@ -323,8 +323,8 @@ fn items(pages: &[String]) -> Vec<String> {
 }
 
 /// Every page of whatever a caller reads names the command for the next, and
-/// the pages together hold each part once. Rule: docs/formats.md
-/// `next_command`.
+/// the pages together hold each part once.
+// Rules: next_command
 #[test]
 fn following_the_commands_of_a_status_reads_everything_once() {
     let guard = serial();
@@ -413,7 +413,7 @@ fn following_the_commands_of_a_status_reads_everything_once() {
 }
 
 /// A view that has no room for a whole record says so and goes on after it.
-/// Rule: docs/formats.md `display_page`.
+// Rules: display_page
 #[test]
 fn a_neighbor_longer_than_a_page_is_cut_and_the_next_page_goes_on() {
     let guard = serial();
@@ -448,7 +448,7 @@ fn a_neighbor_longer_than_a_page_is_cut_and_the_next_page_goes_on() {
     }
 }
 
-/// Rule: docs/formats.md `record_reading`.
+// Rules: record_reading
 #[test]
 fn an_output_is_whole_wherever_a_page_shows_it() {
     let guard = serial();
@@ -507,7 +507,7 @@ fn an_output_is_whole_wherever_a_page_shows_it() {
     );
 }
 
-/// Rule: docs/formats.md `show_cursor`.
+// Rules: show_cursor
 #[test]
 fn the_parts_of_a_text_page_join_to_the_record() {
     let guard = serial();
@@ -619,7 +619,7 @@ fn both_forms_give_the_same_way_on_and_the_same_causes() {
     assert!(end["next_command"].is_string());
 }
 
-/// Rule: docs/formats.md `show_targets`.
+// Rules: show_targets
 #[test]
 fn targets_without_a_message_fill_a_page_like_any_other() {
     let guard = serial();
@@ -658,7 +658,7 @@ fn targets_without_a_message_fill_a_page_like_any_other() {
     }
 }
 
-/// Rule: docs/formats.md `show_targets`.
+// Rules: show_targets
 #[test]
 fn a_target_that_cannot_be_opened_has_its_error_in_its_place() {
     let guard = serial();
@@ -724,7 +724,8 @@ fn a_target_that_cannot_be_opened_has_its_error_in_its_place() {
 }
 
 /// A call whose input is one text, such as a patch, shows its lines, and its
-/// result the exit code. Rule: docs/formats.md `record_reading`.
+/// result the exit code.
+// Rules: record_reading
 #[test]
 fn a_call_whose_input_is_a_text_shows_its_lines() {
     let guard = serial();
@@ -747,7 +748,7 @@ fn a_call_whose_input_is_a_text_shows_its_lines() {
 }
 
 /// A time leaves out its day only where the header above it gives that one.
-/// Rule: docs/formats.md `show_targets`.
+// Rules: show_targets
 #[test]
 fn a_time_leaves_out_the_day_of_the_header_above_it() {
     let guard = serial();
@@ -830,7 +831,7 @@ fn show_refuses_an_option_that_its_target_has_no_use_for() {
 }
 
 /// What is printed opens, whether one log or several have the session's ID.
-/// Rule: docs/formats.md `reference`.
+// Rules: reference
 #[test]
 fn a_printed_reference_opens_the_record_it_stands_for() {
     let guard = serial();
@@ -880,7 +881,8 @@ fn a_printed_reference_opens_the_record_it_stands_for() {
 }
 
 /// What withholds a part of the answer is named with what to do about it, and
-/// what does not is a note. Rule: docs/formats.md `page_status`.
+/// what does not is a note.
+// Rules: page_status
 #[test]
 fn a_status_says_what_the_answer_may_lack_and_what_to_do() {
     let guard = serial();
@@ -928,7 +930,7 @@ fn a_status_says_what_the_answer_may_lack_and_what_to_do() {
     );
 }
 
-/// Rule: docs/formats.md `error_output`.
+// Rules: error_output
 #[test]
 fn an_error_has_the_form_of_the_results_it_replaces() {
     let guard = serial();
@@ -967,7 +969,7 @@ fn an_error_has_the_form_of_the_results_it_replaces() {
     }
 }
 
-/// Rule: docs/formats.md `bare_rows`.
+// Rules: bare_rows
 #[test]
 fn a_row_is_the_object_that_the_statement_selects() {
     let guard = serial();
@@ -993,7 +995,7 @@ fn a_row_is_the_object_that_the_statement_selects() {
     );
 }
 
-/// Rule: docs/formats.md `next_command`.
+// Rules: next_command
 #[test]
 fn a_status_repeats_the_words_of_a_command_exactly() {
     let guard = serial();

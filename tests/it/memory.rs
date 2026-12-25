@@ -94,6 +94,7 @@ fn home() -> tempfile::TempDir {
     home
 }
 
+// Rules: memory_sources
 #[test]
 fn memory_reads_current_stores_by_kind_and_falls_back_to_v1() {
     let home = home();
@@ -284,6 +285,7 @@ fn memory_reads_current_stores_by_kind_and_falls_back_to_v1() {
     assert_eq!(end(&none)["stores"][1]["files"], 0);
 }
 
+// Rules: memory_sections
 #[test]
 fn memory_terms_match_redacted_words_within_one_section() {
     let home = tempfile::tempdir().unwrap();
@@ -322,6 +324,7 @@ fn memory_terms_match_redacted_words_within_one_section() {
     assert_eq!(headings, ["# Access", "# Denials"]);
 }
 
+// Rules: memory_page
 #[test]
 fn memory_pages_end_by_limit_or_size_and_cut_long_sections() {
     let home = tempfile::tempdir().unwrap();

@@ -711,6 +711,7 @@ fn join_views_swap_however_a_statement_spells_them() {
     }
 }
 
+// Rules: sql_join_views
 #[test]
 fn sql_runs_and_explains_the_swapped_views() {
     let (_dir, mut store) = store(0);

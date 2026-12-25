@@ -8,6 +8,7 @@ use sessidx::{
 };
 use std::fs;
 
+// Rules: claude_compaction, native_history_dedup
 #[test]
 fn native_message_fragments_empty_replies_summary_and_history_dedup() {
     let (_dir, mut store, roots) = indexed(&CLAUDE, include_str!("../fixtures/structure.jsonl"));
@@ -82,6 +83,7 @@ fn full_text_rows_hold_each_record_text() {
     }
 }
 
+// Rules: claude_fragment_id
 #[test]
 fn canonical_rows_keep_every_text_of_a_reply_and_drop_copies() {
     let fragments = include_str!("../fixtures/fragments.jsonl");
@@ -120,6 +122,7 @@ fn canonical_rows_keep_every_text_of_a_reply_and_drop_copies() {
     );
 }
 
+// Rules: pi_message_model, pi_message
 #[test]
 fn pi_empty_response_and_explicit_message_model_override() {
     let records = [
@@ -158,6 +161,7 @@ fn pi_empty_response_and_explicit_message_model_override() {
     assert_eq!((errors, requests), (1, 2));
 }
 
+// Rules: claude_classifier
 #[test]
 fn attribution_native_denials_children_and_retry_negative_control() {
     let fixtures: serde_json::Value =
@@ -212,6 +216,7 @@ fn attribution_native_denials_children_and_retry_negative_control() {
     }
 }
 
+// Rules: first_record_time, native_origin_order
 #[test]
 fn native_copy_ownership_uses_origin_time_before_filename() {
     let (_dir, mut store, roots) = indexed_files(
@@ -236,6 +241,7 @@ fn native_copy_ownership_uses_origin_time_before_filename() {
     );
 }
 
+// Rules: claude_model, codex_model, pi_model
 #[test]
 fn inherited_models_change_retrospective_group_counts() {
     for (agent, content, model, kind, role) in [
@@ -281,6 +287,7 @@ fn inherited_models_change_retrospective_group_counts() {
     }
 }
 
+// Rules: native_call_identity
 #[test]
 fn a_copied_codex_call_counts_once_and_distinct_pi_calls_sharing_a_short_id_do_not_merge() {
     let call = r#"{"timestamp":"2026-10-01T00:00:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_copied","arguments":"{\"cmd\":\"ls\"}"}}"#;
@@ -351,6 +358,7 @@ fn a_copied_codex_call_counts_once_and_distinct_pi_calls_sharing_a_short_id_do_n
     assert_eq!(outcomes, [Some(0), Some(1)]);
 }
 
+// Rules: codex_review_quote
 #[test]
 fn a_codex_review_thread_stores_no_quoted_conversation() {
     let fixture: Value =
@@ -453,6 +461,7 @@ fn claude_user(content: Value, fields: Value) -> Value {
     record
 }
 
+// Rules: claude_synthetic
 #[test]
 fn claude_text_is_synthetic_only_where_the_record_shows_it() {
     let text = |text: &str| json!([{"type": "text", "text": text}]);
@@ -568,6 +577,7 @@ fn claude_text_is_synthetic_only_where_the_record_shows_it() {
 }
 
 /// Only a subagent's first user-role message can be the task it was given.
+// Rules: claude_task_prompt
 #[test]
 fn claude_task_of_a_subagent_is_not_synthetic() {
     for (task, later) in [
@@ -600,6 +610,7 @@ fn authors(items: &[Item]) -> Vec<&'static str> {
         .collect()
 }
 
+// Rules: claude_agent_message
 #[test]
 fn claude_text_of_another_agent_is_a_communication() {
     let peer = json!({"origin": {"kind": "peer"}, "promptSource": "system", "isMeta": true});
@@ -653,6 +664,7 @@ fn codex_user(texts: &[&str], kinds: Value) -> Value {
         "internal_chat_message_metadata_passthrough": {"content_item_kinds": kinds}}})
 }
 
+// Rules: codex_synthetic
 #[test]
 fn codex_text_is_synthetic_by_its_kinds_else_by_every_item() {
     let wrapped = "<environment_context>invented</environment_context>";
@@ -706,6 +718,7 @@ fn codex_text_is_synthetic_by_its_kinds_else_by_every_item() {
 
 /// Codex's own program writes what its reviewer is asked, whatever the kinds
 /// say, and also where the quoted text is not stored.
+// Rules: codex_review_synthetic
 #[test]
 fn codex_review_thread_requests_are_synthetic() {
     let mut reader = transcript(&CODEX);

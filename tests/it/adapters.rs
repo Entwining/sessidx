@@ -68,6 +68,7 @@ fn claude_blocks_flags_and_synthetic_model() {
     assert!(outputs_kept(&items));
 }
 
+// Rules: json_arguments, codex_agent_message, codex_tool_search, shell_array
 #[test]
 fn codex_context_arguments_and_telemetry() {
     let (s, items) = items(&CODEX, include_str!("../fixtures/codex.jsonl"));
@@ -98,6 +99,7 @@ fn codex_context_arguments_and_telemetry() {
     );
 }
 
+// Rules: pi_call, pi_system, pi_flag
 #[test]
 fn pi_model_tool_call_and_camel_case_flag() {
     let (s, items) = items(&PI, include_str!("../fixtures/pi.jsonl"));
@@ -117,6 +119,7 @@ fn pi_model_tool_call_and_camel_case_flag() {
     ));
 }
 
+// Rules: unread_records
 #[test]
 fn records_no_rule_reads_have_a_row_and_no_event() {
     // A record type an agent added, Codex telemetry, and a command the user ran in Pi.
@@ -196,6 +199,7 @@ fn an_event_keeps_what_its_own_record_states() {
     }
 }
 
+// Rules: claude_message, textless_record, server_call_kind, server_result_kind
 #[test]
 fn content_blocks_become_their_items() {
     let assistant = |block: serde_json::Value| serde_json::json!({"type":"assistant","message":{"role":"assistant","content":[block]}});
@@ -303,6 +307,7 @@ fn content_blocks_become_their_items() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+// Rules: opaque_payload, fallback_payload
 #[test]
 fn opaque_blocks_are_not_materialized_and_normalized_counts_are_preserved() {
     let raw = include_bytes!("../fixtures/opaque.jsonl");
@@ -388,6 +393,7 @@ fn opaque_blocks_are_not_materialized_and_normalized_counts_are_preserved() {
     );
 }
 
+// Rules: codex_parent
 #[test]
 fn codex_parent_fields_follow_their_precedence() {
     let spawn =
@@ -453,6 +459,7 @@ fn no_source_outside_the_adapters_spells_an_agent_name() {
     }
 }
 
+// Rules: shell_tools
 #[test]
 fn a_shell_tool_and_its_command_field_are_each_agents_own() {
     use serde_json::json;

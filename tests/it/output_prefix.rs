@@ -15,6 +15,7 @@ fn prefix_of(items: &[Item]) -> (Option<Redacted>, bool) {
     output_prefix(output)
 }
 
+// Rules: tool_output_prefix
 #[test]
 fn tool_output_prefix_is_bounded_and_raw_tail_remains_reachable() {
     let fixture: serde_json::Value =
@@ -83,6 +84,7 @@ fn tool_output_prefix_is_bounded_and_raw_tail_remains_reachable() {
     assert!(!truncated);
 }
 
+// Rules: attachment_output, diagnostic_source
 #[test]
 fn diagnostic_attachments_are_tool_outputs_without_creating_results() {
     let fixture: serde_json::Value =
@@ -119,6 +121,7 @@ fn diagnostic_attachments_are_tool_outputs_without_creating_results() {
     );
 }
 
+// Rules: prefix_run_boundary
 #[test]
 fn a_value_cut_by_the_prefix_limit_leaves_no_fragment() {
     let fixture: serde_json::Value =
@@ -162,6 +165,7 @@ fn a_value_cut_by_the_prefix_limit_leaves_no_fragment() {
     }
 }
 
+// Rules: withheld_prefix
 #[test]
 fn a_fully_withheld_prefix_is_still_truncated() {
     let (_dir, store, _) = indexed(&CLAUDE, &crate::common::withheld_output());

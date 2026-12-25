@@ -26,7 +26,7 @@ fn ids(sessions: &[Session]) -> Vec<&str> {
         .collect()
 }
 
-/// Rule: docs/formats.md `search_across`.
+// Rules: search_across
 #[test]
 fn a_session_that_holds_the_terms_across_messages_follows_those_that_hold_them_in_one() {
     let filler = "unrelated words that only make this text longer ".repeat(20);
@@ -207,7 +207,7 @@ fn a_search_that_runs_out_of_time_keeps_what_it_found() {
     assert_eq!(ids(&slow.sessions), ["both"]);
 }
 
-/// Rule: docs/formats.md `session_topic`.
+// Rules: session_topic
 #[test]
 fn a_session_says_what_the_person_asked_first() {
     let injected = json!({"type":"user","uuid":"i","sessionId":"asked","isMeta":true,"timestamp":"2026-10-01T08:00:00Z",
@@ -259,7 +259,7 @@ fn a_session_says_what_the_person_asked_first() {
     assert_eq!(head.messages, 2);
 }
 
-/// Rule: docs/formats.md `search_message_ending`.
+// Rules: search_message_ending
 #[test]
 fn a_cut_message_of_the_user_shows_how_it_ends() {
     let guard = serial();
@@ -315,7 +315,7 @@ fn a_cut_message_of_the_user_shows_how_it_ends() {
     assert!(!page.contains("\n  ends: "), "{page}");
 }
 
-/// Rule: docs/formats.md `search_injected_text`.
+// Rules: search_injected_text
 #[test]
 fn injected_text_is_read_by_grep_and_sql_and_not_by_search() {
     let guard = serial();
@@ -358,7 +358,7 @@ fn injected_text_is_read_by_grep_and_sql_and_not_by_search() {
     );
 }
 
-/// Rule: docs/formats.md `search_filtered_out`.
+// Rules: search_output_scope, search_filtered_out
 #[test]
 fn a_search_that_finds_nothing_names_the_commands_that_find_more() {
     let guard = serial();
@@ -423,7 +423,7 @@ fn a_search_that_finds_nothing_names_the_commands_that_find_more() {
     );
 }
 
-/// Rule: docs/formats.md `session_listing`.
+// Rules: session_listing
 #[test]
 fn a_search_without_terms_lists_the_newest_sessions() {
     let guard = serial();
@@ -543,7 +543,7 @@ fn finding_sessions_does_not_read_their_records() {
     }
 }
 
-/// Rule: docs/formats.md `search_grammar`.
+// Rules: search_grammar
 #[test]
 fn a_query_is_read_with_its_parentheses() {
     let read = |query: &str| {
@@ -619,7 +619,8 @@ fn a_query_is_read_with_its_parentheses() {
 }
 
 /// Text pasted from an error or from code holds parentheses beside words that
-/// are operators elsewhere. Rule: docs/formats.md `search_grammar`.
+/// are operators elsewhere.
+// Rules: search_grammar
 #[test]
 fn pasted_text_with_parentheses_is_found() {
     let pasted = "sqlite failed (NOT NULL constraint failed) (AND) (OR) (foo)(bar)";
@@ -649,7 +650,7 @@ fn pasted_text_with_parentheses_is_found() {
     }
 }
 
-/// Rule: docs/formats.md `search_grammar`.
+// Rules: search_grammar
 #[test]
 fn a_search_gives_the_other_reading_of_a_shared_word() {
     let (_dir, store, roots) = indexed_files(
@@ -689,7 +690,7 @@ fn a_search_gives_the_other_reading_of_a_shared_word() {
     assert!(framed(&page).1[0].starts_with(other), "{page}");
 }
 
-/// Rule: docs/formats.md `search_page_room`.
+// Rules: search_page_room
 #[test]
 fn a_page_shows_every_session_before_a_second_excerpt_of_one() {
     let filler = "unrelated words of a long text ".repeat(10);
@@ -759,7 +760,8 @@ fn a_page_shows_every_session_before_a_second_excerpt_of_one() {
 }
 
 /// Whether sessions across texts were looked for does not follow from what
-/// ended the page. Rule: docs/formats.md `search_across`.
+/// ended the page.
+// Rules: search_across
 #[test]
 fn a_full_page_says_that_sessions_across_messages_were_not_looked_for() {
     let filler = "unrelated words of a long text ".repeat(20);
@@ -803,7 +805,8 @@ fn a_full_page_says_that_sessions_across_messages_were_not_looked_for() {
 }
 
 /// Sessions past the limit do not fill the page, whichever way they hold the
-/// terms. Rule: docs/formats.md `search_matched_sessions`.
+/// terms.
+// Rules: search_matched_sessions
 #[test]
 fn a_limit_that_ends_a_page_is_what_its_status_raises() {
     let filler = "unrelated words of a long text ".repeat(20);
@@ -831,7 +834,7 @@ fn a_limit_that_ends_a_page_is_what_its_status_raises() {
     );
 }
 
-/// Rule: docs/formats.md `session_listing`.
+// Rules: session_listing
 #[test]
 fn a_session_without_a_message_is_listed_unless_a_role_is_asked_for() {
     let guard = serial();
@@ -867,7 +870,7 @@ fn a_session_without_a_message_is_listed_unless_a_role_is_asked_for() {
     }
 }
 
-/// Rule: docs/formats.md `search_excerpt`.
+// Rules: search_excerpt
 #[test]
 fn an_excerpt_shows_the_alternative_that_the_text_holds() {
     let filler = "unrelated words of a long text ".repeat(40);
@@ -920,7 +923,7 @@ fn an_excerpt_shows_the_alternative_that_the_text_holds() {
     }
 }
 
-/// Rule: docs/formats.md `search_across`.
+// Rules: search_across
 #[test]
 fn a_session_found_across_messages_shows_the_best_text_of_each_term() {
     let filler = "unrelated words of a long text ".repeat(40);

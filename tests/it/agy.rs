@@ -58,6 +58,7 @@ fn calls_and_results(records: &[Value]) -> (Vec<[u8; 16]>, Vec<[u8; 16]>) {
     (calls, results)
 }
 
+// Rules: agy_rewind_round
 #[test]
 fn agy_results_find_their_calls_out_of_order_and_after_a_rewind() {
     let run = json!({"name": "run_command", "args": {"CommandLine": "true"}});
@@ -77,6 +78,7 @@ fn agy_results_find_their_calls_out_of_order_and_after_a_rewind() {
     assert_eq!(BTreeSet::from_iter(&calls).len(), 4);
 }
 
+// Rules: agy_outcome
 #[test]
 fn agy_outcomes_and_denials_come_from_the_step_itself() {
     let read: Vec<(Option<bool>, usize)> = items(&[
@@ -110,6 +112,7 @@ fn agy_outcomes_and_denials_come_from_the_step_itself() {
     );
 }
 
+// Rules: agy_denial
 #[test]
 fn agy_tells_a_hook_and_a_rule_from_a_refusal_by_the_fixed_words() {
     let channels: Vec<Vec<String>> = items(
@@ -148,6 +151,7 @@ fn agy_tells_a_hook_and_a_rule_from_a_refusal_by_the_fixed_words() {
     );
 }
 
+// Rules: agy_user_request
 #[test]
 fn agy_takes_the_programs_notice_off_a_cut_prompt_and_marks_it() {
     let words = "long\n<truncated 9 bytes>\n\nNOTE: cut.";
@@ -169,6 +173,7 @@ fn agy_takes_the_programs_notice_off_a_cut_prompt_and_marks_it() {
     }
 }
 
+// Rules: agy_request_error
 #[test]
 fn agy_keeps_a_failed_requests_words_and_takes_only_an_http_status() {
     let error = "API error (attempt 2): dial: connection refused";
@@ -267,6 +272,7 @@ fn set_mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
+// Rules: agy_conversation
 #[test]
 fn agy_keeps_what_it_indexed_while_its_conversations_cannot_be_listed() {
     let dir = tempfile::tempdir().unwrap();
@@ -333,8 +339,8 @@ fn agy_reads_a_root_that_is_a_symbolic_link() {
 }
 
 /// The report of a background command names its session, by which the record
-/// read again is told from other messages. Rule: docs/formats.md
-/// `record_reading`.
+/// read again is told from other messages.
+// Rules: record_reading
 #[test]
 fn agy_shows_the_whole_output_of_a_finished_task() {
     let dir = tempfile::tempdir().unwrap();
@@ -364,6 +370,7 @@ fn agy_shows_the_whole_output_of_a_finished_task() {
     assert!(text.ends_with(&output), "{text}");
 }
 
+// Rules: agy_no_log
 #[test]
 fn agy_says_that_its_newest_conversations_have_no_log() {
     let dir = tempfile::tempdir().unwrap();
@@ -424,6 +431,7 @@ fn directories(store: &Store) -> Vec<(String, Option<String>)> {
     rows.map(Result::unwrap).collect()
 }
 
+// Rules: agy_directory
 #[test]
 fn agy_takes_each_directory_from_its_summary_database() {
     let dir = tempfile::tempdir().unwrap();
@@ -485,6 +493,7 @@ fn agy_takes_each_directory_from_its_summary_database() {
     assert_eq!(third.unwrap().1.as_deref(), Some("/w/three"));
 }
 
+// Rules: directory_from_log
 #[test]
 fn a_log_that_no_longer_states_a_directory_loses_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -508,6 +517,7 @@ fn a_log_that_no_longer_states_a_directory_loses_it() {
     assert_eq!(read(&without), None);
 }
 
+// Rules: agy_directory_refused
 #[test]
 fn agy_leaves_the_directory_unknown_when_its_database_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -527,6 +537,7 @@ fn agy_leaves_the_directory_unknown_when_its_database_is_refused() {
     assert_eq!(directories(&store), [("one".to_owned(), None)]);
 }
 
+// Rules: agy_clone_leftover
 #[test]
 fn agy_sweeps_a_leftover_clone_even_without_a_summary_database() {
     let dir = tempfile::tempdir().unwrap();
@@ -540,6 +551,7 @@ fn agy_sweeps_a_leftover_clone_even_without_a_summary_database() {
     assert!(!orphan.exists());
 }
 
+// Rules: agy_directory_retry
 #[test]
 fn agy_finds_a_late_directory_without_copying_unchanged_summaries() {
     use crate::common::{serial, sessidx, stream};

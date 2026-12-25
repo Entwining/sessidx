@@ -43,6 +43,7 @@ fn claude() -> (tempfile::TempDir, Store, Vec<sessidx::discovery::Root>) {
     )
 }
 
+// Rules: claude_request_usage, claude_usage_passes, request_route
 #[test]
 fn claude_requests_take_their_final_record_and_list_passes() {
     let (_dir, store, _) = claude();
@@ -90,6 +91,7 @@ fn claude_requests_take_their_final_record_and_list_passes() {
     );
 }
 
+// Rules: usage_columns, codex_usage_record, codex_token_count_request
 #[test]
 fn codex_requests_come_from_records_or_moved_totals() {
     let (_dir, store, _) = indexed_files(
@@ -148,6 +150,7 @@ fn codex_requests_come_from_records_or_moved_totals() {
     );
 }
 
+// Rules: pi_request_usage
 #[test]
 fn pi_entries_are_requests_and_cache_warm_is_not() {
     let (_dir, store, _) = indexed_files(
@@ -171,6 +174,7 @@ fn pi_entries_are_requests_and_cache_warm_is_not() {
     );
 }
 
+// Rules: codex_compaction_request, compaction_records
 #[test]
 fn compactions_count_once_with_their_trigger_and_sizes() {
     let claude = include_str!("../fixtures/usage-claude.jsonl");
@@ -243,6 +247,7 @@ fn compactions_count_once_with_their_trigger_and_sizes() {
     );
 }
 
+// Rules: count_usage
 #[test]
 fn usage_counts_equal_the_public_views() {
     let dir = tempfile::tempdir().unwrap();
@@ -350,6 +355,7 @@ fn usage_counts_equal_the_public_views() {
     );
 }
 
+// Rules: usage_count_work
 #[test]
 fn usage_count_work_follows_its_records() {
     let (_dir, mut store, _) = indexed_files(
@@ -413,6 +419,7 @@ fn usage_count_work_follows_its_records() {
     assert!(whole < 200_000, "{whole} progress steps");
 }
 
+// Rules: request_errors, pi_error_text
 #[test]
 fn request_errors_are_the_records_that_state_a_failure() {
     let claude = include_str!("../fixtures/usage-claude.jsonl");

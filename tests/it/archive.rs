@@ -10,7 +10,7 @@ use std::{
 };
 
 /// The way out that needs no Sessidx: any `zstd` and any `tar`.
-/// Rule: docs/formats.md `archive_pack`.
+// Rules: archive_pack, archive_status
 #[test]
 fn a_pack_is_private_reported_and_restored_by_plain_zstd_and_tar() {
     const SESSION: &str = "00000000-0000-4000-8000-000000000001";

@@ -101,6 +101,7 @@ fn a_home_that_uses_some_agents_names_no_source() {
     }
 }
 
+// Rules: source_given
 #[test]
 fn a_path_given_with_root_that_is_not_there_is_missing() {
     let home = Home::new();
@@ -135,6 +136,7 @@ fn a_root_that_held_sessions_and_is_gone_is_missing() {
     );
 }
 
+// Rules: source_agent_absent
 #[test]
 fn an_agent_asked_for_that_has_no_history_here_is_missing() {
     let home = Home::new();
@@ -161,6 +163,7 @@ fn an_unused_archive_of_an_agent_asked_for_is_no_trouble() {
     }
 }
 
+// Rules: source_agent_scope
 #[test]
 fn only_the_sources_of_the_agents_asked_for_leave_an_answer_incomplete() {
     let home = Home::new();
@@ -180,6 +183,7 @@ fn only_the_sources_of_the_agents_asked_for_leave_an_answer_incomplete() {
     }
 }
 
+// Rules: source_unreadable
 #[test]
 fn what_cannot_be_read_is_named_and_keeps_its_rows() {
     let home = Home::new();
@@ -225,6 +229,7 @@ fn what_cannot_be_read_is_named_and_keeps_its_rows() {
     }
 }
 
+// Rules: source_shell
 #[test]
 fn the_shell_log_is_named_only_to_a_statement_that_reads_it() {
     let home = Home::new();
@@ -248,6 +253,7 @@ fn the_shell_log_is_named_only_to_a_statement_that_reads_it() {
     }
 }
 
+// Rules: source_doctor
 #[test]
 fn doctor_lists_every_source_well_or_not() {
     let home = Home::new();
@@ -307,6 +313,7 @@ fn doctor_lists_every_source_well_or_not() {
     assert_eq!(named(records.last().unwrap()), []);
 }
 
+// Rules: agent_name
 #[test]
 fn an_agent_sessidx_does_not_read_is_refused_by_name() {
     let home = Home::new();
@@ -425,6 +432,7 @@ fn changed(home: &Home) -> Option<String> {
     })
 }
 
+// Rules: source_changed
 #[test]
 fn five_newest_sessions_that_lack_what_an_agent_leaves_are_a_changed_form() {
     for (lacks, sign) in [
@@ -508,6 +516,7 @@ fn a_changed_form_is_named_by_index_and_doctor() {
     );
 }
 
+// Rules: source_root_left_out
 #[test]
 fn an_agent_that_the_roots_given_leave_out_is_refused_before_anything_is_read() {
     let home = Home::new();

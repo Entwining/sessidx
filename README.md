@@ -31,9 +31,9 @@ The first index takes a few minutes. After that, each search looks for new sessi
 
 ## Find the conversation
 
-Your agent could grep the logs, but then it has to read what grep finds. On our M4 Mac mini, with 14 GB of logs, the word `redis` is in 1,906 files, and grep misses the ones Codex has compressed.
+Your agent could grep the logs, but then it has to read what grep finds. In December 2026, on our M4 Mac mini with 14 GB of logs, the word `redis` was in 1,906 files, and grep misses the ones Codex has compressed.
 
-Sessidx searches the same Mac in under half a second, using a 3.1 GB index. The best matches come first. Each shows how the session began and up to three excerpts with their line numbers, so your agent can open the conversation there and read how the decision was made.
+Sessidx searched the same Mac in under half a second, using a 3.1 GB index. The best matches come first. Each shows how the session began and up to three excerpts with their line numbers, so your agent can open the conversation there and read how the decision was made.
 
 <details>
 <summary>What your agent sees</summary>

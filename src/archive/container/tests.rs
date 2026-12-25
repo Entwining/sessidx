@@ -46,7 +46,7 @@ fn reader(path: &Path) -> Reader {
     table(path).unwrap().reader(File::open(path).unwrap())
 }
 
-/// Rule: docs/formats.md `archive_member`.
+// Rules: archive_member
 #[test]
 fn a_member_across_a_frame_boundary_is_read_from_its_frames_alone() {
     let dir = tempfile::tempdir().unwrap();
@@ -106,10 +106,9 @@ fn a_member_across_a_frame_boundary_is_read_from_its_frames_alone() {
     assert_eq!(read(d).unwrap(), b"last");
 }
 
-/// Rule: docs/formats.md `archive_offset`.
-///
-/// 65 frames of 64 MiB of zeros take a few KiB on disk, since each is the
-/// same compressed bytes.
+/// 65 frames of 64 MiB of zeros take a few KiB on disk, since each is the same
+/// compressed bytes.
+// Rules: archive_offset
 #[test]
 fn an_offset_above_4_gib_is_written_and_read() {
     const ZEROS: usize = 64 << 20;
@@ -249,7 +248,7 @@ fn a_failure_ends_the_run_and_its_threads() {
     assert_eq!(Arc::strong_count(&running), 1);
 }
 
-/// Rule: docs/formats.md `packed_log`.
+// Rules: packed_log
 #[test]
 fn a_range_is_read_from_the_frame_table_alone() {
     let dir = tempfile::tempdir().unwrap();
@@ -275,7 +274,7 @@ fn a_range_is_read_from_the_frame_table_alone() {
     assert_eq!(data, long[4000..13_000]);
 }
 
-/// Rule: docs/formats.md `packed_log`.
+// Rules: packed_log
 #[test]
 fn a_frame_too_large_to_hold_is_refused_before_it_is_decoded() {
     let dir = tempfile::tempdir().unwrap();

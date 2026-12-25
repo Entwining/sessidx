@@ -58,7 +58,7 @@ pub struct Filters {
     /// Only events before this time, written as for --since
     #[arg(long, value_name = "TIME", value_parser = date)]
     pub until: Option<Timestamp>,
-    /// Only sessions whose working directory is DIR or below it
+    /// Only sessions that started in DIR or below it
     #[arg(long, value_name = "DIR")]
     pub cwd: Option<String>,
     /// Only this session, by its whole ID, transcript path, codex://threads/ID link, or a reference

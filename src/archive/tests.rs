@@ -99,7 +99,7 @@ fn rollout(id: &str, parent: Option<&str>) -> String {
     )
 }
 
-/// Rule: docs/formats.md `archive_tree`.
+// Rules: archive_tree
 #[test]
 fn a_session_tree_is_archived_whole_once_all_of_it_is_old() {
     let home = Home::new();
@@ -198,8 +198,8 @@ fn a_session_tree_is_archived_whole_once_all_of_it_is_old() {
     assert!(!to.join(PI.name).exists());
 }
 
-/// So that a search narrowed by either decodes few frames. Rule:
-/// docs/formats.md `archive_order`.
+/// So that a search narrowed by either decodes few frames.
+// Rules: archive_order
 #[test]
 fn a_pack_is_sorted_by_the_month_and_the_project_of_whole_trees() {
     let home = Home::new();
@@ -266,7 +266,7 @@ fn a_pack_is_sorted_by_the_month_and_the_project_of_whole_trees() {
     assert_eq!(Vec::from_iter(paths), files.map(|(path, ..)| path));
 }
 
-/// Rule: docs/formats.md `archive_increment`.
+// Rules: archive_increment
 #[test]
 fn a_run_takes_only_files_whose_bytes_the_archive_lacks() {
     let home = Home::new();
@@ -318,7 +318,7 @@ fn thinking(signature: &str) -> String {
     format!("{record}\n")
 }
 
-/// Rule: docs/formats.md `archive_digests`.
+// Rules: archive_digests
 #[test]
 fn a_pack_states_what_was_emptied_and_is_compared_by_the_original() {
     let home = Home::new();
@@ -365,7 +365,7 @@ fn a_pack_states_what_was_emptied_and_is_compared_by_the_original() {
     );
 }
 
-/// Rule: docs/formats.md `archive_proof`.
+// Rules: archive_proof
 #[test]
 fn a_pack_that_differs_from_the_originals_is_not_sealed() {
     let home = Home::new();
@@ -410,7 +410,7 @@ fn measured(batch: &Batch) -> Vec<Stored> {
     measure(batch).unwrap().expect("nothing changed")
 }
 
-/// Rule: docs/formats.md `archive_changed_original`.
+// Rules: archive_changed_original
 #[test]
 fn an_original_that_changes_leaves_its_tree_for_the_next_run() {
     let home = Home::new();
@@ -480,7 +480,7 @@ fn each_keeps_the_order_and_turns_a_panic_into_an_error() {
     assert!(each(0..40, |_| panic!("in every thread")).is_err());
 }
 
-/// Rule: docs/formats.md `archive_left`.
+// Rules: archive_left
 #[test]
 fn a_tree_with_a_file_that_cannot_be_archived_is_left_whole() {
     let home = Home::new();
@@ -533,7 +533,7 @@ fn a_tree_with_a_file_that_cannot_be_archived_is_left_whole() {
     assert_eq!((report.recent_sessions, report.left.len()), (0, 1));
 }
 
-/// Rule: docs/formats.md `archive_link`.
+// Rules: archive_link
 #[test]
 fn a_link_to_another_sessions_files_is_noted_and_keeps_nothing_out() {
     let home = Home::new();
@@ -567,7 +567,7 @@ fn a_link_to_another_sessions_files_is_noted_and_keeps_nothing_out() {
     assert!(pack.manifest.links.is_empty());
 }
 
-/// Rule: docs/formats.md `archive_gone`.
+// Rules: archive_gone
 #[test]
 fn a_file_that_vanished_since_it_was_listed_is_not_left() {
     let home = Home::new();
@@ -602,7 +602,7 @@ fn a_file_that_vanished_since_it_was_listed_is_not_left() {
     assert_eq!(chosen.tree.1, OTHER);
 }
 
-/// Rule: docs/formats.md `archive_seal`.
+// Rules: archive_seal
 #[test]
 fn an_interrupted_run_leaves_no_pack_and_the_next_one_starts_clean() {
     let home = Home::new();
@@ -644,7 +644,7 @@ fn a_path_names_the_session_that_its_latest_copy_states() {
     assert_eq!(fs::read_to_string(restored).unwrap(), whole);
 }
 
-/// Rule: docs/formats.md `archive_verify`.
+// Rules: archive_verify
 #[test]
 fn verify_names_a_damaged_pack() {
     let home = Home::new();
@@ -678,7 +678,7 @@ fn verify_names_a_damaged_pack() {
     assert!(writing.choose(&home.roots, true, home.now).is_err());
 }
 
-/// Rule: docs/formats.md `archive_restore`.
+// Rules: archive_restore
 #[test]
 fn restore_writes_only_into_an_empty_directory_outside_the_agents_roots() {
     let home = Home::new();

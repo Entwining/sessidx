@@ -243,7 +243,7 @@ fn pages(
 /// How many records each session has.
 const SESSIONS: [usize; 8] = [30, 90, 1, 400, 20, 20, 60, 10];
 
-/// Rule: docs/formats.md `packed_frames`.
+// Rules: packed_frames
 #[test]
 fn a_frame_is_decoded_once_for_sessions_that_go_back_and_forth_between_frames() {
     // The longest log goes through several of them. In the second pack others
@@ -273,7 +273,7 @@ fn a_frame_is_decoded_once_for_sessions_that_go_back_and_forth_between_frames() 
     }
 }
 
-/// Rule: docs/formats.md `grep_waiting`.
+// Rules: grep_waiting
 #[test]
 fn a_page_ends_where_its_bytes_do_and_reads_no_frame_behind_a_full_one() {
     let logs = Logs::new(&[30, 60, 1, 40], &[("rollout-a", 40)]);
@@ -339,7 +339,7 @@ fn a_page_ends_where_its_bytes_do_and_reads_no_frame_behind_a_full_one() {
     }
 }
 
-/// Rule: docs/formats.md `packed_frames`.
+// Rules: packed_frames
 #[test]
 fn logs_in_two_packs_are_read_each_from_its_own() {
     let logs = Logs::new(&[20, 30], &[]);
@@ -353,7 +353,7 @@ fn logs_in_two_packs_are_read_each_from_its_own() {
     assert_eq!(whole(&mut store, "every"), all);
 }
 
-/// Rule: docs/formats.md `grep_traversal`.
+// Rules: grep_traversal
 #[test]
 fn pages_that_end_anywhere_add_up_to_the_whole() {
     let logs = Logs::new(&SESSIONS, &[("rollout-a", 700), ("rollout-b", 90)]);
@@ -373,7 +373,8 @@ fn pages_that_end_anywhere_add_up_to_the_whole() {
 }
 
 /// The index takes longer to name the first record than a page has, which no
-/// machine is too fast for. Rule: docs/formats.md `grep_progress`.
+/// machine is too fast for.
+// Rules: grep_progress
 #[test]
 fn a_page_whose_time_is_short_still_reads_a_record() {
     // SQLite looks at the time while it goes through the rows of the second.
@@ -435,7 +436,7 @@ fn a_page_whose_time_is_short_still_reads_a_record() {
     assert!(query::scan(&mut store.db, "every", &filters, 20, None, ROOM, LONG).is_err());
 }
 
-/// Rule: docs/formats.md `grep_progress`.
+// Rules: grep_progress
 #[test]
 fn a_page_whose_time_is_over_before_it_comes_to_a_pack_decodes_nothing() {
     let logs = Logs::new(&[3], &[]);
@@ -472,7 +473,7 @@ fn watch(store: &Store, others: bool) -> Arc<AtomicUsize> {
     rows
 }
 
-/// Rule: docs/formats.md `grep_index_steps`.
+// Rules: grep_index_steps
 #[test]
 fn reading_ahead_in_the_index_ends_when_the_page_is_full() {
     // The first frame has a hit, and the next is that of ten logs, of which a
@@ -492,7 +493,7 @@ fn reading_ahead_in_the_index_ends_when_the_page_is_full() {
     assert!(taken.iter().all(|rows| *rows < 1_000), "{taken:?}");
 }
 
-/// Rule: docs/formats.md `grep_index_steps`.
+// Rules: grep_index_steps
 #[test]
 fn an_early_hit_in_a_long_log_leaves_the_rest_of_it_in_the_index() {
     const RECORDS: usize = 6_000;
@@ -527,7 +528,7 @@ fn an_early_hit_in_a_long_log_leaves_the_rest_of_it_in_the_index() {
     );
 }
 
-/// Rule: docs/formats.md `grep_index_steps`.
+// Rules: grep_index_steps
 #[test]
 fn a_log_that_is_gone_is_passed_over_to_its_end() {
     // Before the scan, compressed or not, or while the index names records of
@@ -571,7 +572,7 @@ fn a_log_that_is_gone_is_passed_over_to_its_end() {
     }
 }
 
-/// Rule: docs/formats.md `packed_frames`.
+// Rules: packed_frames
 #[test]
 fn what_a_damaged_frame_holds_is_counted_once_and_the_rest_is_read() {
     let logs = Logs::new(&SESSIONS, &[]);
@@ -611,7 +612,7 @@ fn what_a_damaged_frame_holds_is_counted_once_and_the_rest_is_read() {
     assert_eq!(named, [pack.as_path()]);
 }
 
-/// Rule: docs/formats.md `source_read`.
+// Rules: source_read
 #[test]
 fn a_pack_is_named_only_for_a_record_that_the_page_came_to() {
     // The first frame has the first record of each log, and one of the third
@@ -629,7 +630,7 @@ fn a_pack_is_named_only_for_a_record_that_the_page_came_to() {
     }
 }
 
-/// Rule: docs/formats.md `source_read`.
+// Rules: source_read
 #[test]
 fn a_record_across_two_frames_tells_a_damaged_pack_from_a_wrong_index() {
     // As above, the third log has a record that ends in the second frame, and

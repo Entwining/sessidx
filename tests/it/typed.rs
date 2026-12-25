@@ -24,6 +24,7 @@ fn rows(store: &Store) -> Vec<String> {
         .collect()
 }
 
+// Rules: typed_commands
 #[test]
 fn typed_commands_are_read_from_a_shell_log_and_replaced_with_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -173,6 +174,7 @@ fn a_deleted_or_moved_shell_log_counts_as_a_clean_index_of_the_roots_given() {
     assert_eq!(relocated.0.len(), 2);
 }
 
+// Rules: root_unchecked
 #[test]
 fn a_shell_log_that_cannot_be_checked_keeps_its_rows_and_leaves_results_stale() {
     use std::os::unix::fs::PermissionsExt;
@@ -222,6 +224,7 @@ fn a_shell_log_that_cannot_be_checked_keeps_its_rows_and_leaves_results_stale() 
     assert_eq!(end["complete"], true);
 }
 
+// Rules: typed_commands_window
 #[test]
 fn the_documented_window_query_reads_its_days_not_the_whole_log() {
     let dir = tempfile::tempdir().unwrap();

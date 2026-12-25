@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Rules: static_help
 #[test]
 fn cli_static_help_and_version_preserve_locators_and_errors_redact_values() {
     let serial = serial();
@@ -177,6 +178,7 @@ fn a_closed_stdout_ends_quietly() {
     );
 }
 
+// Rules: writer_lock_wait
 #[test]
 fn cli_writer_contention_waits_within_the_refresh_budget() {
     let serial = serial();
@@ -224,6 +226,7 @@ fn cli_writer_contention_waits_within_the_refresh_budget() {
     assert_eq!(end["refresh"]["writer_busy"], true);
 }
 
+// Rules: count_duplicate_group, root_empty_path
 #[test]
 fn cli_rejects_malformed_values_in_one_end_record_naming_the_flag() {
     let serial = serial();
@@ -398,6 +401,7 @@ fn empty_grep_show_count_and_sql_results_exit_one_with_a_complete_end() {
     }
 }
 
+// Rules: unmatched_selector
 #[test]
 fn unmatched_session_selectors_fail_naming_the_selector() {
     let serial = serial();
@@ -463,6 +467,7 @@ fn unmatched_session_selectors_fail_naming_the_selector() {
     );
 }
 
+// Rules: sql_provenance_labels
 #[test]
 fn provenance_labels_are_unredacted_and_none_when_absent() {
     let serial = serial();
@@ -502,6 +507,7 @@ fn provenance_labels_are_unredacted_and_none_when_absent() {
     }
 }
 
+// Rules: sql_freshness
 #[test]
 fn sql_answers_after_refreshing_the_index() {
     let serial = serial();
@@ -531,6 +537,7 @@ fn sql_answers_after_refreshing_the_index() {
     assert_eq!(rows[1]["stale"], false);
 }
 
+// Rules: sql_bind_session
 #[test]
 fn sql_binds_one_session_and_refuses_ambiguous_or_unused_bindings() {
     let serial = serial();
@@ -642,7 +649,8 @@ fn sql_counts_chinese_words_through_fts_query() {
 }
 
 /// `search` and `fts_query` read one grammar, and what they refuse says how to
-/// write it instead. Rule: docs/formats.md `search_grammar`.
+/// write it instead.
+// Rules: search_grammar
 #[test]
 fn search_and_fts_query_read_one_grammar() {
     let serial = serial();
@@ -757,8 +765,8 @@ fn sql_reads_without_holding_the_writer_lock() {
     stream(&child.wait_with_output().unwrap(), 2);
 }
 
-/// A record names the message that asked for it. Rule: docs/formats.md
-/// `asked_message`.
+/// A record names the message that asked for it.
+// Rules: asked_message
 #[test]
 fn a_record_links_to_the_message_that_asked_for_it() {
     let guard = serial();
@@ -820,7 +828,7 @@ fn an_agent_name_that_is_not_utf8_is_refused_with_the_names() {
     }
 }
 
-/// Rule: docs/formats.md `utc_time`.
+// Rules: utc_time
 #[test]
 fn a_time_without_a_zone_is_in_utc() {
     for (given, meant) in [

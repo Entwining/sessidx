@@ -35,7 +35,7 @@ fn packed(dir: &Path) -> (PathBuf, u64, Shared) {
     (path, start, shared)
 }
 
-/// Rule: docs/formats.md `packed_log`.
+// Rules: packed_log
 #[test]
 fn records_of_a_pack_are_read_from_the_frame_decoded_last() {
     let dir = tempfile::tempdir().unwrap();
@@ -51,7 +51,8 @@ fn records_of_a_pack_are_read_from_the_frame_decoded_last() {
     read(3, b"two");
 }
 
-/// Reading a frame opens the pack again. Rule: docs/formats.md `packed_frames`.
+/// Reading a frame opens the pack again.
+// Rules: packed_frames
 #[test]
 fn a_pack_whose_frame_table_was_read_is_not_kept_open() {
     type Change = fn(&Path);
@@ -78,7 +79,7 @@ fn a_pack_whose_frame_table_was_read_is_not_kept_open() {
     }
 }
 
-/// Rule: docs/formats.md `grep_source_check`.
+// Rules: grep_source_check
 #[test]
 fn records_read_while_their_file_changed_are_read_again_one_by_one() {
     type Change = fn(&Path);

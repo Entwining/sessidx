@@ -2,6 +2,7 @@ use crate::common::{call_sites, parse_one};
 use sessidx::adapters::{CLAUDE, CODEX};
 use sessidx::shell;
 
+// Rules: shell_argv_assignments
 #[test]
 fn suffix_assignments_stay_in_argv_and_prefix_assignments_do_not() {
     for (command, expected) in [
@@ -34,6 +35,7 @@ fn suffix_assignments_stay_in_argv_and_prefix_assignments_do_not() {
     }
 }
 
+// Rules: shell_ast
 #[test]
 fn brush_sites_include_nested_syntax_without_counting_quoted_program_names() {
     let sites = shell::sites(
@@ -59,6 +61,11 @@ fn brush_sites_include_nested_syntax_without_counting_quoted_program_names() {
     assert!(!unparsed[0].parsed);
 }
 
+// Rules: code_mode_literals, code_mode_opaque, code_mode_escape, code_mode_template
+// Rules: code_mode_duplicate, code_mode_override, code_mode_field_array, code_mode_field_regex
+// Rules: code_mode_quoted_control, code_mode_comments, code_mode_quoted_key
+// Rules: code_mode_empty_literal, code_mode_value_end, code_mode_receiver
+// Rules: code_mode_regex_control
 #[test]
 fn codex_code_mode_literals_decode_exactly_and_other_sites_stay_unparsed() {
     let fixtures: serde_json::Value =
@@ -103,6 +110,7 @@ fn codex_code_mode_literals_decode_exactly_and_other_sites_stay_unparsed() {
     }
 }
 
+// Rules: values_from_text
 #[test]
 fn a_program_is_kept_only_when_full_redaction_leaves_it_unchanged() {
     let random = "zQ8vN2rK7xP4mT9aF6wH3cS5";
