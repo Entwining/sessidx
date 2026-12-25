@@ -1,4 +1,4 @@
-//! What an answer says of its sources: docs/formats.md `source_trouble`.
+//! What an answer says of its sources: the `source_` rows of docs/formats.md.
 
 use crate::common::{serial, sessidx, stream};
 use serde_json::{Value, json};
