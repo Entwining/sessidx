@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     normalize::stored_time,
-    output::{Print, Room, push_block},
+    output::{Print, Room, last_chars, one_line, push_block},
     redaction::spaced_cjk,
     store::{COMPACT, compaction_due},
 };
@@ -36,6 +36,9 @@ pub const EXCERPT_BYTES: usize = 512;
 /// longer text is read in pieces: larger lets a text with more matches exceed
 /// the deadline, smaller highlights more rows.
 const PIECE_BYTES: usize = 8 * EXCERPT_BYTES;
+
+/// How much of a user's message is shown from its end.
+const ENDING_CHARS: usize = 80;
 
 /// How many texts of a session a page shows at most.
 const EXCERPTS: usize = 3;
@@ -75,6 +78,8 @@ impl Serialize for Session {
             truncated: bool,
             #[serde(skip_serializing_if = "<[String]>::is_empty")]
             has: &'a [String],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            ending: &'a Option<String>,
             #[serde(rename = "ref")]
             reference: &'a str,
         }
@@ -97,6 +102,7 @@ impl Serialize for Session {
                 text: &hit.text,
                 truncated: hit.truncated,
                 has: &hit.has,
+                ending: &hit.ending,
                 reference: &hit.reference,
             }
         }
@@ -147,6 +153,9 @@ impl Print for Session {
         for hit in &self.hits {
             *out += &format!("  {}\n", hit.heading(day));
             push_block(out, "    ", &hit.marked());
+            if let Some(ending) = &hit.ending {
+                *out += &format!("  ends: {ending}\n");
+            }
         }
         out.push('\n');
     }
@@ -906,6 +915,17 @@ fn excerpt(
             offset: window.start,
             kept: window.len(),
         }];
+        // The match can stand in what a person pasted, and what they say about
+        // it nearly always ends the message. Rule: docs/formats.md
+        // `search_message_ending`.
+        if hit.what.role == "user" && !hit.truncated {
+            let rest = one_line(&hit.text[window.end..]);
+            hit.ending = match last_chars(&rest, ENDING_CHARS) {
+                ("", _) => None,
+                (_, true) => Some(rest),
+                (tail, false) => Some(format!("…{tail}")),
+            };
+        }
         hit.text = hit.text[window].to_owned();
     }
     Ok(())

@@ -259,6 +259,62 @@ fn a_session_says_what_the_person_asked_first() {
     assert_eq!(head.messages, 2);
 }
 
+/// Rule: docs/formats.md `search_message_ending`.
+#[test]
+fn a_cut_message_of_the_user_shows_how_it_ends() {
+    let guard = serial();
+    let pasted = "a pasted line about something else\n".repeat(40);
+    // The term stands in the pasted part alone, as the best place for a window.
+    let paste = format!("kumquat {pasted}");
+    let question = "Is this what we agreed on? ".to_owned() + &"问".repeat(90);
+    let logs = [
+        ("asked", "user", format!("{paste}\n{question}\n\n")),
+        // What follows the window is all there is to show, and is whole.
+        (
+            "near",
+            "user",
+            format!("kumquat {}\nAnd why?", "x".repeat(520)),
+        ),
+        // A window that reaches the end, and one with only blank lines after it.
+        ("last", "user", format!("{pasted}kumquat")),
+        (
+            "blank",
+            "user",
+            format!("kumquat {}{}", "y".repeat(504), "\n".repeat(9)),
+        ),
+        ("whole", "user", "kumquat".into()),
+        ("reply", "assistant", format!("{paste}\nThe end.")),
+    ];
+    let logs = logs.map(|(id, role, text)| (id, said(id, 1, role, &text)));
+    let logs: Vec<(&str, &str)> = logs.iter().map(|(id, log)| (*id, &**log)).collect();
+    let (_dir, store, roots) = indexed_files(&CLAUDE, &logs);
+    let run = |args: &[&str]| {
+        let out = sessidx(&guard, &store.path, &roots, args).output().unwrap();
+        stream(&out, 0)
+    };
+    let found = run(&["search", "kumquat"]);
+    let ending = |id: &str| {
+        let session = found.iter().find(|r| r["session_id"] == id).unwrap();
+        session["hits"][0].get("ending").cloned()
+    };
+    let asked = format!("…{}", "问".repeat(80));
+    assert_eq!(ending("asked"), Some(json!(asked)));
+    let near = format!("{} And why?", "x".repeat(16));
+    assert_eq!(ending("near"), Some(json!(near)));
+    for id in ["last", "blank", "whole", "reply"] {
+        assert_eq!(ending(id), None, "{id}");
+    }
+    let page = text(&guard, &store.path, &roots, &["search", "kumquat"]).0;
+    let line = format!("\n  ends: {asked}\n");
+    assert!(page.contains(&line), "{page}");
+    assert_eq!(page.matches("\n  ends: ").count(), 2);
+    // The log holds only the beginning of the message.
+    let cut = "UPDATE event_texts SET truncated=1";
+    store.db.execute(cut, []).unwrap();
+    let page = text(&guard, &store.path, &roots, &["search", "kumquat"]).0;
+    assert!(!page.contains("\n  ends: "), "{page}");
+}
+
 /// Rule: docs/formats.md `search_injected_text`.
 #[test]
 fn injected_text_is_read_by_grep_and_sql_and_not_by_search() {

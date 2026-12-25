@@ -34,6 +34,9 @@ pub struct Hit {
     pub reference: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cut: Vec<Cut>,
+    /// How a user's message ends that goes on after the part shown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ending: Option<String>,
     #[serde(skip)]
     pub event_id: i64,
     #[serde(skip)]
@@ -245,6 +248,7 @@ pub(super) fn hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<Hit> {
         has: Vec::new(),
         reference: format!("{selector}:{line_no}"),
         cut: Vec::new(),
+        ending: None,
         event_id: row.get(7)?,
         position: (row.get(8)?, row.get(4)?, row.get(9)?),
     })
