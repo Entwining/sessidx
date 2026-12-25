@@ -59,12 +59,27 @@ pub struct Filters {
     #[arg(long, value_name = "TIME", value_parser = date)]
     pub until: Option<Timestamp>,
     /// Only sessions that started in DIR or below it
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", value_parser = directory)]
     pub cwd: Option<String>,
     /// Only this session, by its whole ID, transcript path, codex://threads/ID link, or a reference
     /// to one of its records
     #[arg(long, value_name = "ID|PATH")]
     pub session: Option<String>,
+}
+
+/// A directory as sessions record theirs. An absolute path stays as given, since
+/// a session's directory can be gone; any other is read from where the command
+/// runs. Rule: docs/formats.md `cwd_prefix`.
+fn directory(given: &str) -> Result<String> {
+    if given.starts_with('/') {
+        return Ok(given.into());
+    }
+    match std::fs::canonicalize(given) {
+        Ok(path) if path.is_dir() => Ok(path.to_string_lossy().into()),
+        _ => anyhow::bail!(
+            "no such directory from here; give an absolute path, which can name one that is gone"
+        ),
+    }
 }
 
 impl Filters {
