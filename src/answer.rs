@@ -5,9 +5,8 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sessidx::{
-    output::{Format, Invocation, Print, Room, Status, error_line, one_line},
+    output::{ErrorText, Format, Invocation, Print, Room, Status, error_line, one_line},
     query::Coverage,
-    redaction::redact,
     store::Refresh,
 };
 use std::io::{self, Write};
@@ -263,10 +262,9 @@ pub fn merge(record: &mut Value, extra: &impl Serialize) -> Result<()> {
 
 /// Writes the error of a command in the form of its results. Rule:
 /// docs/formats.md `error_output`.
-pub fn fail(command: &Invocation, json: bool, message: &str) -> io::Result<()> {
+pub fn fail(command: &Invocation, json: bool, error: &ErrorText) -> io::Result<()> {
     let known = |verbs: &[&str]| verbs.contains(&&*command.verb);
-    let error = redact(message);
-    let mut record = json!({"complete": false, "stale": null, "error": error});
+    let mut record = json!({"complete": false, "stale": null, "error": error.to_string()});
     let line = if known(&["sql", "count"]) {
         record["sessidx"] = json!("end");
         record.to_string()
@@ -277,7 +275,7 @@ pub fn fail(command: &Invocation, json: bool, message: &str) -> io::Result<()> {
         record.to_string()
     } else {
         let verb = known(&["search", "grep", "show", "memory"]).then_some(&*command.verb);
-        error_line(verb, message)
+        error_line(verb, error)
     };
     writeln!(io::stdout().lock(), "{line}")
 }

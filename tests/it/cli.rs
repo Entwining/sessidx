@@ -1,4 +1,4 @@
-use crate::common::{indexed_files, serial, sessidx, shell, stream, three_agents};
+use crate::common::{indexed_files, serial, sessidx, shell, stream, text, three_agents};
 use serde_json::{Value, json};
 use sessidx::adapters::{ADAPTERS, CLAUDE, CODEX};
 use std::{
@@ -49,6 +49,14 @@ fn cli_static_help_and_version_preserve_locators_and_errors_redact_values() {
     assert!(!String::from_utf8_lossy(&error.stdout).contains(value));
     assert!(error.stderr.is_empty());
     assert!(!db.exists());
+    // An error that comes after the arguments were read, in both forms.
+    let statement = format!("SELECT '{value}' FROM requests one two");
+    for args in [["sql", &statement], ["show", value]] {
+        let (printed, code) = text(&serial, &db, &[], &args);
+        assert_eq!(code, Some(2), "{printed}");
+        assert!(printed.contains("[REDACTED]"), "{printed}");
+        assert!(!printed.contains(value), "{printed}");
+    }
 }
 
 #[test]

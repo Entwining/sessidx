@@ -17,7 +17,7 @@ use sessidx::{
     counting::{self, By, Metric},
     discovery::{self, Root, RootKind},
     memory,
-    output::{Format, Invocation, counted, number},
+    output::{ErrorText, Format, Invocation, counted, number},
     query::{self, Ask, Block, Coverage, EndedBy, Filters, Terms, shown},
     reads,
     sources::{self, Asked},
@@ -1165,7 +1165,10 @@ fn main() {
             Ok(code) => code,
             Err(e) if closed_stdout(&e) => 0,
             Err(e) => {
-                let _ = answer::fail(&command, json, &command.same_index(&format!("{e:#}")));
+                let error = e
+                    .downcast()
+                    .unwrap_or_else(|e| ErrorText::new(&command.same_index(&format!("{e:#}"))));
+                let _ = answer::fail(&command, json, &error);
                 2
             }
         },
@@ -1183,7 +1186,7 @@ fn main() {
                     Some(advice) => format!("{advice}; {message}"),
                     None => message.to_owned(),
                 };
-                answer::fail(&command, json, &message)
+                answer::fail(&command, json, &ErrorText::new(&message))
             };
             code
         }
