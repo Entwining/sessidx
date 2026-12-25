@@ -130,6 +130,7 @@ fn read(db: &Connection, id: &str) -> Session {
     }
 }
 
+// Rules: opencode_outcome, opencode_background
 #[test]
 fn opencode_outcomes_follow_the_exit_code_and_the_later_record() {
     let db = database();
@@ -195,6 +196,7 @@ fn opencode_outcomes_follow_the_exit_code_and_the_later_record() {
     assert!(token);
 }
 
+// Rules: opencode_identity
 #[test]
 fn opencode_forks_name_copied_records_as_their_originals() {
     let db = database();
@@ -297,6 +299,7 @@ fn opencode_damaged_data_is_one_unreadable_record() {
     assert_eq!(read, others);
 }
 
+// Rules: opencode_statements
 #[test]
 fn opencode_statements_read_by_index_and_list_many_sessions_quickly() {
     let mut db = database();
@@ -335,6 +338,8 @@ fn opencode_statements_read_by_index_and_list_many_sessions_quickly() {
 
 /// The records no session of the store holds, shaped as OpenCode's source
 /// writes them.
+// Rules: opencode_stopped, opencode_background_state, opencode_denial, opencode_interrupted
+// Rules: opencode_request_error, opencode_user_shell
 #[test]
 fn opencode_records_the_store_does_not_hold() {
     let items = |record: Value| parse_one(&OPENCODE, &record);
@@ -595,8 +600,8 @@ fn home(sql: &str) -> (tempfile::TempDir, Connection, Store, [Root; 1]) {
 }
 
 /// The report of a background command answers a call that earlier records hold,
-/// so the record alone does not give its whole output. Rule: docs/formats.md
-/// `record_reading`.
+/// so the record alone does not give its whole output.
+// Rules: record_reading
 #[test]
 fn an_output_that_its_record_alone_does_not_give_stays_marked_as_cut() {
     let lock = serial();
@@ -615,8 +620,8 @@ fn an_output_that_its_record_alone_does_not_give_stays_marked_as_cut() {
     }
 }
 
-/// A reply is one record, which can go on after its calls. Rule:
-/// docs/formats.md `display_page`.
+/// A reply is one record, which can go on after its calls.
+// Rules: display_page
 #[test]
 fn a_page_does_not_end_inside_a_reply() {
     let (_dir, db, mut store, roots) = home(DUMP);
@@ -632,7 +637,7 @@ fn a_page_does_not_end_inside_a_reply() {
     assert_eq!(reply.count(), 3, "{parts:?}");
 }
 
-/// Rule: docs/formats.md `show_views`.
+// Rules: show_views
 #[test]
 fn opencode_numbers_start_where_its_records_do() {
     let lock = serial();
@@ -645,7 +650,7 @@ fn opencode_numbers_start_where_its_records_do() {
     }
 }
 
-/// Rule: docs/formats.md `grep_records_left`.
+// Rules: grep_records_left
 #[test]
 fn opencode_records_left_count_the_one_at_line_zero() {
     let (_dir, _db, mut store, roots) = home(DUMP);
@@ -666,7 +671,7 @@ fn opencode_records_left_count_the_one_at_line_zero() {
     assert_eq!(coverage.records_left, usize::try_from(held).ok());
 }
 
-/// Rule: docs/formats.md `grep_progress`.
+// Rules: grep_progress
 #[test]
 fn opencode_records_are_not_read_once_the_time_is_over() {
     let (dir, _db, mut store, [opencode]) = home(DUMP);
@@ -727,8 +732,9 @@ fn opencode_records_are_not_read_once_the_time_is_over() {
     assert!(!left.exists());
 }
 
-/// The main thread reads them a chunk at a time, and no decoder goes on from one
-/// to the next. Rule: docs/formats.md `grep_traversal`.
+/// The main thread reads them a chunk at a time, and no decoder goes on from
+/// one to the next.
+// Rules: grep_traversal
 #[test]
 fn a_session_of_more_records_than_one_job_reads_is_searched_to_its_end() {
     let (_dir, db, mut store, roots) = home(DUMP);
@@ -766,6 +772,7 @@ fn scalar(store: &Store, sql: &str) -> i64 {
     store.db.query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
+// Rules: database_reference
 #[test]
 fn opencode_references_and_private_tables() {
     let lock = serial();
@@ -911,6 +918,7 @@ fn opencode_reads_after_a_checkpoint() {
     writer.join().unwrap();
 }
 
+// Rules: database_sequence
 #[test]
 fn opencode_changes_keep_the_prefix_and_remove_undone_records() {
     let (_dir, db, mut store, roots) = home(DUMP);
@@ -1021,6 +1029,7 @@ fn opencode_changes_keep_the_prefix_and_remove_undone_records() {
     assert_eq!(scalar(&store, "SELECT count(*) FROM sessions"), 0);
 }
 
+// Rules: database_counter
 #[test]
 fn opencode_migrations_damage_and_missing_counters() {
     let (_dir, db, mut store, roots) = home(DUMP);
@@ -1077,6 +1086,7 @@ fn opencode_migrations_damage_and_missing_counters() {
     assert_eq!(scalar(&store, "SELECT count(*) FROM records"), 83);
 }
 
+// Rules: database_older
 #[test]
 fn opencode_older_store_is_named_once_and_skipped() {
     let v1 =
@@ -1139,6 +1149,7 @@ fn pause_at_first_write(store: &mut Store, target: &'static str) -> Duration {
     budget
 }
 
+// Rules: database_refresh
 #[test]
 fn opencode_budget_and_version() {
     use sessidx::adapters::Adapter;
@@ -1217,6 +1228,7 @@ fn opencode_budget_and_version() {
     assert_eq!(scalar(&store, "SELECT count(*) FROM sessions"), 0);
 }
 
+// Rules: database_discovery
 #[test]
 fn opencode_unavailable_database_and_parser_change() {
     use sessidx::adapters::Adapter;
@@ -1247,6 +1259,7 @@ fn opencode_unavailable_database_and_parser_change() {
     assert_eq!(scalar(&store, "SELECT count(*) FROM sessions"), 0);
 }
 
+// Rules: database_partial
 #[test]
 fn opencode_resumes_a_session_after_its_first_record() {
     let (_dir, db, mut store, roots) = home(DUMP);
@@ -1281,6 +1294,7 @@ fn opencode_resumes_a_session_after_its_first_record() {
     assert_eq!(scalar(&store, "SELECT written FROM index_identity"), 18);
 }
 
+// Rules: database_sweep
 #[test]
 fn opencode_sweeps_only_for_a_present_or_previously_indexed_root() {
     let (_dir, db, mut store, roots) = home(DUMP);
@@ -1309,6 +1323,7 @@ fn opencode_sweeps_only_for_a_present_or_previously_indexed_root() {
     assert!(missing.stale && !orphan.exists());
 }
 
+// Rules: database_schema
 #[test]
 fn opencode_keeps_sessions_when_the_current_schema_changes() {
     for ddl in [
@@ -1328,6 +1343,7 @@ fn opencode_keeps_sessions_when_the_current_schema_changes() {
     }
 }
 
+// Rules: database_read_error
 #[test]
 fn opencode_page_damage_is_a_source_error() {
     use std::os::unix::fs::FileExt;
@@ -1417,6 +1433,7 @@ fn opencode_page_damage_is_a_source_error() {
     );
 }
 
+// Rules: database_write_error
 #[test]
 fn opencode_index_errors_still_stop_the_refresh() {
     let (_dir, db, mut store, roots) = home(DUMP);

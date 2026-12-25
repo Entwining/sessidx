@@ -67,6 +67,7 @@ fn quoted<'a>(cause: &'a str, after: &str) -> &'a str {
         .unwrap_or_else(|| panic!("{after}: {cause}"))
 }
 
+// Rules: sql_timeout_cause
 #[test]
 fn a_materialized_view_is_a_possible_cause_whose_rewrite_returns_the_same_rows() {
     let (_dir, mut store) = store();
@@ -304,7 +305,7 @@ fn a_query_that_runs_out_of_time_names_its_cause_before_its_plan() {
     );
 }
 
-/// Rule: docs/formats.md `next_command`.
+// Rules: next_command
 #[test]
 fn a_recovery_by_index_is_for_the_index_that_was_read() {
     let said = |args: &[&str], text: &str| {
@@ -331,6 +332,7 @@ fn a_recovery_by_index_is_for_the_index_that_was_read() {
     );
 }
 
+// Rules: sql_missing_name
 #[test]
 fn a_name_that_does_not_exist_is_answered_with_every_relation_and_column() {
     let (_dir, mut store) = store();
@@ -395,6 +397,7 @@ fn the_listed_columns_are_printed_whole_and_a_credential_is_not() {
     assert!(!listed.contains("[REDACTED]"), "{error}");
 }
 
+// Rules: statement_reads
 #[test]
 fn the_relations_and_columns_a_statement_reads_are_those_sqlite_resolves() {
     let (_dir, mut store, _) = indexed(&CODEX, include_str!("../fixtures/codex.jsonl"));

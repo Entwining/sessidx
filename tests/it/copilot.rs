@@ -73,6 +73,7 @@ fn copilot_compaction_names_the_request_that_wrote_its_summary() {
     assert_eq!((*before, *after), (Some(12574), Some(12334)));
 }
 
+// Rules: copilot_compaction, copilot_error_text
 #[test]
 fn copilot_failed_compaction_keeps_only_what_it_states_about_its_request() {
     let mut data = json!({"success": false, "error": "400 invented failure",
@@ -152,6 +153,7 @@ fn copilot_failed_compaction_keeps_only_what_it_states_about_its_request() {
     }
 }
 
+// Rules: copilot_summary_usage
 #[test]
 fn copilot_summary_usage_of_several_requests_is_no_request() {
     for used in [
@@ -168,6 +170,7 @@ fn copilot_summary_usage_of_several_requests_is_no_request() {
 }
 
 /// The program's own refusal sent no request. What it said is found either way.
+// Rules: copilot_session_error
 #[test]
 fn copilot_session_error_is_a_system_message_and_with_a_status_a_request_error() {
     let mut data = json!({"errorType": "authentication", "errorCode": "no_account",
@@ -262,6 +265,7 @@ fn outcome_of(data: Value) -> Outcome {
     outcome.unwrap()
 }
 
+// Rules: copilot_denial
 #[test]
 fn copilot_denial_names_who_denied() {
     let asked = |kind: &str, source: Option<&str>| {
@@ -350,6 +354,7 @@ fn copilot_denial_names_who_denied() {
     assert!(denied(records).is_empty());
 }
 
+// Rules: copilot_running_shell
 #[test]
 fn copilot_shell_that_has_not_ended_is_unknown() {
     let outcome = outcome_of(json!({"toolCallId": "call_1", "success": true,
@@ -357,6 +362,7 @@ fn copilot_shell_that_has_not_ended_is_unknown() {
     assert_eq!(outcome.ok, None);
 }
 
+// Rules: copilot_synthetic
 #[test]
 fn copilot_text_a_program_put_in_the_user_role_is_synthetic() {
     for data in [
@@ -378,6 +384,7 @@ fn copilot_text_a_program_put_in_the_user_role_is_synthetic() {
     }
 }
 
+// Rules: copilot_empty_message
 #[test]
 fn copilot_record_without_text_gives_no_message() {
     let items = parse(json!({"type": "assistant.message", "id": "a",
@@ -386,6 +393,7 @@ fn copilot_record_without_text_gives_no_message() {
 }
 
 /// The store's replies state no cache write and use one model.
+// Rules: copilot_record_model, copilot_request_usage
 #[test]
 fn copilot_request_has_its_own_model_and_uncached_input() {
     let mut reader = transcript(named("copilot").unwrap());
@@ -423,6 +431,7 @@ fn copilot_fork_repeats_records_with_their_ids() {
     assert_eq!(fork[..turns.len() - 1], turns[..turns.len() - 1]);
 }
 
+// Rules: copilot_session_log
 #[test]
 fn copilot_reads_only_the_event_log_of_a_session() {
     let adapter = named("copilot").unwrap();

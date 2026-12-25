@@ -37,6 +37,8 @@ fn canaries() -> Vec<String> {
         .collect()
 }
 
+// Rules: symbol_runs, slash_run, credential_name, key_field, url_segments, url_identifier
+// Rules: email_identifier
 #[test]
 fn synthetic_secret_canaries_absent_from_storage_and_lookup_outputs() {
     let serial = serial();
@@ -209,6 +211,7 @@ fn synthetic_secret_canaries_absent_from_storage_and_lookup_outputs() {
     );
 }
 
+// Rules: body_entropy, basic_auth, credential_assignments
 #[test]
 fn adversarial_hex_fragments_basic_and_passphrase_canaries_are_removed() {
     let values: serde_json::Value =
@@ -302,6 +305,7 @@ fn grep_keeps_a_hit_whose_match_redaction_removed_and_marks_it() {
     }
 }
 
+// Rules: known_token_prefix, key_label, body_identifiers, identifier_atoms, path_locator
 #[test]
 fn body_identifiers_are_searchable_and_credential_context_stays_redacted() {
     let (_, mut store, _) = indexed_files(
@@ -442,6 +446,7 @@ fn body_identifiers_are_searchable_and_credential_context_stays_redacted() {
     assert!(!stored.contains("vR9xT6qA2nL8cP4hY0sD7fG3jK5mB1wZ"));
 }
 
+// Rules: identifier_structure_randomness
 #[test]
 fn path_and_version_structure_never_exempts_random_pieces() {
     let mut state = 0x9E37_79B9_7F4A_7C15_u64;
@@ -480,6 +485,7 @@ fn path_and_version_structure_never_exempts_random_pieces() {
     }
 }
 
+// Rules: pi_sections
 #[test]
 fn pi_sections_share_the_native_message_and_are_redacted() {
     let (dir, mut store, _) = indexed(&PI, include_str!("../fixtures/pi-sections.jsonl"));
@@ -500,6 +506,7 @@ fn pi_sections_share_the_native_message_and_are_redacted() {
     assert_canaries_absent_from_storage(dir.path(), &["Q8vN2rK7xP4mT9aF6wH3cS5uD1jL0eB"]);
 }
 
+// Rules: raw_scan
 #[test]
 fn scan_matches_original_ranges_before_redacting_display() {
     let token = "zQ8vN2rK7xP4mT9aF6wH3cS5uD1jL0eB_yGqR1";
@@ -523,6 +530,8 @@ fn scan_matches_original_ranges_before_redacting_display() {
     assert!(!c.incomplete);
 }
 
+// Rules: credential_value_only, cookie_header, credential_name_last_word, identifier_values
+// Rules: json_key_collisions, stored_text_output
 #[test]
 fn names_decide_whether_a_value_is_a_credential_an_identifier_or_text() {
     let fixture: serde_json::Value =
@@ -705,6 +714,7 @@ fn native_identifiers_and_cwd_remain_queryable_with_body_entropy_redaction() {
     assert_eq!(hits[0].model.as_deref(), Some("claude-haiku-4-5-20251001"));
 }
 
+// Rules: stored_strings
 #[test]
 fn labels_take_credential_patterns_but_not_the_run_verdict() {
     let values = canaries();
@@ -721,6 +731,7 @@ fn labels_take_credential_patterns_but_not_the_run_verdict() {
     );
 }
 
+// Rules: private_key_block
 #[test]
 fn private_key_blocks_are_redacted_through_their_end_line_or_the_text_end() {
     // Alphabetic body lines are identifier-shaped, so entropy redaction keeps them.
@@ -752,6 +763,7 @@ fn private_key_blocks_are_redacted_through_their_end_line_or_the_text_end() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+// Rules: fixed_length_token
 #[test]
 fn fixed_length_tokens_redact_only_their_exact_shape() {
     // Built at run time so the source holds no token-shaped literal for secret scanners.
@@ -785,6 +797,7 @@ fn fixed_length_tokens_redact_only_their_exact_shape() {
     assert!(failures.is_empty(), "{failures:?}");
 }
 
+// Rules: token_prefix_list
 #[test]
 fn known_token_prefixes_redact_alphabetic_bodies_of_eight_or_more() {
     // Bodies are alphabetic and runs stay short or identifier-shaped, so only

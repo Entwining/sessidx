@@ -233,6 +233,7 @@ fn scan(store: &mut Store, pattern: &str) -> (Vec<String>, query::Coverage) {
     (refs, coverage)
 }
 
+// Rules: packed_log
 #[test]
 fn a_log_is_read_from_its_pack_once_its_file_is_gone() {
     let home = Home::packed();
@@ -295,7 +296,7 @@ fn a_log_is_read_from_its_pack_once_its_file_is_gone() {
     assert_eq!(grep(&mut store, words), found);
 }
 
-/// Rule: docs/formats.md `packed_places`.
+// Rules: packed_places
 #[test]
 fn a_log_that_is_not_the_one_packed_is_read_again_whole() {
     let home = Home::new();
@@ -329,7 +330,7 @@ fn a_log_that_is_not_the_one_packed_is_read_again_whole() {
     }
 }
 
-/// Rule: docs/formats.md `packed_places`.
+// Rules: packed_places
 #[test]
 fn places_change_only_together_with_the_source_of_the_log() {
     let home = Home::packed();
@@ -412,6 +413,7 @@ fn the_agents_file_wins_over_every_pack_and_the_last_pack_over_the_others() {
     home.assert_fresh(&store);
 }
 
+// Rules: packed_moved
 #[test]
 fn a_rollout_that_moved_after_it_was_packed_is_one_transcript() {
     let home = Home::new();
@@ -532,6 +534,7 @@ fn a_rollout_has_moved_only_when_it_is_read_at_the_other_place() {
     home.assert_fresh(&store);
 }
 
+// Rules: pack_trouble
 #[test]
 fn a_pack_that_is_gone_or_damaged_leaves_answers_incomplete_and_is_named() {
     let home = Home::packed();
@@ -704,6 +707,7 @@ fn a_rebuild_that_is_cut_off_still_knows_its_archive() {
 
 /// What only a pack held that was moved out stays missing, whatever is packed
 /// after it.
+// Rules: archive_name
 #[test]
 fn a_later_pack_does_not_stand_for_one_that_is_gone() {
     let home = Home::packed();
@@ -730,7 +734,7 @@ fn a_later_pack_does_not_stand_for_one_that_is_gone() {
 }
 
 /// Two archives can each have a pack of one name, and a person can rename one.
-/// Rule: docs/formats.md `pack_replaced`.
+// Rules: pack_replaced
 #[test]
 fn another_pack_under_a_known_name_is_not_taken_for_that_one() {
     let home = Home::new();
@@ -798,7 +802,7 @@ fn another_pack_under_a_known_name_is_not_taken_for_that_one() {
     assert_eq!(logs(&home, &store), both[1..]);
 }
 
-/// Rule: docs/formats.md `root_absolute`.
+// Rules: root_absolute
 #[test]
 fn a_pack_with_relative_roots_is_refused_with_the_way_out() {
     let home = Home::new();
@@ -822,7 +826,7 @@ fn a_pack_with_relative_roots_is_refused_with_the_way_out() {
     home.assert_fresh(&store);
 }
 
-/// Rule: docs/formats.md `deferred_tail`.
+// Rules: deferred_tail
 #[test]
 fn a_last_line_without_an_end_is_counted_in_a_pack_too() {
     let home = Home::new();
@@ -1124,7 +1128,7 @@ fn the_default_archive_is_read_with_the_default_roots() {
     assert!(reason.contains("given as --archive"), "{reason}");
 }
 
-/// Rule: docs/formats.md `session_archived`.
+// Rules: source_read, session_archived
 #[test]
 fn an_archived_session_is_said_to_be_one_and_every_command_reads_it() {
     let guard = serial();
@@ -1220,7 +1224,8 @@ fn an_archived_session_is_said_to_be_one_and_every_command_reads_it() {
 }
 
 /// Sessions of another directory in the default archive would be searched with
-/// the user's own. Rule: docs/formats.md `archive_root_given`.
+/// the user's own.
+// Rules: archive_root_given
 #[test]
 fn packing_other_roots_needs_an_archive_of_its_own() {
     let serial = serial();
@@ -1239,7 +1244,7 @@ fn packing_other_roots_needs_an_archive_of_its_own() {
     assert!(Path::new(packed[0]["pack"].as_str().unwrap()).starts_with(own));
 }
 
-/// Rule: docs/formats.md `archive_root_given`.
+// Rules: root_absolute, archive_root_given
 #[test]
 fn a_log_packed_by_a_relative_path_is_the_one_an_absolute_path_finds() {
     let serial = serial();
@@ -1287,7 +1292,8 @@ fn a_log_packed_by_a_relative_path_is_the_one_an_absolute_path_finds() {
     assert_eq!(stream(&out, 0)[0]["path"], json!(path));
 }
 
-/// Sessidx writes to no source. Rule: docs/formats.md `archive_root_given`.
+/// Sessidx writes to no source.
+// Rules: archive_outside, archive_root_given
 #[test]
 fn an_archive_inside_an_agents_directory_is_refused() {
     let serial = serial();

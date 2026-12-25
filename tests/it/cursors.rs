@@ -7,6 +7,7 @@ use sessidx::{
 };
 use std::{fs, path::Path, time::Duration};
 
+// Rules: cursor_rebuild, search_matched_sessions
 #[test]
 fn cli_streams_end_coverage_and_query_bound_cursors() {
     let serial = serial();
@@ -153,6 +154,7 @@ fn cli_streams_end_coverage_and_query_bound_cursors() {
     );
 }
 
+// Rules: cursor_fields
 #[test]
 fn garbage_and_edited_cursor_fields_are_rejected() {
     let serial = serial();
@@ -354,6 +356,7 @@ fn replace(path: &Path, log: &str) {
 /// Later pages end where the first one would have, show a replaced record as
 /// it is now, and ask for a restart only when what they had yet to read is
 /// gone.
+// Rules: cursor_bound
 #[test]
 fn a_page_goes_on_when_its_log_changed() {
     let log = |words: &str| -> String {
@@ -414,6 +417,7 @@ fn a_page_goes_on_when_its_log_changed() {
 }
 
 /// Codex goes on with a thread in another file, and moves a file it archives.
+// Rules: session_selector
 #[test]
 fn an_id_opens_every_transcript_of_a_thread_in_the_order_they_began() {
     let log = |id: &str, day: u8, words: &str| -> String {

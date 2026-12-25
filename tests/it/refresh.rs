@@ -101,6 +101,7 @@ fn incremental_append_truncate_replace_equals_rebuild_and_exact_pointers() {
     }
 }
 
+// Rules: ctime_invalidation
 #[test]
 fn same_size_rewrite_with_preserved_mtime_equals_clean_rebuild() {
     let dir = tempfile::tempdir().unwrap();
@@ -134,6 +135,7 @@ fn same_size_rewrite_with_preserved_mtime_equals_clean_rebuild() {
     assert_eq!(snapshot(&store), snapshot(&clean));
 }
 
+// Rules: deferred_tail
 #[test]
 fn partial_tail_is_deferred_without_staleness_and_resumes_once() {
     let serial = serial();
@@ -187,6 +189,7 @@ fn partial_tail_is_deferred_without_staleness_and_resumes_once() {
     assert_eq!(store.refresh(&roots, false, None).unwrap().files_changed, 0);
 }
 
+// Rules: continuation_location, missing_root_absent
 #[test]
 fn writer_lock_budget_missing_root_and_scan_cursor_are_visible() {
     let (_dir, mut store, roots) = indexed(
@@ -263,6 +266,7 @@ fn writer_lock_budget_missing_root_and_scan_cursor_are_visible() {
     assert!(next.iter().all(|h| h.line_no > hits[0].line_no));
 }
 
+// Rules: missing_root_indexed, missing_root_rebuild
 #[test]
 fn a_missing_root_is_stale_only_when_it_held_indexed_files() {
     let (dir, mut store, roots) = indexed(&CODEX, include_str!("../fixtures/codex.jsonl"));
@@ -291,6 +295,7 @@ fn a_missing_root_is_stale_only_when_it_held_indexed_files() {
     store.refresh(&roots, true, None).unwrap();
 }
 
+// Rules: codex_archived_root
 #[test]
 fn an_archived_codex_thread_stays_findable_under_its_new_path() {
     let serial = serial();
@@ -329,6 +334,7 @@ fn an_archived_codex_thread_stays_findable_under_its_new_path() {
     assert_eq!(paths[0]["path"], moved.to_str().unwrap());
 }
 
+// Rules: agent_identity
 #[test]
 fn a_path_reindexed_under_another_agent_is_parsed_again() {
     let (_dir, mut store, roots) = indexed(&CLAUDE, include_str!("../fixtures/pi.jsonl"));
@@ -348,6 +354,7 @@ fn a_path_reindexed_under_another_agent_is_parsed_again() {
     assert_eq!((files.as_str(), sessions.as_str()), ("pi", "pi/pi-fixture"));
 }
 
+// Rules: refresh_budget
 #[test]
 fn vanished_files_are_deleted_within_the_refresh_budget() {
     let line = r#"{"type":"user","uuid":"u1","sessionId":"a","message":{"role":"user","content":"hello"}}"#;
@@ -372,6 +379,7 @@ fn vanished_files_are_deleted_within_the_refresh_budget() {
     assert_eq!(sessions(&store), 0);
 }
 
+// Rules: index_compaction
 #[test]
 fn an_index_that_wrote_most_records_stores_each_table_contiguously() {
     let dir = tempfile::tempdir().unwrap();
@@ -433,6 +441,7 @@ fn an_index_that_wrote_most_records_stores_each_table_contiguously() {
     assert!(compacted(&store));
 }
 
+// Rules: parser_version
 #[test]
 fn files_another_parser_indexed_are_reindexed_after_new_records() {
     let dir = tempfile::tempdir().unwrap();
@@ -574,6 +583,7 @@ fn overlapping_roots_preserve_first_root_agent_and_skip_non_sessions() {
     ));
 }
 
+// Rules: adapter_version
 #[test]
 fn a_raised_adapter_version_reads_that_agents_transcripts_again() {
     static RAISED: Adapter = Adapter {
@@ -658,6 +668,7 @@ fn assert_fresh(store: &Store, roots: &[Root]) {
     assert_eq!(snapshot(store), snapshot(&fresh));
 }
 
+// Rules: record_comparison
 #[test]
 fn a_replaced_log_keeps_its_rows_up_to_the_first_difference() {
     let (_dir, mut store, roots) = indexed(&CLAUDE, &log(&["a", "b", "c", "d"]));
@@ -682,6 +693,7 @@ fn a_replaced_log_keeps_its_rows_up_to_the_first_difference() {
     }
 }
 
+// Rules: long_texts
 #[test]
 fn a_long_text_is_stored_once_while_an_event_has_it() {
     let text = |bytes: usize, end: &str| {
@@ -851,6 +863,7 @@ fn a_log_that_moves_before_it_is_opened_keeps_its_rows_until_it_is_found() {
 
 /// An agent moves a log when a walk has read the directory it goes to and not
 /// yet the one it leaves.
+// Rules: moved_log
 #[test]
 fn a_log_is_gone_only_when_two_walks_do_not_list_it() {
     static MOVES: Mutex<Vec<[PathBuf; 2]>> = Mutex::new(Vec::new());

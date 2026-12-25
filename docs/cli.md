@@ -1,36 +1,31 @@
 # Command-line contract
 
-This is the contract that callers, including the bundled agent skill, rely on: what each command reads and returns, its output records, and its exit codes. Each option's meaning is in `sessidx COMMAND --help`.
+For someone who parses what Sessidx prints, or changes it: the records, fields, values, and exit codes that callers rely on, and what each status means. `sessidx COMMAND --help` explains the options, and `sessidx skill show` how an agent looks something up.
 
-| Command | Use it to |
-| --- | --- |
-| `search 'TERMS'` | Find sessions by words, best match first, with up to three excerpts each |
-| `search` | List the newest sessions |
-| `show SESSION` | Read a session's conversation |
-| `show SESSION:A-B`, `show SESSION:LINE` | Read everything between two lines, or one record whole |
-| `grep 'REGEX' --agent codex` | Find every record that matches, in all logs or in those of a session, directory, time, or agent |
-| `count commands --program rg` | Count shell command sites by agent, model, role, week, or session kind |
-| `sql 'SELECT ...'` | Run one read-only query over the [relations](#sql) |
-| `memory 'TERMS'` | Find what Claude Code and Codex keep in their memory files now |
-| `doctor` | Report every source, parse errors, and the unknown part of each counted population |
-| `index --full` | Rebuild the index from the raw logs on purpose |
-| `archive pack` | Copy session logs idle for 90 days into compressed packs |
+- Common to all commands: [output and exit codes](#output-and-exit-codes), [sources and database](#sources-and-database), [refresh](#refresh), [sessions and references](#sessions)
+- Commands: [`search`](#search), [`show`](#show), [`grep`](#grep), [`count`](#count), [`sql`](#sql), [`memory`](#memory), [`doctor`](#doctor), [`archive`](#archive), [`skill`](#skill)
 
 ## Output and exit codes
 
-`search`, `show`, `grep`, and `memory` print text for a model or a person to read as it is. With `--json` they print JSON Lines for a program. `sql` and `count` always print JSON Lines, as do `index`, `doctor`, `archive`, and `skill install`. Nothing else decides the form: not a terminal, an environment variable, or a file. Help and version text, the help that `sessidx` with no arguments prints, which exits 2, and `skill show` are plain text.
+`search`, `show`, `grep`, and `memory` print text for a model or a person to read as it is, and JSON Lines with `--json`. `sql`, `count`, `index`, `doctor`, `archive`, and `skill install` always print JSON Lines. Nothing else decides the form: not a terminal, an environment variable, or a file. Help, version text, and `skill show` are plain text.
 
-Every form states the same three things, which say whether an answer can be relied on:
+Every answer says which of these it is; it can be the last two at once:
 
 - *complete*: this is everything the question covers.
 - *more*: there is more, and this is the way to it. A ranked search that shows 20 of 213 sessions is an ordinary answer of this kind.
-- *incomplete*: the answer may lack something because of a stale refresh, a deadline, a source that is missing or unreadable, or a record that could not be read.
+- *incomplete*: the answer may lack something, because of a stale refresh, a deadline, a source that is missing or unreadable, or a record that could not be read. The cause comes with what to do.
 
-Exit codes are 0 for data, 1 for no data, and 2 for errors. Whether an empty result shows absence is in its status and not in its exit code. An error says what to do next, and nothing stands only on stderr. A reader that closes stdout early, such as `head`, ends the command quietly with exit 0. Successful maintenance exits 0; an `index` run that leaves the index stale (writer busy, a previously indexed root or a `--root` path missing, a source that cannot be read, or a log that moved or was deleted while it ran) exits 2 with its normal records and no `error`.
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Data, or maintenance that succeeded, such as an `archive pack` with nothing to add. Also when the reader closed stdout early, as `head` does |
+| 1 | No data. Whether that shows absence is in the status, not in the code |
+| 2 | An error, which says what to do next. Also `sessidx` without arguments, which prints the help; an `index` that leaves the index stale, with its normal records and no `error`; `archive pack` that left a session out; and `archive verify` that found damage |
+
+Nothing stands only on stderr.
 
 ### Text
 
-The first and the last line of a page are the same status line. It starts with `sessidx VERB: `, says what is on the page, and ends in one of:
+The first and the last line of a page are the same status line:
 
 ```text
 sessidx search: 3 sessions · complete
@@ -40,17 +35,46 @@ sessidx grep: 0 matching records in 214,008 read · INCOMPLETE: CAUSE; WHAT TO D
 sessidx show: ERROR: CAUSE; WHAT TO DO
 ```
 
-What follows `more:`, always last, is the whole command that shows the rest, with every option of the call, so it can be run as it is in bash or zsh, or, for a search whose page is full, what to change. An error is a single line. Every line of stored text is indented and stored text never stands on a status line, so a log that quotes Sessidx cannot pass for a status. Control characters other than newline and tab are left out of stored text.
+What follows `more:`, always last, is the whole command that shows the rest, with every option of the call, to be run as it is in bash or zsh. For a search whose page is full it says instead what to change. An error is a single line.
 
-A page is at most 24 KiB, status lines included, which Claude Code, Codex, and Pi show an agent whole. Only a `search` session or a `grep` match whose own fields, such as a `cwd` of kilobytes, pass a page is shown whole beyond it, and `--root` paths that add up to kilobytes can carry its status lines past it.
+Every line of stored text is indented, and none stands on a status line, so a log that quotes Sessidx cannot pass for a status. Control characters other than newline and tab are left out of stored text. Times are UTC. A record is named by its [reference](#sessions), `SESSION:LINE`.
 
-Times are UTC. A session is named by its ID, and a record by the reference `SESSION:LINE`; where an ID names several transcripts, the path stands in its place, so what is printed always opens (see [Sessions](#sessions)).
+A page is at most 24 KiB, status lines included. Only a `search` session or a `grep` match whose own fields pass a page, such as a `cwd` of kilobytes, is shown whole beyond it, and `--root` paths that add up to kilobytes can carry the status lines past it.
 
 ### JSON Lines
 
-With `--json` a page is a `begin` record, one record per item, and an `end` record, from the same result as the text. Both `begin` and `end` carry `complete`, `stale`, `returned`, the number of data records between them, and `more`, whether there is a way to more; `search` and `memory` also `matched_sessions` or `matched_sections` and any `ended_by`. `complete` follows the same rule as *complete* in the text, but each form is paged by its own size, so a page of one can end at another record than a page of the other. `stale` is `false` when the command's refresh reached every source before it answered, `true` when it did not, and `null` where no refresh ran. `end` adds what the text says after `more:` and `INCOMPLETE:`, namely `next_command`, or `advice` where no command alone shows the rest, and `incomplete`, the list of causes, each with what to do. It also has `next`, the cursor of a page that goes on by one, `searched`, `unavailable_ranges`, and `refresh`. The page limit covers the data records alone.
+With `--json`, a page is a `begin` record, one record for each item, and an `end` record. The 24 KiB then cover the item records alone, so a page can end at another item than the text would.
 
-`sql` and `count` print each row as the object itself, between two records that a column cannot be taken for, because a result column named `sessidx` is refused:
+`type` names what a record is:
+
+| Command | Item records |
+| --- | --- |
+| `search` | `session`, with its excerpts in `hits` |
+| `grep` | `hit` |
+| `memory` | `memory` |
+| `show` | `session` or `target` for what was opened, then `event` (a message, call, or result), `calls` (the calls between two messages), `record` (from `--raw`, or a record without an event), `omitted` (texts left out of a record too long for a page), and `error` for a target that did not open |
+
+These fields say how far an answer goes:
+
+| Field | In | Meaning |
+| --- | --- | --- |
+| `complete` | both | As *complete* above |
+| `stale` | both | `false` when the refresh reached every source, `true` when it did not, `null` where none ran |
+| `returned` | both | The number of item records |
+| `more` | both | Whether there is a way to more |
+| `matched_sessions`, `matched_sections` | both | How many `search` or `memory` found |
+| `ended_by` | both | Why `search` or `memory` returned fewer than that |
+| `next_command` | `end` | The command that shows the rest |
+| `advice` | `end` | What to change, where no command alone shows the rest |
+| `incomplete` | `end` | The causes, each with what to do |
+| `next` | `end` | The cursor, for a page that goes on by one |
+| `unavailable_ranges` | `end` | Records that could not be read from their log |
+| `searched` | `end` | What was read, see below |
+| `refresh` | `end` | See [Refresh](#refresh) |
+
+A text that a page or an excerpt cut has an entry in the record's `cut`: `{"field":"/text","bytes":B,"offset":O,"kept":K}` says that the whole text is `B` bytes and the record holds `K` of them from `O`. A piece ends on a UTF-8 boundary.
+
+`sql` and `count` print each row as an object of its own, between two records that no row can be taken for, because a result column named `sessidx` is refused. They are not paged. Their `end` holds the fields of `refresh` that are not at their default, and [`not_recorded`](#what-an-agent-does-not-record):
 
 ```json
 {"sessidx":"begin","rows":1,"complete":true,"stale":false}
@@ -58,122 +82,234 @@ With `--json` a page is a `begin` record, one record per item, and an `end` reco
 {"sessidx":"end","rows":1,"complete":true,"stale":false}
 ```
 
-Their `end` also holds what is not at its default: the fields of `refresh`, and `not_recorded`. Their output is not paged.
+`index`, `doctor`, `archive`, and `skill install` print records with a `type` and one `end`.
 
-`index`, `doctor`, `archive`, and `skill install` print records with a `type` and one `end`. An error is one `end` record with `error`, `complete=false`, `stale=null`, `next=null`, and zero `searched` counts; that of `sql` and `count` is `{"sessidx":"end","complete":false,"stale":null,"error":"..."}`.
+An error is one `end` record with `error`, `complete` false, and `stale` null.
 
-A text cut by a page or an excerpt has an entry in `cut`: `{"field":"/text","bytes":B,"offset":O,"kept":K}` says that the whole text is `B` bytes and the record holds `K` of them from `O`, ending on a UTF-8 boundary.
+`searched` has `returned`, the number of data records written, and `records`, what was read in the unit that `unit` names. Neither is an estimate of SQLite's work:
 
-`searched.returned` is the number of data records written (for `index`, the source records it indexed). `searched.records` counts the unit that `searched.unit` names, as observed, not as an estimate of SQLite pages or of all underlying events examined; `sql` and `count` give `rows` instead:
-
-- `session_hits` (`search`): hits inside the returned sessions.
-- `sessions` (`search` without terms): the sessions listed.
-- `source_ranges` (`grep`): attempted ranges; `searched.bytes` is the total read from those that could be read.
-- `texts` (`show`): messages, calls, results, and records read for the page; `searched.bytes` is their size.
-- `memory_sections` (`memory`): Markdown sections read; `searched.bytes` and `searched.files` are the bytes and files read.
-- `source_records` (`index`).
-- `diagnostic` (`doctor`), which counts none.
-- `archive_members` (`archive`): the files in the packs written or verified, or the files restored; `searched.bytes` is their decoded size and `searched.returned` the number of packs.
-- `skill_paths` (`skill install`): the two skill paths linked, even when they are one link.
-
-`refresh` reports:
-
-- `records` and `files_changed`: what this run indexed.
-- `deferred_tails`: files whose final record has no newline and so is not indexed yet. In an archived log it stays that way.
-- `parse_errors`: the total over the whole index. The log that `continuation` names counts only as far as it has been read.
-- `sources`, when one is in trouble (see [Sources and database](#sources-and-database)), `writer_busy`, and `stale`.
-- `continuation`: the file where a refresh with a budget stopped, or a log that moved or was deleted after the refresh had listed it.
+| `unit` | Counts |
+| --- | --- |
+| `session_hits` | `search`: hits inside the returned sessions |
+| `sessions` | `search` without terms: the sessions listed |
+| `source_ranges` | `grep`: records it tried to read; `bytes` is the size of those it could |
+| `texts` | `show`: messages, calls, results, and records read; `bytes` is their size |
+| `memory_sections` | `memory`: sections read; `bytes` and `files` are what they came from |
+| `source_records` | `index`: records indexed, which `returned` repeats |
+| `archive_members` | `archive`: files written, verified, or restored; `bytes` is their decoded size and `returned` the number of packs |
+| `skill_paths` | `skill install`: the two paths linked, even when they are one link |
+| `diagnostic` | `doctor`, which counts none |
 
 ## Sources and database
 
-The default database is `~/.cache/sessidx/index.db`. Discovery reads `~/.claude/projects`, `~/.codex/sessions`, `~/.codex/archived_sessions` (where Codex moves an archived thread's file), `~/.pi/agent/sessions`, `~/.gemini/antigravity-cli`, `~/.copilot/session-state` (not `history-session-state/`, which Copilot CLI wrote before 0.0.342, October 2025, and moves when the session is resumed), `~/.local/share/opencode/opencode.db` (OpenCode 2), and the shell log `~/.local/state/zsh/commands.tsv` (see [Typed commands](#typed-commands)); a root that is itself a symbolic link to a directory is followed, but links inside a root are not. Of Antigravity CLI each conversation with a `conversations/<id>.db` is read, from its log under `brain/`, its directory from `conversation_summaries.db`, which is read through a private APFS clone, and not the `.pb` files that agy before 1.0.4 wrote. Session logs are `*.jsonl`, and Codex's compressed `*.jsonl.zst` rollouts are reported under their `.jsonl` path, which may not exist on disk; read such a record with `show`. A root you do not have, such as an agent you do not use, the Codex archive before the first archived thread, or a shell log no hook writes, is skipped and not named. A text status names each root with trouble, and `end.refresh.sources` holds one entry per root (for unreadable files under it, `reason` gives their number and the first path), as `{"source","path","status","reason"}`, and is absent when all is well; `reason` says what is wrong and what to do. `status` is `changed` when the newest five sessions of an agent that hold ten records or more, among its newest fifty by the time of their first record, all have no message from a user or another agent, or all no reply and no call, or all calls and never a result, or none has token usage although earlier ones did, or when the newest five conversations of Antigravity CLI have no log: its program may write a form this version does not know, and the answer is incomplete, not stale. It is `missing` for a path given with `--root` that is not there, for a root that held sessions and is gone, and, when `--agent` names an agent none of whose default roots exists, for that agent; `unreadable` is for a root, a directory below it, or a session file that the process cannot look up, list, or open. What was indexed from it before stays. `missing` and `unreadable` make the answer incomplete and stale. With `--agent`, only the sources of the agents asked for are named, an `--agent` that the `--root` list has no root for is an error before anything is read, and a `sql` statement that reads `typed_commands` when `--root` gives no shell root is an error without rows. A directory that held indexed sessions and is gone, or one that cannot be read, also makes `index --full`, and an `index` that replaces an earlier index, refuse to run until it is back and readable, or left out of `--root`. The shell log is named only when the `sql` statement reads `typed_commands`, directly or through a view, or when `--root shell=PATH` was given; a default shell log that does not exist is then `missing` like any other. Only the shell log a command reads has rows, so a deleted shell log loses its rows, and one moved and passed with `--root shell=PATH` is counted once, at its new path. `--db PATH` selects another database and repeatable `--root SOURCE=PATH` replaces all default roots, where `SOURCE` is `claude`, `codex`, `pi`, `agy`, `copilot`, or `opencode` for a session directory and `shell` for a shell log file, so pass both Codex directories to keep archived threads and `shell=PATH` to keep a shell log; later commands, including the recovery commands below, need the same flags. Rows read from a root that a call does not name stay in that database and in its answers, and are not checked for changes; a database of its own (`--db`) holds only what its roots gave. An `--agent` name Sessidx does not read is an error that lists those it reads. `doctor` adds `sources`, one entry per root, well or not: `source`, `product`, `level` (`full`, or `lookup` for a reader checked less), `path`, `status` (`ok`, `not_found`, `missing`, `unreadable`, `unsupported`, or `changed`), `reason`, `files`, `sessions`, `newest`, the time of its newest indexed record, and `not_recorded`. An index that an earlier Sessidx wrote, with another schema, fails every command that reads it with one instruction, `run sessidx index`. `index` replaces it from the raw logs under the writer lock; a long history takes minutes, and a run that is cut off goes on when `index` runs again, without reading the finished transcripts again. Until it finishes, queries answer from what it has indexed so far, with `complete=false`. No query replaces an index. A database that a newer Sessidx wrote, or that is not a Sessidx index, fails every command that opens it, `index` and `index --full` included, and is left as it is; the error names the file and the way out.
+Without `--root`, Sessidx reads these places below the home directory:
 
-For Antigravity CLI, `cwd` stays NULL until Sessidx can read a summary with a local directory. A missing directory leaves the session out of `--cwd` results even when `complete` is true. A refresh checks again when the summary database changes, even if the log has stopped growing.
+| `SOURCE` | Default | What is read there |
+| --- | --- | --- |
+| `claude` | `.claude/projects` | `*.jsonl` |
+| `codex` | `.codex/sessions` and `.codex/archived_sessions` | `*.jsonl` and `*.jsonl.zst`. A compressed rollout is reported under its `.jsonl` path, which may not exist on disk; read it with `show` |
+| `pi` | `.pi/agent/sessions` | `*.jsonl` |
+| `agy` | `.gemini/antigravity-cli` | The log under `brain/` of each conversation that has a `conversations/<id>.db`, and its directory from `conversation_summaries.db`. Not the `.pb` files that agy before 1.0.4 wrote |
+| `copilot` | `.copilot/session-state` | Each session's `events.jsonl`. Not `history-session-state/`, which Copilot CLI wrote before 0.0.342 (October 2025) and moves when the session is resumed |
+| `opencode` | `.local/share/opencode` | `opencode.db` of OpenCode 2, which must be on the same APFS volume as the index |
+| `shell` | `.local/state/zsh/commands.tsv` | The log of [typed commands](#typed-commands), a file |
 
-For `--root opencode=DIR`, Sessidx looks only for `DIR/opencode.db`. A directory without that file is empty. The database and index must share an APFS volume. A busy or unreadable database leaves earlier rows in place and the answer stale. A database of OpenCode 1, with `session` but no `session_v2`, or of an OpenCode 2 from before its upgrade of 2026-10-29 is `unsupported`. Start a current OpenCode 2 once to convert it. The answer names the skipped source and stays complete unless you requested it with `--agent opencode`.
+A root that is a symbolic link is followed; links inside a root are not.
+
+`--root SOURCE=PATH` replaces all defaults, so pass both Codex directories to keep archived threads, and `shell=PATH` to keep a shell log. Give later commands the same `--root` and `--db`. Rows from a root that a call does not name stay in the index and in its answers and are not checked for changes, so use a database of its own (`--db`) for an answer about one root alone. An `--agent` for which no `--root` was given, and a `sql` statement that reads `typed_commands` without a shell root, are errors.
+
+The default database is `~/.cache/sessidx/index.db`.
+
+A default root that never held a session is skipped without a word. A source in trouble is named in the text status and in `end.refresh.sources`, as `{"source","path","status","reason"}`; the list is absent when all is well. `reason` says what is wrong and what to do:
+
+| `status` | When | The answer |
+| --- | --- | --- |
+| `missing` | A path given with `--root` is not there; a root that held sessions is gone; or `--agent` names an agent none of whose default roots exists | Incomplete and stale. What was indexed stays |
+| `unreadable` | A root, a directory below it, or a session file cannot be looked up, listed, or opened. For files, `reason` has their number and the first path | Incomplete and stale. What was indexed stays |
+| `changed` | An agent's newest sessions all lack something they always had, such as a reply, a call's result, or token usage, so its program may write a form that this version does not know | Incomplete, not stale |
+| `unsupported` | The database is of OpenCode 1, or of an OpenCode 2 from before its upgrade of 2026-10-29. Start a current OpenCode 2 once to convert it | Complete, unless `--agent opencode` asked for it |
+
+With `--agent`, only the sources of those agents are named. The shell log is named only when a statement reads `typed_commands` or `--root shell=PATH` was given, and is then `missing` also at its default path. A shell log that was deleted loses its rows, and one that moved counts once, at its new path.
+
+For Antigravity CLI, `cwd` is NULL until its summary database states a local directory. Such a session is absent from `--cwd` results even when `complete` is true.
+
+## Refresh
+
+`search`, `grep`, `show`, `count`, `sql`, and `doctor` first index what is new or changed, with a budget of two seconds, and then answer from what is committed. `index` does the same without a limit. After the refresh, `search` and `sql` have two seconds of their own and a page of `grep` five. A single file or SQLite operation can run past a limit.
+
+`refresh` reports:
+
+| Field | Meaning |
+| --- | --- |
+| `records`, `files_changed` | What this run indexed |
+| `stale` | The refresh did not reach everything |
+| `writer_busy` | Another process was writing until the time ran out. `index` does not wait for one |
+| `continuation` | The file where the refresh stopped, or a log that moved or was deleted while it ran |
+| `sources` | The sources [in trouble](#sources-and-database) |
+| `deferred_tails` | Files whose last record has no newline yet and is not indexed. This does not make an answer stale |
+| `parse_errors` | Records in the whole index that did not parse or are over 16 MiB |
+
+When a query reports `stale` with a `continuation`, `sessidx index` finishes the work at once.
+
+After an upgrade, what an earlier version indexed can need more work:
+
+- **Logs are read differently**: queries reindex the older transcripts within their two seconds, and until all are done, answer from the earlier rows and say `stale`.
+- **An index of the database differs**: until `sessidx index` builds it, queries add no new records and say `stale`.
+- **The tables differ**: every command that reads the index fails and says to run `sessidx index`, which rebuilds it from the logs. That takes minutes for a long history. A run that was cut off goes on when it is started again, and until it finishes, answers have `complete` false.
+
+`index --full` rebuilds the index on purpose. Either rebuild refuses while a directory or a [pack](#archive) that gave rows is gone, damaged, or unreadable, until it is back or `--root` or `--archive` names only what remains. A database that a newer Sessidx or another program wrote is left as it is, and every command that opens it fails with the way out.
+
+`index` also compacts the database when most of it is new, which needs free disk space of up to twice its size. When that fails, the index still answers, and the error says so. Queries never compact, so an index that only queries refresh gets slower to read until `index` runs.
 
 ## Sessions
 
-A session is one conversation under the ID its agent gave it, and a transcript is that session as stored at one `path`: one per session as a rule, several when Codex goes on with a thread in a new rollout file. A record is one entry the agent wrote in a transcript, a line of a log or a numbered record of a database, and its number there is its line. An event is one thing Sessidx understood in a record, such as a message, a tool call, or its result; a record can hold several or none.
+- A **session** is one conversation under the ID its agent gave it.
+- A **transcript** is that session as stored at one `path`. A session can have several, as when Codex goes on with a thread in a new file.
+- A **record** is one entry in a transcript: a line of a log, or a numbered record of a database. Its number is its line.
+- An **event** is one thing Sessidx understood in a record, such as a message, a tool call, or its result. A record can hold several or none.
 
-For OpenCode 2, `path` is `<database>#<session ID>` and `line_no` is the message's `seq`, which may start at zero and have gaps. A reference such as `/data/opencode.db#ses_demo:7` works like any other. `show --raw` and `grep` read the message and its ordered parts as one JSON record and check its digest. An undone turn or deleted session can invalidate a reference.
+A reference names a record as `SESSION:LINE` and several as `SESSION:A-B`, where `SESSION` is an ID or a path. Sessidx prints the ID when exactly one transcript has it, and the path otherwise, so what it prints opens. `PATH:LINE` always works; an ID that has come to name several transcripts since is refused with their paths.
 
-A reference names a record as `SESSION:LINE` and several as `SESSION:A-B`, where `SESSION` is a session ID or a transcript path. What Sessidx prints uses the ID when exactly one transcript has it, and the path otherwise. An ID that has come to name several transcripts since is refused with their paths, as below. `PATH:LINE` always works.
+For OpenCode 2, the path is `<database>#<session ID>` and the line is the message's `seq`, which can start at zero and have gaps. An undone turn or a deleted session can invalidate a reference.
 
-The ID comes from the transcript's own header or name, never from history copied into it: the Codex thread ID in its first `session_meta`, the Pi ID in its session header, the Claude session ID that names a main transcript, the directory name of an Antigravity CLI conversation (which is read while `conversations/<id>.db` exists), the ID in OpenCode’s `session_v2`, the directory name of a Copilot CLI session, whose subagents have no session of their own and record in it, or the `agentId` of a Claude subagent transcript, whose `parent_session_id` is the session that spawned it. A copied event belongs to the transcript it appears in; counts still use only its first copy. `session_kind` is `main` for a session started on its own and `subagent` for one spawned by another session of the same agent, from native evidence only: Claude `agentId` or `isSidechain`, Codex `session_meta.source`, Pi, which has no subagents, the message that opens an Antigravity CLI log, whose sender is a subagent's `parent_session_id`, Copilot CLI, whose sessions are all `main`, and OpenCode, whose subagents have a `parent_id` and whose forks are main sessions with the original as `parent_session_id`; otherwise it is `unknown`. `cwd` is the directory the session started in, and `started_at` its first timestamp.
+`--session`, `sql --bind-session`, and a `show` target take a whole ID, a path, or a `codex://threads/` link, never a prefix. The first two take a reference too and use its session.
 
-A session selector (`--session`, `sql --bind-session`, or a `show` target) is a whole session ID, transcript path, or `codex://threads/` link, never a prefix; `--session` and `--bind-session` take a reference too and use its session. A path names one transcript. An ID or link that names several transcripts with the same parent reads them all, in the order they began; with different parents, as when a Claude agent ID, unique only within its parent, repeats, they are different sessions: it fails, says so, and lists their paths, so pass the one you mean. A selector that names no indexed transcript fails with an error that names it: the transcript is not indexed yet, which `index` finishes, or was deleted, or its log moved, as Codex moves a rollout when a thread is archived; the session ID in the file name opens it wherever it is, and `search` or `sql` finds an indexed session's ID.
+- A path names one transcript.
+- An ID or a link that names several transcripts with the same parent reads them all, in the order they began. With different parents they are different sessions, as when the ID of a Claude Code subagent repeats: the command fails and lists their paths.
+- One that names none fails. The transcript is not indexed yet, was deleted, or moved, as Codex moves a rollout when a thread is archived; its session ID finds it wherever it is.
+
+`session_kind` is `main` for a session started on its own, `subagent` for one that a session of the same agent spawned, and `unknown` where the log does not say. `parent_session_id` is the session that spawned it or that it was forked from. A subagent of Copilot CLI has no session of its own and is recorded in its parent's. `cwd` is the directory where the session started, and `started_at` its first timestamp.
 
 ## Commands
 
 ### search
 
-`search 'TERMS'` finds the sessions that hold the terms. A term is a word or a `"quoted phrase"`, whose words must follow one another. Every term must be found, unless `OR` separates alternatives: `A B OR C` is `(A and B) or C`, and `A (B OR C)` is `A` with either of the others. Parentheses can be nested and stand next to each other, as in `(A OR B) (C OR D)`. The status says how a query with `OR` was read. When a query without parentheses has several terms before the first `OR` and one in every other alternative, as `A B OR C`, a line under the status gives the command for `A (B OR C)`, and `end` has it as `other_reading`. `AND` between terms changes nothing. A bare `NOT`, an `OR` with a term missing on one side, in a query with `OR` a group that is not closed or a `)` that closes nothing, and parentheses that stand for more than 64 alternatives are errors that say what to write instead; lowercase and quoted forms are ordinary words. A parenthesis inside a word, as in `main()` or `bar(`, is a part of it. Parentheses group only in a query with an `OR` that stands between spaces: in any other, such as a pasted `(NOT NULL constraint failed)`, they are punctuation, and only spaces part words. What the status and the other reading print is a query that is read the same way, so a term that holds a parenthesis is quoted there; one that also holds a quotation mark cannot be, so with an unpaired parenthesis, as in `bar("x`, it may be refused or read otherwise. Latin terms match whole words, and Chinese matches as written, as a phrase. Punctuation is not indexed: a term of punctuation alone is passed over, and a query of nothing else is an error.
+`search 'TERMS'` finds the sessions that hold the terms:
+
+- A term is a word or a `"quoted phrase"`. Latin terms match whole words, and Chinese matches as written. Punctuation is not indexed: a term of punctuation alone is passed over, and a query of nothing else is an error.
+- Every term must be found. `OR` separates alternatives and binds last: `A B OR C` is `(A and B) or C`, and `A (B OR C)` is `A` with either of the others. Parentheses can be nested, to at most 64 alternatives. `AND` changes nothing, and a bare `NOT`, or an `OR` without a term on both sides, is an error. Lowercase and quoted forms are ordinary words.
+- Parentheses group only in a query with a bare `OR`, and only where a term can start. Everywhere else, as in `main()` or a pasted `(NOT NULL constraint failed)`, they are punctuation. In a query with `OR`, a group that is not closed, and a `)` that closes nothing, are errors.
+- The status says how a query with `OR` was read, and `read_as` in JSON. For the form `A B OR C`, a line under the status gives the command for `A (B OR C)`, and `other_reading` in JSON.
 
 A session matches when each term of an alternative occurs in some text of its transcript that passes every filter. Results come in two groups:
 
-1. Sessions where one text holds all terms of an alternative, ordered by the relevance (BM25) of the best such text, then by the time of the last text that matches, newest first.
-2. Sessions that hold the terms only across several texts, ordered by the sum of the best score of each term, then newest first. They are looked for when the first group has fewer than `--limit` sessions; a page that did not look for them says so, whatever ended it. `matched_across` in `--json` counts them, and is null when they were not looked for.
+1. Sessions where one text holds all terms of an alternative, by the relevance (BM25) of the best such text, then newest first.
+2. Sessions that hold the terms only across several texts, by the sum of the best score of each term, then newest first. They are looked for when the first group has fewer than `--limit` sessions, and a page that did not look for them says so. `matched_across` counts them, and is null when they were not looked for.
 
 Each result gives its place among those found, the agent, the kind of session, the times of its first and last record, its directory, and its number of messages, then what it was first asked (`about`), its reference, and up to three excerpts. A page first gives every session its best excerpt and then fills what room is left with further ones, from the first session on; a session says how many of its matches it shows. `about` is the first 160 characters of the first user message that no program injected or, without one, of the first message from another agent. An excerpt is at most 512 bytes around the matches of a text, with `OR` those of an alternative that it holds, under the reference of its record with its speaker, tool, and time; in the second group it is the best text of a term and says `has: TERM`, the rarest term first, and the session says how many of the terms it shows. Where a user's message goes on after its excerpt, `ends:` gives how it ends (`ending` in `--json`): what follows the excerpt, on one line, or the last 80 characters of that behind a `…`. The excerpt can lie in text that the user pasted, and what they say about it mostly stands at the end. A message whose end the log does not hold has none.
 
-Search covers redacted messages, tool inputs, and the first 2 KiB of tool results or diagnostic attachments (`tool_output_prefix_bytes`). It does not cover the text that an agent's own program put into the user's role, such as a reminder, an instruction file, or a skill, nor the requests in a Codex review thread, which quote the session under review; `grep`, `show`, and `sql` read them. Lookup identifiers (absolute, relative and dotfile paths and `path:line` locators, versioned names such as model IDs, hex, UUIDs, code identifiers and command-line flags) stay searchable. `search` and `grep` pass over the record of a tool call whose shell command runs `sessidx` until its transcript holds the call's result, so the agent's own running lookup, which the query's refresh indexed, does not match itself; `show` and `sql` read that record. A `sessidx` run inside a `bash -c` string is not parsed, so its call is not passed over, and a call whose transcript never records its result, as when the agent was stopped, stays passed over.
+Search covers redacted messages, tool inputs, and the first 2 KiB of tool results (`tool_output_prefix_bytes`). It does not cover text that an agent's own program put into the user's role, such as a reminder, an instruction file, or a skill, nor the requests in a Codex review thread, which quote the session under review; `grep`, `show`, and `sql` read them. `search` and `grep` also pass over a tool call that runs `sessidx` until its result is in the log, so a lookup does not find itself.
 
-`search` returns one page and no cursor. When it returns fewer sessions than match (`matched_sessions`), `ended_by` names the cause: `limit`, which a higher `--limit` lifts; `page_size`, when the page was full first, so that only other terms or a filter change which sessions are shown; or `deadline`, when the time ran out while the second group was looked for, which makes the answer incomplete. A search whose first group cannot be ranked within two seconds fails, because a ranked page cannot be partial; its error says to run `sessidx index` when most of the index was written since it was last compacted, and otherwise to search again and then add distinctive terms. Filters do not shorten a search, because each match is read before they apply. Running a search again can rank sessions differently, because appends change the statistics.
+`search` returns one page and no cursor. When it returns fewer sessions than match, `ended_by` is one of:
 
-A search that finds nothing says why, as far as it can tell: the terms that no indexed text holds (`unknown_terms`); those that are the ID of a session, with the command that reads it (`session_ids`); the number of sessions the terms match without the filters and, for each filter given, without that one, with the command to run (`filtered_out`, as `{"sessions":N,"without":{"--cwd":A}}`, left out when counting would pass the two-second limit); and what `search` does not read, with the `grep` command for the same scope.
+- `limit`: a higher `--limit` shows more.
+- `page_size`: the page was full first, so only other terms or a filter change what is shown.
+- `deadline`: the time ran out while the second group was looked for. The answer is incomplete.
 
-`search` without terms lists the sessions that pass the filters, newest last record first, without excerpts. A time filter keeps those that began or have a record in it, and `--role` those with an event of that role. It leaves out the sessions of subagents unless `--session-kind` or `--session` names them, and says how many (`subagents_left_out`). With `--until` a session that went on afterwards counts as ending then.
+A search that cannot rank its first group in time fails, since a ranked page cannot be partial. Filters do not make a search faster. The same search can rank differently later, because new text changes the statistics.
+
+A search that finds nothing says why, as far as it can tell:
+
+- `unknown_terms`: the terms that no indexed text holds.
+- `session_ids`: the terms that are the ID of a session, with the command that reads it.
+- `filtered_out`: how many sessions match without the filters, and without each one, as `{"sessions":N,"without":{"--cwd":A}}`. It is absent when counting takes too long.
+- What `search` does not read, with the `grep` command for the same scope.
+
+`search` without terms lists the sessions that pass the filters, newest last record first, without excerpts. A time filter keeps those that began or have a record in it, and `--role` those with an event of that role. With `--until`, a session that went on afterwards counts as ending then. Subagents' sessions are left out unless `--session-kind` or `--session` asks for them; `subagents_left_out` counts them.
 
 ### show
 
 `show TARGET...` reads what each target names, in the order given:
 
-- `show SESSION` prints the conversation: the messages of the user, the assistant, and other agents, without injected text, and the tool calls between two messages as one line with the number of calls of each tool, how many failed, and the range that opens them. A header gives the agent, kind, times, directory, number of messages, path, whether the session is [archived](#archive), model, and last line. An ID or link with several transcripts reads them all, in the order they began. `--role user|assistant` prints one speaker's messages, `--full` prints messages whole however many pages that takes, and `--from LINE` starts at that line.
-- `show SESSION:A-B` prints everything between two lines: messages, injected text marked as such, tool calls, and results. `--full` prints them whole and reads a tool's output from the log; without it, an output is at most the 2 KiB that the index holds.
-- `show SESSION:LINE` prints that record whole. The output of a tool is read whole from the log, not from the 2 KiB that the index holds. A result names its call, and a call its results; `asked` is the last user message before the record. `--around N` adds N records on each side, cut as in a range; it counts records and not numbers, since the numbers of an agent's records can have gaps.
+- `show SESSION` prints the conversation: the messages of the user, the assistant, and other agents, without injected text. The tool calls between two messages are one line with the number of calls of each tool, how many failed, and the range that opens them. `--full` prints messages whole.
+- `show SESSION:A-B` prints everything between two lines: messages, injected text marked as such, tool calls, and results. An output is at most the 2 KiB that the index holds; `--full` reads it whole from the log.
+- `show SESSION:LINE` prints that record whole, tool output included. A result names its call, and a call its results; `asked` is the last user message before the record. `--around N` adds N records on each side, cut as in a range. It counts records and not numbers, which can have gaps.
 
-Without `--full`, a page of a conversation or a range cuts long texts where it is short of room. When it holds everything that was asked for, no text is cut if all fit whole, and otherwise the longer ones are cut to one length, the longest that fits. When it goes on with `more:`, each text longer than 500 characters is cut to that. The heading of a cut text says `N of M characters`, and that of a longer tool output, of which all that the index holds is shown, `the first N bytes`; in `--json` the first has `cut` and the second `truncated`.
+`--raw` prints the redacted records in the agent's own JSON shape instead. An option that a target has no use for, such as `--around` with a session, is an error.
 
-`--raw` prints the redacted records in the agent's own JSON shape instead, for each kind of target. A call's input otherwise stands with each argument on lines of its own.
+Without `--full`, a page of a conversation or a range cuts long texts when room is short: to the longest length that fits everything asked for, or to 500 characters each when the page goes on with `more:`. The heading of a cut text says `N of M characters`, and in JSON it has `cut`. Where the index holds only the start of a tool output, the heading says `the first N bytes`, and JSON has `truncated`.
 
-A page that is full goes on with the command after `more:`: a session with `--from`, a range as a smaller range, a record longer than a page with `--cursor`, and the targets not reached yet by name. A record that cannot fit beside others starts the next page; where a view cuts a record that would fill a page alone, the answer is incomplete and names the command that prints the record whole. A record that changes before its next part is shown makes that page fail and name the reference to open again, because parts of two versions do not join.
+A full page goes on with the command after `more:`: a session with `--from`, a range as a smaller range, a record longer than a page with `--cursor`, and the targets not reached yet by name. A view that cuts a record too long for a page is incomplete and names the command that prints it whole. When a record changes before its next part is shown, that page fails and names the reference to open again.
 
-A target that cannot be opened has its error in its place, the others are shown, and the answer is incomplete; when no target opens, the exit code is 2. A record that the index does not hold, that did not parse, or that is over 16 MiB fails with the reason. When the log of a tool output cannot be read, or its record alone does not say that it is one, as for the report of a background command of OpenCode 2, the 2 KiB from the index stand in its place and the answer is incomplete; with `--raw`, such a record inside a session or a range has `unavailable` with the reason. An option that the target has no use for, such as `--around` with a session, is an error.
+A target that cannot be opened has its error in its place, the others are shown, and the answer is incomplete; when none opens, the exit code is 2. A record fails that the index does not hold, that did not parse, or that is over 16 MiB. When a tool output cannot be read from its log, the 2 KiB from the index stand in its place and the answer is incomplete; with `--raw`, the record has `unavailable` with the reason.
 
 ### grep
 
-`grep 'REGEX'` matches a regular expression against the bytes of each record in the log, before redaction, and prints the matching records in the order of the log. An [archived](#archive) session no longer holds the reasoning that only its vendor can read, so a pattern finds nothing in that. `(?i)` ignores case. It reads only the records of the sessions that the filters select, all of them without a filter, and each page stops after reading for five seconds or at `--limit`. When the time runs out, the cause says how many records are left at most, unless counting them takes more than 250 ms, so that you can choose between going on and narrowing. Each match is one record with its reference, speaker, and time, and the 512 bytes around the first match in the redacted JSON text of the record, which is whole when it is shorter. That text has its keys sorted and its escapes re-encoded and lacks what redaction removed, so a match in the original bytes can be missing from it: such a hit is still printed, says so (`"match_located":false`), and shows the start of the text. `show` prints the record.
+`grep 'REGEX'` matches a regular expression against the bytes of each record in the log, before redaction (for an archived session, [without some reasoning](#what-a-pack-holds)), and prints the matching records in the order of the log. It reads the records of the sessions that the filters select, all of them without a filter. A page stops at `--limit`, at 24 KiB, or after five seconds, and goes on with the command after `more:`. When the time ran out, the cause says how many records are left at most, unless counting them takes too long.
 
-`--role` takes a record with any event of that role, and for `assistant` also one that states a model request. The role and model of a hit are those of the record's first event; a record without an event that states a model request is `assistant` with that request's model, and any other is `unknown`. `grep` passes over a record that did not parse or is over 16 MiB, which `parse_errors` counts. A record whose source changed since it was indexed cannot be matched until it is indexed again; `unavailable_ranges` counts it, and the answer is incomplete.
+A match is one record with its reference, speaker, time, and the 512 bytes around the first match in its redacted JSON text. That text has its keys sorted and its escapes re-encoded and lacks what redaction removed, so it may not contain the match. Such a hit has `"match_located":false` and shows the start of the text.
 
-A page that ends at the limit, the page size, or the deadline goes on with the command after `more:`, which carries `--cursor`.
+`--role` takes a record with any event of that role, and for `assistant` also one that states a model request. The `role` and `model` of a hit are those of the record's first event, or of its request when it has no event; without either, the role is `unknown`.
+
+`grep` passes over a record that did not parse or is over 16 MiB, which `parse_errors` counts. A record that changed since it was indexed cannot be matched: `unavailable_ranges` counts it, and the answer is incomplete.
 
 ### Filters and pages
 
-Search, grep, and count share the filters listed by `--help`. Filters select results; they do not narrow discovery. `--since` and `--until` take `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM` or the same with seconds, in UTC like every time that is printed, or an RFC 3339 time with its zone. Option values are checked before any refresh: an unknown enum value, a `--limit` outside 1–1000, a repeated `--by` grouping, or a malformed `--since`, `--until`, or `--root`, such as one with an empty path, exits 2 with an error that names the flag and, for a closed set, lists its valid values; there are no aliases.
+`search`, `grep`, and `count` share the filters. They select results and do not narrow what the refresh reads. Options are checked before anything is read: an unknown value, a `--limit` outside 1 to 1000, or a malformed time or root exits 2 with an error that names the option and, for a closed set, its values.
 
-`search`, `grep`, and `memory` default to 20 results. A cursor is an opaque string that belongs to the same command, filters, and, for `show`, first target. A changed query or a rebuilt index requires restarting without it. `grep` reads transcripts in the order in which they were indexed or, with `--session`, began, and its pages together hold what was indexed before the first one: a later page can add a few records written since, shows a replaced record as it is now, and can repeat the first records of a log that moved in between, but never leaves out one that is still there; a transcript still to be read that was deleted or cut short also requires a restart. A cursor of `show` goes on inside one named record, and only a change of that record stops it (see [show](#show)); when its transcript was deleted, it fails as an unmatched selector. Limits bound returned rows, not SQLite's work.
+A cursor is an opaque string for the same command, filters, and, for `show`, first target. After a changed query or a rebuilt index, start again without it. The pages of one `grep` together hold what was indexed before the first:
+
+- A later page can add a few records written since, shows a replaced record as it is now, and can repeat the first records of a log that moved in between.
+- It never leaves out a record that is still there. When a transcript that is still to be read was deleted or cut short, start again.
 
 ### count
 
-`count METRIC` accepts `commands`, `failures`, `denials`, `usage`, or `compactions`. Each row names its `metric`, its groups, the selected `program` if any, and counts named for what they count; the counts of a metric partition its population, and anything outside the population has a name of its own:
+`count METRIC` prints one row for each group of `--by`, with its `metric`, the groups (`agent`, `model`, `role`, `week`, `session_kind`), and any selected `program`. `week` is the ISO week in UTC. Native IDs deduplicate copied history; identical text and retries stay separate. An unknown model or kind is a group of its own.
 
-- `commands` counts static shell syntax sites in tool calls: `sites` that parsed, of which `sites_without_program` have no literal program word (such as `$CMD args`) or one that redaction withheld. `unparsed_calls` counts the shell calls whose syntax did not parse, which are outside `sites` because their sites are unknown. With `--program`, `matching_sites` is the part of `sites` that runs the program. Sites do not prove execution.
-- `failures` counts native tool-call attempts: `calls` = `failed` + `succeeded` + `outcome_unknown`, where a call whose result carries no failure or success evidence has an unknown outcome rather than a successful one. A Claude Code result without `is_error` counts as succeeded, because Claude Code flags every failed result. A recorded nonzero exit code decides the whole call, also where the agent reports success; otherwise `failed` is the agent's own verdict on the whole call. It is not a count of failed commands or tasks, and a denied call can count both here and under `denials`. With `--program`, `calls` holds the calls whose shell syntax names the program, and `calls_with_unresolved_program` counts the other calls with a site whose program is unknown, which might run it.
-- `denials` counts native tool-result events: `results`, of which `denied` carry denial evidence, of which `denied_reason_unknown` have a denial whose reason is unknown. With `--program`, `results` holds the results of calls that name the program, and `results_with_unresolved_program` the other results whose call has a site whose program is unknown.
-- `usage` counts model requests recorded with token usage: `requests`, each once under its own model, and `passes`, the model passes they ran, each under the pass's model, so an advisor's model can have passes and no requests. A request whose record lists fewer than two passes is one pass. Antigravity CLI states usage in every reply of 1.5.22 and in none of September 2026. Copilot CLI states it for each request in most logs since 1.0.98 (October 2026) and in few earlier ones. The replies of a session without it are not counted here, so a week of either agent without requests need not be a week without use. The token sums `uncached_input_tokens`, `cache_read_tokens`, `cache_write_tokens` (of which `cache_write_5m_tokens` and `cache_write_1h_tokens` where the record splits it), `output_tokens`, and `reasoning_tokens` (part of `output_tokens`) add up over passes; `uncached_input_tokens` excludes cached and cache-written tokens, so `uncached_input_tokens` + `cache_read_tokens` + `cache_write_tokens` is the prompt. Every pass records uncached input and output; `cache_read_tokens_recorded`, `cache_write_tokens_recorded`, `cache_write_5m_tokens_recorded`, `cache_write_1h_tokens_recorded`, and `reasoning_tokens_recorded` count the passes that record the others. Copied Codex running totals from builds that wrote no per-request record count as requests of the transcript that copied them. A call that no record states as a request of its own, such as the one that writes a compaction's summary in Claude Code and Pi, is outside the population.
-- `compactions` counts context compactions: `compactions` = `auto` + `manual` + `trigger_unknown`, with `tokens_before` and `tokens_after`, the context sizes before and after, summed over the `tokens_before_recorded` and `tokens_after_recorded` compactions that state them. A compaction's `model` is the session's model when it happened.
+**`commands`** counts command sites in the syntax of shell tool calls, which do not prove execution.
 
-`failures` counts tool calls and `denials` counts tool-result events; a call that runs several shell commands contributes once to each, not once per command. `--by` takes a comma-separated subset of `agent`, `model`, `role`, `week` (UTC ISO week), and `session_kind`; the default is `agent,model,role,week`, or `agent,model,week` for `usage` and `compactions`, `--by` with no value returns one total row, and an empty value, an empty segment, or a repeated name is an error. Requests and compactions have no speaker and run no program, so `--by role`, `--role`, and `--program` are errors for `usage` and `compactions`. Native IDs deduplicate history; identical text and retries remain separate. Unknown models and session kinds stay explicit. `count` uses canonical events; `doctor` counts stored rows, including inherited copies.
+| Field | Counts |
+| --- | --- |
+| `sites` | Sites that parsed |
+| `sites_without_program` | Of these, the ones without a literal program word, such as `$CMD args`, or with one that redaction withheld |
+| `matching_sites` | With `--program`: of `sites`, the ones that name it |
+| `unparsed_calls` | Outside `sites`: shell calls whose syntax did not parse, so that their sites are unknown |
+
+**`failures`** counts tool calls: `calls` = `failed` + `succeeded` + `outcome_unknown`.
+
+- A recorded nonzero exit code makes the whole call failed, also where the agent reports success. Otherwise `failed` is the agent's own verdict on the call. It is not a count of failed commands or tasks, and a call with several commands counts once.
+- A Claude Code result without `is_error` counts as succeeded, because Claude Code flags every failed result. Any other call without evidence is unknown.
+- A denied call can count here and under `denials`.
+- With `--program`, `calls` holds the calls that name the program, and `calls_with_unresolved_program` the other calls with a site whose program is unknown.
+
+**`denials`** counts tool results.
+
+| Field | Counts |
+| --- | --- |
+| `results` | All results, or with `--program` those of calls that name the program |
+| `denied` | Of these, the ones with evidence of a denial |
+| `denied_reason_unknown` | Of `denied`, the ones without a known reason |
+| `results_with_unresolved_program` | Outside `results`, with `--program`: results of other calls with a site whose program is unknown |
+
+**`usage`** counts model requests whose record states token usage. `requests` counts each once under its own model, and `passes` the model passes they ran, each under the pass's model, so an advisor's model can have passes and no requests. A request whose record lists fewer than two passes is one pass. The sums run over passes:
+
+| Field | Sum of |
+| --- | --- |
+| `uncached_input_tokens` | Input that was neither read from nor written to the cache |
+| `cache_read_tokens` | Input read from the cache |
+| `cache_write_tokens` | Input written to the cache, of which `cache_write_5m_tokens` and `cache_write_1h_tokens` where the record splits it |
+| `output_tokens` | Output |
+| `reasoning_tokens` | The part of `output_tokens` that is reasoning |
+
+The prompt is `uncached_input_tokens` + `cache_read_tokens` + `cache_write_tokens`. Every pass records uncached input and output. `cache_read_tokens_recorded`, `cache_write_tokens_recorded`, `cache_write_5m_tokens_recorded`, `cache_write_1h_tokens_recorded`, and `reasoning_tokens_recorded` count the passes that record the others. [Counts](../skills/sessidx/references/counting.md#what-each-metric-counts) lists the requests whose usage no log states.
+
+**`compactions`** counts context compactions: `compactions` = `auto` + `manual` + `trigger_unknown`. `tokens_before` and `tokens_after` are the context sizes, summed over the `tokens_before_recorded` and `tokens_after_recorded` compactions that state them. `model` is the session's model at the time.
+
+Requests and compactions have no speaker and run no program, so `usage` and `compactions` refuse `--by role`, `--role`, and `--program`.
 
 ### sql
 
-`sql` refreshes like the other queries, then runs one SELECT/WITH read-only and fails instead of returning partial success above 10,000 rows or two seconds. A query still running at two seconds fails with the causes that SQLite's counters for the statement and the plan that ran support, each with a change that returns the same rows. Those the counters confirm come first: automatic indexes whose build stepped through history-sized rows, and whole scans that did. A counter covers the whole statement, so each names every step that could have done that work. Those the plan alone suggests follow, marked "possibly", since a plan shows a step whether or not it ran: a view built whole before the join can search it, the outermost loop reading a relation whole, or each row's `text` or `text_truncated` read through a subquery. When none is supported the error says so. It ends with a bounded summary of the plan (the `detail` lines of `EXPLAIN QUERY PLAN` in order), because `sql` does not accept `EXPLAIN` and the plan shows which step scans a table or drives the join.
+`sql` runs one read-only `SELECT` or `WITH`. It fails above 10,000 rows or two seconds instead of returning a part. A blob is printed as `"[blob omitted]"`, and two columns of the same name are an error.
 
-A query that names a relation or column that does not exist fails with SQLite's message followed by the relations and columns that do exist; a name that an earlier version of the skill taught is answered by the skill this binary ships, `sessidx skill show sql`. Query `sessions`, `events`, `commands`, `denials`, `requests`, `request_passes`, `request_errors`, `compactions`, and `typed_commands`, defined in [`src/schema.sql`](../src/schema.sql), and match words through `fts` as [Full-text matching](#full-text-matching) describes; the other tables and the `_base` views are index storage.
+A query that ran out of time fails with the causes that SQLite's counters and the plan support, each with a change that returns the same rows. Those that the counters confirm come first; those that only the plan suggests are marked "possibly". A summary of the plan follows, because `sql` does not accept `EXPLAIN`. A name that does not exist fails with the relations and columns that do.
 
-To query one session or transcript, pass `--bind-session` a [session selector](#sessions): in the query's read snapshot it binds `:session_id` to the session's ID and `:transcript_id` to its transcript. When the selector names several transcripts of one parent, a query that uses only `:session_id` runs over them, and one that uses `:transcript_id` fails, says that they are parts of one session, and lists their paths in the order they began, to be queried one after the other. Transcripts with different parents fail the selector itself, as above. Only the query restricts rows, as with `WHERE transcript_id = :transcript_id`. A Claude agent ID can repeat under another parent, where `:session_id` matches both, so select a path's rows by `:transcript_id`. Either the option or a parameter without the other fails, as does any other parameter.
+Query `sessions`, `events`, `commands`, `denials`, `requests`, `request_passes`, `request_errors`, `compactions`, and `typed_commands`, defined in [`src/schema.sql`](../src/schema.sql), and words through [`fts`](#full-text-matching). The other tables and the `_base` views are index storage. [Questions for `sessidx sql`](../skills/sessidx/references/sql.md) lists every column and shows how to use them; what follows are the exact values and the edges.
+
+#### One session
+
+`--bind-session` takes a [session](#sessions) and binds `:session_id` to its ID and `:transcript_id` to its transcript, in the snapshot that the query reads. It does not filter: the query has to use them. Either one without the option fails, as does the option without either, and any other parameter.
+
+When the session has several transcripts, a query that uses only `:session_id` runs over them, and one that uses `:transcript_id` fails and lists their paths in the order they began. The ID of a Claude Code subagent can repeat under another parent, where `:session_id` matches both, so select a path's rows by `:transcript_id`.
 
 ```sh
 sessidx sql --bind-session ID "SELECT line_no, ordinal, substr(text, 1, 500) AS preview FROM events WHERE transcript_id = :transcript_id AND kind = 'message' AND role = 'user' AND synthetic = 0 ORDER BY line_no, ordinal LIMIT 20"
@@ -181,113 +317,214 @@ sessidx sql --bind-session ID "SELECT line_no, ordinal, substr(text, 1, 500) AS 
 
 #### Full-text matching
 
-`fts` is the full-text index that `search` reads, with one row per indexed event whose `rowid` is the event's `id`. Select events by words with `id IN (SELECT rowid FROM fts WHERE fts MATCH fts_query('WORDS'))`: `fts_query` returns the expression `search` matches for the same terms, joining terms with AND, keeping double-quoted phrases in order, spacing Chinese as the index stores it, escaping quotes, and reading `OR` and parentheses as `search` does. An event matches only when its own text holds every term of an alternative; nothing is matched across events. A MATCH string written by hand skips that conversion, so an unspaced Chinese phrase in one matches nothing and the result is still complete. The index covers redacted messages, tool inputs, and up to the first 2 KiB of tool result or diagnostic attachment text, without injected text, and `complete=true` covers only that: text past an output's first 2 KiB, quoted in a Codex review thread's request, or replaced by redaction, does not match. It matches whole tokens and phrases, not substrings, so it is not a drop-in for `LIKE`: `deny` does not match `denied`, and prefix queries such as `deny*` are not part of `fts_query`'s contract. To match a substring, use `text LIKE` within a narrowed scope such as one `transcript_id`. `fts.text` reads as NULL; read text from `events`. Each row holds one record's own text, so words that a Claude reply spreads over several records match no row together. For example, count by agent the transcripts that mention both words:
+`fts` is the index that `search` reads, with one row for each indexed event, whose `rowid` is the event's `id`. Its `text` reads as NULL. `fts_query('WORDS')` returns the expression that `search` matches for the same terms:
 
 ```sh
 sessidx sql "SELECT agent, count(DISTINCT transcript_id) AS transcripts, count(*) AS events FROM events WHERE id IN (SELECT rowid FROM fts WHERE fts MATCH fts_query('permission denied')) GROUP BY agent"
 ```
 
+- An event matches only when its own text holds every term of an alternative. Words that a Claude Code reply spreads over several records match no event together.
+- It matches whole words and phrases, so `deny` does not match `denied`. Prefix queries such as `deny*` are not part of the contract. For a substring, use `text LIKE` within one `transcript_id`.
+- A MATCH string written by hand skips the conversion: an unspaced Chinese phrase in it matches nothing, and the result still says `complete`.
+- `complete` covers what the index holds, which is what `search` covers. Text past an output's first 2 KiB, quoted in a Codex review thread, or replaced by redaction does not match.
+
+#### What an agent does not record
+
+What an agent's records do not state is NULL, except that `compactions.trigger` and `session_kind` are then `unknown`, and `synthetic` is 0 for Pi and Antigravity CLI.
+
+`not_recorded` in the `end` of `sql` and `count` maps each relation or `relation.column` that the answer read to the agents that never write it, such as `{"request_errors":["codex"]}`. A zero, a NULL, or a missing group of those agents means not recorded, not none. It is absent when there is nothing to say. `SELECT *` reads every column, and `request_passes` shares the entries of `requests`. `sql` looks at every agent with a session in the index, and `count` at those with a session that passes the filters other than the time window. `doctor` lists the facts for each agent.
+
 #### Sessions and events
 
-Every relation but `sessions` and `typed_commands` has the same columns for the place of a row, after its own ID where it has one: `agent`, `session_id`, `session_kind`, `transcript_id`, `path`, `cwd`, `line_no`, `ts` (UTC), and `model`. `sessions` has one row per transcript, with `parent_session_id`, `started_at`, and the earliest and latest timestamps of its indexed records in `min_ts` and `max_ts`; the log can hold later records not indexed yet, so `max_ts` does not show that a session ended. `archived` is 1 when the file at `path` is gone and the [archive](#archive) holds the log. `count(DISTINCT session_id)` counts conversations, except that a Claude agent ID repeated under another parent counts once. Join `sessions` by `transcript_id`, for the parent and the times.
+`sessions` has one row for each transcript. `min_ts` and `max_ts` are the times of its earliest and latest indexed records, so `max_ts` does not show that a session ended. `archived` is 1 when the file at `path` is gone and the [archive](#archive) holds the log.
 
-`events` has one row per event: `id`, `ordinal` (its order within the record), `role`, `kind` (`message`, `tool_call`, `tool_result`, `server_tool_call`, `server_tool_result`, `tool_output`, or `communication`, a message one agent sent another, whose `role` is `unknown`), `synthetic`, `tool`, `ok`, `ok_source`, `exit_code`, `call_event_id`, `text`, `text_truncated`, and `canonical`. `canonical` is 0 only on a copy of an event already counted elsewhere, such as history a fork copied; `canonical = 1` never hides text. Each text of a Claude reply written as several records is a message of its own. A record without text gives no message, except a quotation in a Codex review thread, which gives an empty one marked `text_truncated`; an output whose entire prefix was withheld has `text=''` and `text_truncated=1` and no full-text document. `tool` is the agent's own name for the tool, so look at an agent's names before filtering by one; its shell commands are all in `commands`. `text` is read only when a query names it.
+`events` has one row for each event:
 
-`synthetic` is 1 when the record shows that the agent's own program put the text into the user's role, such as a reminder, a context block, a notification, or the requests of a Codex review thread. It does not say who wrote the rest. A message from another agent is not marked, because it is a `communication`. Text a person may have typed is `role = 'user' AND synthetic = 0 AND session_kind = 'main'`, and even that can come from a program that drives the agent, such as `claude -p`, `codex exec`, an SDK, or an editor. A subagent's task is not marked. Pi records no sign, so its `synthetic` is always 0.
+- `kind` is `message`, `tool_call`, `tool_result`, `server_tool_call`, `server_tool_result`, `tool_output`, or `communication`, a message from another agent, whose `role` is `unknown`.
+- `ordinal` is its place within the record. Each text of a Claude Code reply written as several records is a message of its own.
+- `canonical` is 0 only on a copy of an event that counts elsewhere, such as history that a fork copied.
+- `synthetic` is 1 when the record shows that the agent's own program put the text into the user's role. It does not say who wrote the rest: a program that drives the agent, such as `claude -p` or an SDK, writes as the user does, and a subagent's task is not marked.
+- `tool` is the agent's own name for the tool. It stands on the call, and on the result only for Pi.
+- `ok` of a `tool_call` is the outcome of its results: 0, 1, or NULL when unknown. A result has its own.
+- `ok_source` names the evidence: `flag` for the agent's own result flag, `exit_code`, `text` for other words of the result, `default` for a Claude Code result without `is_error`, and `none`. It is NULL on kinds without an outcome.
+- `call_event_id` of a `tool_result` is the `id` of its call, which can be in another transcript of the session, and NULL when that is not indexed.
+- `text` is `''` with `text_truncated` 1 when redaction withheld all of an output's start, and for a quotation in a Codex review thread.
 
-A `tool_call` has the outcome of its results in `ok`: 0, 1, or NULL when unknown, as `count failures` classifies it, and its results carry their own. `ok_source` names the evidence: `flag` for the agent's own result flag, `exit_code` for an exit code that Codex, Antigravity CLI, Copilot CLI, or OpenCode states with the result, `text` for other words of the result, `default` for a Claude Code result without `is_error`, which Claude Code writes on every failed result, and `none`; it is NULL on kinds without an outcome. Name the kind when counting failures, because `ok = 0` alone also matches the result. A command that goes on in the background has no outcome at its start in Codex, Antigravity CLI, which states its end as one more result of the call, and Copilot CLI, which states its exit code with the result of a later `read_bash` call, not of the call that started it; Claude Code flags that start as no error, so there `ok = 1` says only that it started. A `tool_result` row's `call_event_id` is the `id` of the call it answers, which can sit in another transcript of the session, and NULL when that call is not indexed; join them in either direction with `c.id = r.call_event_id`.
-
-What an agent's records do not state is NULL, except that `synthetic` of Pi and Antigravity CLI is 0 and that `compactions.trigger` and `session_kind` hold `unknown`, and a relation can have no rows for an agent at all:
-
-| Agent | Not recorded |
-| --- | --- |
-| Claude Code | `events.exit_code`, `compactions.request_id` |
-| Codex | any row of `request_errors`; `request_passes.kind`; `requests.cache_write_5m_tokens` and `cache_write_1h_tokens`; `compactions.trigger`, `tokens_before`, and `tokens_after` |
-| Pi | `events.exit_code`, `events.synthetic`; `request_passes.kind`; `requests.cache_write_5m_tokens`; `request_errors.http_status`, `code`, and `retry_attempt`; `compactions.trigger`, `tokens_after`, and `request_id` |
-| Antigravity CLI | `events.synthetic`; `request_passes.kind`; `denials.class`, `producer`, and `reason_id`; `requests.route`, `route_source`, `cache_write_*`, and `reasoning_tokens`; `request_errors.code`, `route`, and `route_source`; `compactions.trigger`, `tokens_before`, and `tokens_after` |
-| Copilot CLI | `sessions.parent_session_id`; `request_passes.kind`; `denials.class`, `producer`, and `reason_id`; `requests.route`, `route_source`, `cache_write_5m_tokens`, and `cache_write_1h_tokens`; `request_errors.retry_attempt`, `route`, and `route_source` |
-| OpenCode 2 | `request_passes.kind`, `denials.class`, `producer`, and `reason_id`, `requests.cache_write_5m_tokens` and `cache_write_1h_tokens`, `request_errors.retry_attempt`, `compactions.tokens_before`, `tokens_after`, and `request_id` |
-
-The `end` record of `sql` and `count` says so where it matters: `not_recorded` maps each of these facts that the answer read, a relation or `relation.column`, to the agents that never write it, such as `{"request_errors":["codex"]}`, and is absent otherwise. A zero, a NULL or a missing group of those agents means not recorded, not none. `sql` names what the statement reads, through views, common table expressions and subqueries, so `SELECT *` reads every column, and `request_passes` shares the entries of `requests`; `sql` covers every agent with a session in the index. `count` names what its metric sums, for the agents with a session that passes the filters other than the time window. `doctor` lists each agent's facts in its `sources` entries, as `not_recorded`.
+A command that goes on in the background has no outcome at its start in Codex, Antigravity CLI, Copilot CLI, and OpenCode. Antigravity CLI and OpenCode state its end later as a result of the call. Copilot CLI states the exit code with the result of a later `read_bash` call. Claude Code flags the start as no error, so there `ok = 1` says only that the command started.
 
 #### Commands
 
-`commands` has one row per static command site in a shell tool call of any agent: the call's `event_id`, the `site` order within it, `program`, `argv_json`, the call's `ok`, and `canonical`. A site is syntax, not proof that the command ran, and `ok` is the whole call's. `program` is NULL where the command word is not literal or redaction withheld it, and a call whose syntax did not parse, wholly or in part, also has a row with NULL `program` and an `argv_json` of `[]`, which is not a site: a count of sites leaves out `argv_json = '[]'`. Join `event_id` to `events.id`, and count calls with `count(DISTINCT event_id)`.
+`commands` has one row for each command site in a shell call of any agent. `event_id` is the call, `site` the order within it, and `ok` the outcome of the whole call.
+
+`program` is NULL where the command word is not literal or redaction withheld it. A call whose syntax did not parse, wholly or in part, also has a row with NULL `program` and `argv_json` `[]`. That row is not a site.
+
+`argv_json` is a JSON array of the words as they were spelled, with their quotes and with arguments such as `title=hello`, but without assignments before the command, as in `FOO=1 env`.
 
 #### Denials
 
-`denials` carries one row per recognized denial on a tool result, `event_id`, which answers the call `call_event_id` (NULL when that call is not indexed), with the result's `ok`: `source` names the channel (`hook`, `batch_hook`, `guard`, `marker`, `native_denial`, `permission_rule`, `user_rejected`, `classifier`, or `classifier_unavailable`; `classifier` is an automatic reviewer's refusal, `classifier_unavailable` a review that reached no decision, so the call did not run, `permission_rule` a rule or an approval setting that allows no question, and `user_rejected` a call that stopped at a permission prompt, declined by a person or by the program answering prompts, or with nobody to ask, and the row does not always say which); `class` is the denial's class (`policy`, `coverage`, `error`) or `unknown`; `producer` is the producer a reason marker names, or NULL when no marker declared one or redaction withheld it; `reason_id` names the rule by the producer's own ID from a marker, or for the frozen legacy wording by agent-guard's public ID (the earlier dotfiles guards' name for a rule only they had), with `unknown` for unmapped text, sentences shared by several kinds, and withheld markers; historical wordings of the same rule share an ID. A row with NULL `producer` and a known `reason_id` was inferred from the frozen wording of agent-guard or the earlier dotfiles guards, so a query spanning logs before and after markers includes those rows explicitly, as in `producer = 'agent-guard' OR (producer IS NULL AND reason_id <> 'unknown')`, which leaves out the shared sentences. Count with `canonical = 1`, which leaves out copied history.
+`denials` has one row for each denial recognized on a tool result, `event_id`. `source` is the channel:
+
+| `source` | What the record shows |
+| --- | --- |
+| `hook` | A hook of the agent refused the call |
+| `batch_hook` | A hook refused one of the calls that a Codex script made together |
+| `guard` | A failed result has a guard's known sentence and names no hook |
+| `marker` | A failed result begins with a guard's reason marker and names no hook |
+| `permission_rule` | A rule refused it, or an approval setting that allows no question |
+| `user_rejected` | It stopped at a permission prompt: declined by a person or by the program answering prompts, or with nobody to ask. The row does not always say which |
+| `classifier` | An automatic reviewer refused it |
+| `classifier_unavailable` | An automatic review reached no decision, so the call did not run |
+| `native_denial` | The agent refused it and does not say by which of these |
+
+`class` is `policy`, `coverage`, `error`, or `unknown`. `producer` is the name in a reason marker, NULL without a marker or where redaction withheld it. `reason_id` is the producer's own ID for the rule. For the earlier wording of agent-guard and of the guards before it, which had no markers, it is agent-guard's public ID, and `unknown` for text that no rule or several share. Such a row has a NULL `producer`, so all of agent-guard's are `producer = 'agent-guard' OR (producer IS NULL AND reason_id <> 'unknown')`.
 
 #### Requests and passes
 
-`requests` has one row per model request that states its usage, with the token columns `count usage` sums, `request_id`, and the request's `route` and `route_source`. The row is taken from one of the records that state the request, one that states the end of the response when any does, in the transcript that ranks first by session start and path, and the last of those there; the request belongs to that record's transcript. `route` is the evidence that record states of where the request was sent, which does not establish how it was billed, and `route_source` names the field: `message.id` for the prefix of a Claude message ID before its last `_` (`msg` for Anthropic's API, `msg_vrtx` for Vertex), `session_meta.model_provider` for the provider a Codex rollout's header names, `message.provider` for a Pi entry's provider; both are NULL without evidence. `request_passes` has one row per pass, numbered by `pass` and joined by `request_id`: a request's own row as pass 0 with NULL `kind` when its record lists fewer than two passes, and otherwise each pass with its `kind` and `model`, whose `reasoning_tokens` the record does not state, and with its request's `route` and `route_source`.
+`requests` has one row for each model request that states its usage, with the token columns that `count usage` sums. When several records state a request, the row and its transcript come from one of them, one that states the end of the response before any other.
+
+`request_passes` has one row for each pass, joined by `request_id` and numbered by `pass`. A request whose record lists fewer than two is its own pass 0 with NULL `kind`. A listed pass has its own `kind` and `model`, and NULL `reasoning_tokens`.
+
+`route` is what the record says of where the request went, not how it was billed, and `route_source` the field it came from. Both are NULL without evidence:
+
+| `route_source` | `route` is |
+| --- | --- |
+| `message.id` | The prefix of a Claude message ID before its last `_`: `msg` for Anthropic's API, `msg_vrtx` for Vertex |
+| `session_meta.model_provider` | The provider in a Codex rollout's header |
+| `message.provider` | The provider of a Pi entry |
+| `model.providerID` | The provider of an OpenCode message |
+| `error.requestId`, `requestId` | In `request_errors`: the prefix of a Claude request ID |
 
 #### Request errors
 
-`request_errors` has one row per first copy of a record that states a model request failed, named by `source`: `api_error` for an attempt Claude Code retries, with its `retry_attempt` and either the `http_status` or the connection failure's `code`; `api_error_message` for a failure Claude Code reported, with its category in `code` and any `http_status`; `stop_reason` for a Pi request that ended in an error, which is also the `requests` row with the same `transcript_id` and `line_no`. `error_message` is an attempt Antigravity CLI retried, with its `retry_attempt` and any `http_status`; `session.error` is a Copilot CLI error that says a model call failed, by an `http_status` or by naming the turn whose call it was, with its category in `code`; `session.compaction_complete` is a Copilot CLI compaction whose summary request failed, with the failure reason in `code` and any `http_status`. OpenCode reports an `error` on a reply or compaction with its provider error type in `code` and any `http_status`. Errors known to precede a request are left out. A Pi request the user aborted is not a failure, and Codex records none. `model` is the session's model when the request failed, NULL before its first response, and `route` the record's own evidence (`error.requestId` or `requestId` prefixes for Claude), or NULL. The rows are reports, not a part of `requests`: a retried attempt can end in a request, so an error rate does not divide them by `requests`, and each agent records other failures, so compare weeks of one agent rather than agents.
+`request_errors` has one row for each record that says a model request failed. `source` names the record:
+
+| `source` | Record |
+| --- | --- |
+| `api_error` | An attempt that Claude Code retries, with `retry_attempt` and either `http_status` or, for a failed connection, `code` |
+| `api_error_message` | A failure that Claude Code reported, with its category in `code` and any `http_status` |
+| `stop_reason` | A Pi request that ended in an error. It is also the row of `requests` with the same `transcript_id` and `line_no` |
+| `error_message` | An attempt that Antigravity CLI retried, with `retry_attempt` and any `http_status` |
+| `session.error` | A Copilot CLI error of a model call, with its category in `code` and any `http_status` |
+| `session.compaction_complete` | A Copilot CLI compaction whose summary request failed, with the reason in `code` and any `http_status` |
+| `error` | An error on an OpenCode reply or compaction, with the provider's error type in `code` and any `http_status`. Errors known to precede a request are left out |
+
+`model` is the session's model at the time, NULL before its first response. A Pi request that the user aborted is not a failure, and Codex records none. The rows are reports and not a part of `requests`: a retried attempt can end in a request, so do not divide them by `requests`. Each agent records other failures, so compare weeks of one agent rather than agents.
 
 #### Compactions
 
-`compactions` has one row per first copy of a compaction with its `trigger` (`auto`, `manual`, or `unknown`), `tokens_before`, `tokens_after`, and, for Codex, Antigravity CLI, and Copilot CLI, the `request_id` of the `requests` row that wrote its summary, NULL when no request is linked. Copilot CLI links one only where the summary took a single request, and a failed compaction of it is no row here. OpenCode records completed compactions with their trigger and only a total across the calls. The calls that write a summary in Claude Code, Pi, and OpenCode are not rows of `requests`.
-
-#### Shell arguments
-
-`commands.argv_json` is a JSON array that retains static shell word spellings, including quoting and assignment-shaped arguments after the command name (`-f title=hello`) but not prefix assignments (`FOO=1 env`), for flag questions such as `rg -rn`.
+`compactions` has one row for each compaction, with `trigger` (`auto`, `manual`, or `unknown`) and the context sizes `tokens_before` and `tokens_after`. `request_id` is the row of `requests` that wrote the summary, for Codex, Antigravity CLI, and Copilot CLI, and NULL when none is linked. Copilot CLI links one only where the summary took a single request, and its failed compactions are only in `request_errors`. The requests that write a summary in Claude Code, Pi, and OpenCode are not in `requests`.
 
 #### Typed commands
 
-`typed_commands` holds the commands a shell hook captured as a person typed them at an interactive shell prompt, read from the hook's log rather than from agent sessions, so `commands` and `count commands` never include them and they have no agent, model, or session. The hook appends one tab-separated UTF-8 line, with no header, per command it captures in a line the person entered: the UTC `day` (`YYYY-MM-DD`), the `command`, a `subcommand` or nothing, its exit status or nothing, and a `dir` class. A row is a command typed, not one run: `false && printf x` records `printf` too. The hook captures no command from a line that starts with a space, which it skips as zsh's `HIST_IGNORE_SPACE` skips it for history, from a wrapper with no command after it, such as `env` or `env FOO=bar`, or from the last line a shell runs before it exits, because rows are written at the next prompt; so a complete empty result means no captured use, not none. `command` is the word typed after leading assignments and wrappers such as `sudo` and `env` when it names an alias, function, builtin, or executable, an executable typed as a path by its basename, and `?` when it names none of them, because such a word can be a password typed at the prompt: a mistyped `gti` is `?` with status 127. A wrapper followed by one of its own options is recorded itself, so `sudo -u nobody true` is `sudo`, and an alias keeps its own name. The hook captures a `subcommand` only for the commands it lists, such as `git` and `brew`, and aliases of them, and only when the word looks like one (a lowercase letter, then lowercase letters, digits, and hyphens), so a NULL `subcommand` means none was captured, not that the command was used without one. An alias whose definition names a subcommand records that one and not the word typed after it, so `gco main` with `gco='git checkout'` is `gco` and `checkout`, and one that names only a command takes the word typed after it, so `cm apply` with `cm=chezmoi` is `cm` and `apply`. The exit status is recorded only for a line with no pipe, list, or grouping (`|`, `||`, `&&`, `;`, `&`, parentheses, or braces) and no `!`, so every command of a compound line, even `true && out=$(false)`, has none, because a shell reports only the status of a line's last pipeline. `dir` is `~`, up to two directories under home such as `Documents` or `Code/GitHub`, or `/` and the first directory elsewhere, such as `/tmp`. No arguments, paths, or times of day are recorded. A line with fewer fields, an invalid day, or a status that is not an integer is a parse error; fields after the fifth are passed over. Each row has its `line_no` and the five fields, empty ones as NULL; a field is NULL as well when redaction would change it or any of its `/`-separated parts, the parts judged without the exemption for hexadecimal identifiers. A command's occurrences are `count(*)`, which partitions into `exit_code = 0`, `exit_code <> 0`, and `exit_code IS NULL`; a nonzero status is the program's verdict, such as `grep`'s 1 for no match, 127 for a command not found, or 130 for an interrupt, not necessarily a failure. For example, the subcommands typed most often in the last 30 days and how many of them ended in a nonzero status:
+`typed_commands` holds what a shell hook logged of the commands a person typed at a prompt. It has no agent, model, or session, and `count commands` does not include it. Sessidx does not ship the hook. The hook appends one line to the log for each command, in UTF-8, without a header, with five fields separated by tabs:
+
+| Field | Holds |
+| --- | --- |
+| `day` | The UTC day, `YYYY-MM-DD` |
+| `command` | The command word after assignments and wrappers such as `sudo`, an executable typed as a path by its last part, an alias under its own name. `?` for a word that names no alias, function, builtin, or executable, because it can be a password typed at the prompt |
+| `subcommand` | The next word, for commands known to have subcommands and only when it looks like one, or nothing |
+| `exit_code` | The exit status, or nothing for a line with a pipe, a list, a group, or `!`, where the shell reports only the last status |
+| `dir` | `~`, up to two directories below home such as `Code/GitHub`, or `/` and the first directory elsewhere |
+
+An empty field is NULL, and so is one that redaction would change. A line with fewer fields, an invalid day, or a status that is not an integer is a parse error. Fields after the fifth are passed over.
+
+[Commands a person typed](../skills/sessidx/references/counting.md#commands-a-person-typed) says what the rows do and do not show. For example, the subcommands typed most often in the last 30 days and how many of them ended in a nonzero status:
 
 ```sh
 sessidx sql "SELECT command, subcommand, count(*) AS typed, count(*) FILTER (WHERE exit_code <> 0) AS nonzero, count(*) FILTER (WHERE exit_code IS NULL) AS status_unknown FROM typed_commands WHERE day BETWEEN date('now', '-29 days') AND date('now') GROUP BY 1, 2 ORDER BY typed DESC LIMIT 20"
 ```
 
-#### Results and freshness
-
-A row is one JSON object with the columns as its keys. Cells and column names are printed as stored, and text was redacted when it was indexed. Duplicate column names fail with an instruction to alias them uniquely. Its refresh indexes the caller's own running `sql` call, so a query over every session's text, such as `text LIKE` or an `fts` match, can match that call. Narrow expensive queries to session paths or time windows.
-
 ### memory
 
-`memory` reads the memory files that Claude Code and Codex keep in the home directory and load into later sessions, as they are now: it opens no index, so a file edited since is read as edited and a deleted one is gone, while the session logs keep what was written at the time. Claude Code's are the `*.md` files in each project's `memory` directory under `~/.claude/projects`, and Codex's are under `~/.codex/memories_v2`, or `~/.codex/memories` when that does not exist: `memory_summary.md`, `MEMORY.md`, `rollout_summaries/*.md`, and `extensions/ad_hoc/notes/*.md`. `memory_summary.md` and `MEMORY.md` are read from the store itself. Codex picks its store by a setting in `config.toml`, which Sessidx does not read, so a `memories_v2` that exists but cannot be read is reported unreadable rather than replaced by `memories`. Pi keeps no memory files, so `--agent pi` searches nothing. Backups, hidden files, and other files in those directories are not read. A store directory that is a symbolic link is followed, as a session root is, but a link to a file inside it is not read. `--root` does not change these directories, so `memory` with `--root` fails rather than search the real ones; to search another home directory, run it with `HOME` set to it.
+`memory 'TERMS'` searches the memory files that Claude Code and Codex load into later sessions, as they are now. It opens no index, so `stale` is null.
 
-Each file is split before every Markdown heading outside a code fence, and a section matches when its redacted text holds every term, ignoring case, so a value redaction withholds matches nothing. Terms are written as for `search`, with `OR`, parentheses, and quoted phrases. A term that starts or ends with an ASCII letter, digit, or `_` matches only where no other such character adjoins it there, so `deny` does not match `denied`; Chinese matches as written. Each result gives the `agent`, `kind`, `path`, the section's `first_line` and `last_line`, its `heading`, the file's `modified_at`, and its redacted `text`; a section longer than 1,024 bytes shows 1,024 bytes from the first line holding the most terms. `modified_at` is when the file last changed, not when anything in it was decided; Codex rewrites every rollout summary when it consolidates, and their names start with the session's time.
+- Claude Code: the `*.md` files in each project's `memory` directory under `~/.claude/projects`.
+- Codex: `memory_summary.md`, `MEMORY.md`, `rollout_summaries/*.md`, and `extensions/ad_hoc/notes/*.md` in `~/.codex/memories_v2`, or in `~/.codex/memories` when that does not exist. Codex picks its store by a setting that Sessidx does not read, so a `memories_v2` that cannot be read is reported and not replaced by the older store.
 
-`kind` says what wrote the file, and records come in this order, then newest file first: `note`, a Codex ad hoc note recording what the user asked it to keep, which its next consolidation folds in; `memory`, a fact Claude Code wrote down; `summary` and `consolidated`, what a Codex model wrote from sessions and notes; `index`, Claude Code's list of its memories; and `rollout_summary`, Codex's summary of one past session, which names that session's rollout file and is history rather than current state.
+Hidden files, backups, and links to files are not read. `--root` does not move these directories, so `memory` refuses it; to search another home directory, set `HOME`.
 
-`memory` returns one page and no cursor. When fewer sections were returned than matched (`matched_sections`), `ended_by` is `limit` or `page_size`, as for `search`. In `--json`, `end.stores` lists each store searched with its `agent`, `path`, the memory `files` found there, 0 when it is absent, and its `matched_sections`, so a page that one agent's sections filled shows what `--agent` would find in the other's; `end.unreadable` lists each file or directory that exists but could not be read, as `{"path":...,"error":...}`, and `end.files_left` the files the two-second deadline left unread, the last in result order. Either makes the result incomplete.
+A file is split before every Markdown heading outside a code fence, and a section matches when its redacted text holds every term, or every term of one side of an `OR`, ignoring case. Terms are written as for `search`, and a Latin term matches whole words.
+
+A `memory` record has `agent`, `kind`, `path`, `first_line`, `last_line`, `heading`, `modified_at`, and the redacted `text`, at most 1,024 bytes from the first line that holds the most terms. `modified_at` is when the file last changed, not when anything in it was decided: Codex rewrites every rollout summary when it consolidates.
+
+Records come in the order of `kind`, then newest file first:
+
+| `kind` | What it is |
+| --- | --- |
+| `note` | A Codex ad hoc note of what the user asked it to keep |
+| `memory` | A fact that Claude Code wrote down |
+| `summary`, `consolidated` | What a Codex model wrote from sessions and notes: `memory_summary.md` and `MEMORY.md` |
+| `index` | Claude Code's list of its memories |
+| `rollout_summary` | Codex's summary of one past session, which is history and not the current state |
+
+`memory` returns one page and no cursor, and `ended_by` is `limit` or `page_size`. `end.stores` lists each store with its `agent`, `path`, number of `files`, and `matched_sections`, so that a page full of one agent's sections shows what `--agent` would find in the other. `end.unreadable` lists what could not be read, as `{"path","error"}`, and `end.files_left` counts the files not reached in two seconds. Either makes the answer incomplete.
 
 ### doctor
 
-`doctor` names each count after the rows it counts, next to the population it belongs to: `files` and `incomplete_files`, `records` and `parse_errors` (records that did not parse, and compressed content that did not decode), `sessions` and `sessions_with_unknown_kind`, `events` and `canonical_events`, `tool_events` and `tool_events_without_model` (stored tool calls and results, inherited copies included; `count --by model` reports the canonical ones without a model as `unknown`), `shell_calls` and `shell_calls_unparsed`, and `denials` and `denials_with_unknown_reason`. A session count is not a human-conversation denominator.
+`doctor` prints one record that sets each unknown part beside its population. It counts stored rows, copies included, unlike `count`.
+
+| Population | Unknown part |
+| --- | --- |
+| `files` | `incomplete_files` |
+| `records` | `parse_errors` |
+| `sessions` | `sessions_with_unknown_kind` |
+| `events`, `canonical_events` | |
+| `tool_events` (calls and results) | `tool_events_without_model` |
+| `shell_calls` | `shell_calls_unparsed` |
+| `denials` | `denials_with_unknown_reason` |
+
+`sources` has one entry for each root, well or not: `source`, `product`, `level` (`full`, or `lookup` for a reader that was checked less), `path`, `status` (`ok`, `not_found`, or one [in trouble](#sources-and-database)), `reason`, `files`, `sessions`, `newest` (the time of its newest record), and `not_recorded`. A name there that ends in `*` stands for every column that begins so.
 
 ### archive
 
-`archive` keeps copies of old session logs, **unredacted**, in `~/.local/share/sessidx/archive/` (`--archive PATH` selects another directory). It never changes or removes an original. It covers Claude Code, Codex, Pi, and GitHub Copilot CLI.
+`archive` keeps copies of old session logs, **unredacted**, in `~/.local/share/sessidx/archive/`, or where `--archive PATH` says. It never changes or removes an original. It covers Claude Code, Codex, Pi, and GitHub Copilot CLI.
 
-A transcript whose original is gone stays: every command reads it from the pack that was written last, under the same path, line numbers, and references, and while the agent's file is there that one is read. `show` says beside the path of such a session that it is archived, `sessions.archived` is 1, and with `--json` a session or a record that `show` opens, and a session that `search` finds, has `"archived": true`, because no other tool can open that path. A pattern that `grep` matched only inside reasoning that a pack leaves out no longer matches.
+#### Reading archived sessions
 
-This needs no command of yours. When originals are gone, or a pack is new, the refresh before each query takes over as many transcripts as its time allows, and answers say `stale` until the last one is done; `sessidx index` does it in one run. A pack is opened for that and for the records that `show` and `grep` read from it, also when `grep` then finds no match, and otherwise only looked at.
+When an original is gone, every command reads the session from the archive, under the same path, line numbers, and references. While the agent's file is there, that one is read. The refresh before each query takes new packs over as its time allows and says `stale` until that is done; `sessidx index` does it in one run.
 
-`--archive` is an option of every command. With `--root`, only an archive that `--archive` names is read, or the one whose packs the index has read before, also when it is rebuilt. `refresh.sources` and `doctor` have one entry for the archive, with `source` `archive`. It is `missing` when the archive or a pack that was read is gone, and `unreadable` when a pack cannot be read, is damaged, or was written by a newer Sessidx. A pack is also gone when another one has taken its name; that other one is not read until it is renamed. What was indexed from it stays, and the answer is incomplete and stale unless it is only about agents whose logs are not archived. A damaged part is found when a record in it is read; that record is then unavailable, and the answer names the archive as `unreadable`. `index --full`, and `index` on an index of an earlier schema, read every pack that was read before and refuse to run while one is damaged, or while it or the archive is gone, unless `--archive` names what remains.
+No other tool can open the path of such a session, so `show` says beside it that the session is archived, the records of `show` and `search` have `"archived": true`, and `sessions.archived` is 1.
 
-A session is archived whole, with its subagents' transcripts and the files beside them such as `tool-results`, once the newest of its files was last written 90 days ago. Of Copilot CLI that is everything in the session's directory, such as its plan, its checkpoints, its `session.db`, and its copies of files from before an edit. A Claude Code project's `memory` directory is not session history and stays out. A `.jsonl.zst` rollout of Codex is stored decoded, under its `.jsonl` name.
+With `--root`, the archive is read only when `--archive` names it or the index has read its packs before. The archive has an entry of its own in `refresh.sources` and `doctor`, with `source` `archive`. It is `missing` when the archive or a pack that was read is gone, or when another pack has taken its name, and `unreadable` when a pack is damaged, cannot be read, or was written by a newer Sessidx. What was indexed stays, and the answer is incomplete and stale, unless it is only about agents whose logs are not archived. Damage is found when a record in it is read; that record is then unavailable.
 
-A transcript in a pack is **not a byte-for-byte copy**: the encrypted or signed reasoning that a model's vendor sends with a reply, and that only its API reads, is replaced by an empty string. These are `signature` of a `thinking` block (Claude Code), `encrypted_content` of a `reasoning` item, also inside a `compacted` record (Codex), `thinkingSignature` of a `thinking` block (Pi, whose readable part stands in `thinking` too), and `reasoningOpaque` and `encryptedContent` of an `assistant.message` and the `signature` and `encrypted_content` of its `reasoningBlocks` (Copilot CLI). Every other byte is the original's, so a record keeps its line number, and readable reasoning, other encrypted values, and the files beside a transcript are kept. An agent cannot continue a restored session as it is, since the vendor gets its reasoning back empty.
+#### What a pack holds
 
-- `archive pack` writes the files that the archive does not hold yet, or that changed since, as one new pack, such as `2026-12-24T061203.123Z.tar.zst`, named by the time it was begun, in UTC. A pack gets that name only after it was read back and every file found to be its original with only those values emptied, so a run that is cut off leaves none. A file that changed since it was archived is archived again whole, and the earlier copy stays. Only one `archive pack` runs at a time. With `--root` it needs `--archive`, since the default archive is searched with your own sessions, and it writes to no agent's session directory. Its `pack` record states `pack`, `sessions`, `members` (files), `bytes` (decoded, as stored), `pack_bytes`, and `emptied`, the `values` left out and the `bytes` they had, absent where there were none; a run with nothing to add writes none and exits 0. Its `end` adds:
-  - `recent_sessions`: sessions not old enough.
-  - `archived_files`: files of older sessions that the archive already holds.
-  - `left`: what kept an old enough session out, a file or directory that could not be read or that changed meanwhile, as `{"path":...,"reason":...}`. It makes `complete` false and the exit code 2, and the next run tries again. The whole session stays out, except that a Codex or Pi transcript whose first record cannot be read is left alone, since nothing says which session it belongs to. A link to files of another session below the same root keeps nothing out: they are archived with that session, and the manifest notes the link.
-  - `not_covered`: the other agents whose directory exists here.
-- `archive verify` reads every pack whole and compares it with its manifest, which needs no original. A damaged pack has `error` in its record and makes the exit code 2.
-- `archive restore TARGET --to DIR` writes the files of one session or pack below `DIR`, which must be empty or not exist and must not be inside an agent's session directory. `TARGET` is the ID of a main session, the original path of any file of a session, or a pack's file name. A session gets the latest copy of each file. A damaged pack stops the restoring of sessions, since it may hold a later copy; whole packs can still be restored by name. Where values were left out, the `pack` record has `emptied`, and a `notice` that says what this means.
+A session is archived whole, once the newest of its files was last written 90 days ago: its subagents' transcripts and the files beside them, such as `tool-results`, and for Copilot CLI everything in the session's directory. A Claude Code project's `memory` directory stays out. A `.jsonl.zst` rollout is stored decoded, under its `.jsonl` name.
 
-A pack is a pax `tar` in zstd frames, so `zstd -dc PACK | tar -x` restores it without Sessidx, and `zstd -dc PACK | tar -t` lists it. Files are named by agent, the root's last directory, and the path below it, such as `codex/sessions/2026/09/01/rollout-….jsonl`. The last one, `sessidx-manifest.json`, states the directory each root was, the name of the `rules` by which values were left out, `reasoning-2` for those above and `reasoning-1` for those without Copilot CLI's, and each file's `path`, main `session`, whether it is a `transcript`, `offset` in the decoded pack, `length` and `sha256` as stored, and `modified` time. `links` names, for each link between two sessions, its path and the path of what it led to. Where values were left out, `emptied` has their number (`values`), their `bytes`, and the `length` and `sha256` of the `original`, decoded; without it the stored bytes are the original's.
+A transcript in a pack is **not a byte-for-byte copy**. The encrypted or signed reasoning that only its vendor's API can read is replaced by an empty string, so an agent cannot continue a restored session, and a `grep` for a pattern in it finds nothing:
+
+- Claude Code: `signature` of a `thinking` block
+- Codex: `encrypted_content` of a `reasoning` item, also inside a `compacted` record
+- Pi: `thinkingSignature` of a `thinking` block
+- Copilot CLI: `reasoningOpaque` and `encryptedContent` of an `assistant.message`, and `signature` and `encrypted_content` in its `reasoningBlocks`
+
+Every other byte is the original's, so a record keeps its line number and readable reasoning stays.
+
+A pack is a pax `tar` in zstd frames: `zstd -dc PACK | tar -x` restores it without Sessidx. Its files are named by agent, the root's last directory, and the path below it, such as `codex/sessions/2026/09/01/rollout-….jsonl`. The last one, `sessidx-manifest.json`, has:
+
+- the directory that each root was
+- `rules`, the name of the list of values left out: `reasoning-2` for those above, `reasoning-1` for those without Copilot CLI's
+- for each file, `path`, main `session`, whether it is a `transcript`, `offset` in the decoded pack, `length` and `sha256` as stored, and `modified`
+- for a file with values left out, `emptied`: their number (`values`), their `bytes`, and the `length` and `sha256` of the `original`, decoded
+- `links`: each link between two sessions, with its path and that of what it led to
+
+#### pack, verify, restore
+
+`archive pack` writes the files that the archive does not hold yet, or that changed since, as one new pack, named by the time it was begun in UTC, such as `2026-12-24T061203.123Z.tar.zst`. A pack gets its name only after it was read back and compared with the originals, so a run that is cut off leaves none. An earlier copy of a changed file stays. Only one `pack` runs at a time. With `--root` it needs `--archive`.
+
+Its `pack` record has `pack`, `sessions`, `members` (files), `bytes` (decoded), `pack_bytes`, and, when values were left out, `emptied` with their number (`values`) and `bytes`. Its `end` adds:
+
+- `recent_sessions`: sessions that are not old enough.
+- `archived_files`: files of older sessions that the archive already holds.
+- `left`: what kept an old enough session out, a file that could not be read or that changed meanwhile, as `{"path","reason"}`. The answer is then incomplete, the exit code 2, and the next run tries again. The whole session stays out, except where a Codex or Pi transcript cannot be read far enough to tell its session.
+- `not_covered`: the other agents that have a directory here.
+
+`archive verify` reads every pack whole and compares it with its manifest, without the originals. A damaged pack has `error` in its record. An archive without a pack exits 1.
+
+`archive restore TARGET --to DIR` writes the files of one session or pack below `DIR`, which must be empty or not exist, and must not be inside an agent's session directory. `TARGET` is a main session's ID, the original path of any of its files, or a pack's file name. A session gets the latest copy of each file. A damaged pack stops the restoring of sessions, since it may hold a later copy; a whole pack can still be restored by name. Where values were left out, the `pack` record has `emptied` and a `notice` that says what this means.
 
 ### skill
 
-`skill show` prints the agent skill this version ships, `skills/sessidx/SKILL.md`, as Markdown, and `skill show sql` and `skill show counting` print the two pages it refers to. `skill install` links `~/.claude/skills/sessidx`, which Claude Code reads, and `~/.agents/skills/sessidx`, which Codex and Pi read, to the skill a package installs at `PREFIX/share/sessidx/skills/sessidx` beside `PREFIX/bin/sessidx`, taking the binary's path as it was run without resolving links. Run through Homebrew's `bin` or `opt` link, that is a skill path under the same link, so the skill changes together with the binary on every upgrade; run by its versioned `Cellar` path, it links that version. It checks both paths before changing either: a file or directory at either path fails with an error that names it, and neither path changes. It then replaces or creates both links, also when `~/.claude/skills` links to a `~/.agents/skills` that does not exist yet, and writes a `link` record with its `path` and `target` for each, then an `end` with `complete=true`. Without a packaged skill, as after `cargo install`, `skill install` fails; use one of the [plugin or package installs](install.md#other-ways-to-install-the-skill) instead. Neither command reads logs or the index.
+`skill show` prints the skill that this version ships, and `skill show sql` and `skill show counting` the two pages it refers to. None reads logs or the index.
 
-## Refresh
-
-`search`, `grep`, `show`, `count`, `doctor`, and `sql` refresh with a two-second budget; `index` refreshes without one. Refresh coverage reports writer contention, sources in trouble, and parse errors. A refresh with a budget waits within it for a writer that holds the lock, then refreshes with the rest; one that cannot take the lock before the budget runs out reports `writer_busy` and `stale`, and the query answers from committed data. If the writer has yet to commit the first schema, the query fails and asks the caller to retry. If an upgrade needs a new view, the reader supplies it in its own transaction until the writer can install it. `index` does not wait for the lock. SQLite busy waits are limited to 50 ms. A refresh removes the rows of vanished transcripts after indexing new records, then reindexes the transcripts an earlier release's parser indexed, within the same budget; until it finishes, those transcripts answer from their earlier rows and the refresh reports `stale` with a `continuation`. A refresh also recreates views that an earlier release defined differently; when indexes differ too, only `index` builds them, and until then a refresh with a budget indexes nothing and reports `stale` with a `continuation`. Filesystem operations and individual SQLite operations can exceed a deadline, so the budget is not a hard end-to-end guarantee. After the refresh, `search` and `sql` have two seconds of their own and a page of [`grep`](#grep) five. A normal unterminated final record is deferred until its newline arrives, separately from staleness. `index --full` rebuilds derived data and its schema under the writer lock. `index` then compacts the database when more than half of its records were written since it was last compacted, as after a rebuild, a first index, or an upgrade that changed how records are read; compaction needs free disk space up to twice the database size while it runs, and when it fails, the index still answers queries and the error says so. After compaction, index builds, or when statistics are absent on an index holding at least 10 files and 10,000 indexed lines, `index` also runs full `ANALYZE` so SQLite plans joins with table sizes (clearing any earlier statistics first so a failed run retries on the next `index` without repeating compaction). A refresh before a query never compacts or analyzes, so an index that only queries refresh comes due once it holds more records written since its last compaction than before it, and reads that are not cached stay slower until `index` runs; a `search` that then exceeds its limit says to run it.
+`skill install` links `~/.claude/skills/sessidx`, which Claude Code reads, and `~/.agents/skills/sessidx`, which Codex and Pi read, to the skill packaged beside the binary. It uses the binary's path as it was run: through Homebrew's `bin`, the skill changes with every upgrade, and by a versioned `Cellar` path it stays at that version. When a file or a directory is at either path, it fails and changes neither. It prints a `link` record with `path` and `target` for each. Without a packaged skill, as after `cargo install`, it fails; use one of the [other ways](install.md#other-ways-to-install-the-skill).

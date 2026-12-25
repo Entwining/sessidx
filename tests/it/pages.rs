@@ -34,6 +34,7 @@ fn within_page(stdout: &[u8]) -> usize {
     stdout.len()
 }
 
+// Rules: display_page
 #[test]
 fn show_pages_continue_inside_a_record_and_move_whole_records() {
     let serial = serial();
@@ -122,6 +123,7 @@ fn show_pages_continue_inside_a_record_and_move_whole_records() {
 
 /// A page goes on inside a record only while the record is the one its earlier
 /// parts are of, wherever it stands in its log now.
+// Rules: show_cursor
 #[test]
 fn parts_of_two_versions_of_a_record_are_never_joined() {
     let line = |uuid: &str, text: &str| {
@@ -213,6 +215,7 @@ fn assert_excerpt(hit: &Value, display: &str, needle: &str) {
     assert_eq!(display.get(offset..offset + text.len()), Some(text));
 }
 
+// Rules: grep_excerpt
 #[test]
 fn grep_shows_a_record_larger_than_a_page_around_its_match() {
     let serial = serial();
@@ -357,8 +360,8 @@ fn grep_moves_a_hit_that_does_not_fit_to_the_next_page() {
     assert_eq!(searched(&all, "bytes"), text.len() as u64);
 }
 
-/// What does not fit is cut, and what fits to the byte is not. Rule:
-/// docs/formats.md `display_page`.
+/// What does not fit is cut, and what fits to the byte is not.
+// Rules: display_page
 #[test]
 fn a_page_that_is_exactly_full_stays_whole() {
     let record = |n: usize, filler: usize| {
@@ -432,7 +435,8 @@ fn a_page_that_is_exactly_full_stays_whole() {
 }
 
 /// The next page starts at a line, so what a conversation shows of one record
-/// stands on one page. Rule: docs/formats.md `display_page`.
+/// stands on one page.
+// Rules: display_page
 #[test]
 fn a_page_of_a_conversation_ends_between_two_records() {
     let message = |n: usize, role: &str, content: Value| {
@@ -516,6 +520,7 @@ fn search_leaves_out_a_session_that_does_not_fit() {
     assert_eq!(stream(&out, 0).last().unwrap()["ended_by"], "page_size");
 }
 
+// Rules: page_status
 #[test]
 fn a_lookup_cut_to_its_first_line_still_states_its_status() {
     let serial = serial();

@@ -74,6 +74,7 @@ fn a_clone_shows_the_wal_and_is_gone_before_it_is_read() {
 
 /// SQLite's own answers: the WAL's index in memory, sorts in memory, and no
 /// checkpoint on closing.
+// Rules: clone_settings
 #[test]
 fn the_connection_writes_nothing_beside_its_clone() {
     let (dir, scratch) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -99,6 +100,7 @@ fn the_connection_writes_nothing_beside_its_clone() {
     );
 }
 
+// Rules: clone_confined
 #[test]
 fn a_clone_reads_the_listed_columns_and_nothing_else() {
     let (dir, scratch) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -134,6 +136,7 @@ fn a_clone_reads_the_listed_columns_and_nothing_else() {
     }
 }
 
+// Rules: clone_lacks
 #[test]
 fn a_missing_table_or_column_is_named_with_the_tables_there_are() {
     let (dir, scratch) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -163,6 +166,7 @@ fn a_missing_table_or_column_is_named_with_the_tables_there_are() {
     assert_eq!(clones(&index), Vec::<PathBuf>::new());
 }
 
+// Rules: clone_private
 #[test]
 fn a_store_at_rest_keeps_its_files_also_in_a_directory_nobody_can_write() {
     let snapshot = |dir: &Path| {
@@ -213,6 +217,7 @@ fn a_store_at_rest_keeps_its_files_also_in_a_directory_nobody_can_write() {
     }
 }
 
+// Rules: clone_errors
 #[test]
 fn what_cannot_be_read_says_why() {
     let (dir, scratch) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -253,6 +258,7 @@ fn what_cannot_be_read_says_why() {
     assert_eq!(clones(&index), Vec::<PathBuf>::new());
 }
 
+// Rules: clone_wal_limit
 #[test]
 fn a_wal_over_the_limit_is_refused_before_and_after_it_is_cloned() {
     let (dir, scratch) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -278,6 +284,7 @@ fn a_wal_over_the_limit_is_refused_before_and_after_it_is_cloned() {
     fits(&path, look.wal).unwrap();
 }
 
+// Rules: clone_same_volume
 #[test]
 fn a_database_on_another_volume_than_the_index_is_not_copied() {
     let (dir, scratch) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -302,6 +309,7 @@ fn a_database_removed_after_the_look_is_gone() {
     assert!(matches!(refused, Some(Refused::Gone)), "{refused:?}");
 }
 
+// Rules: clone_age
 #[test]
 fn a_change_younger_than_20_ms_gives_no_stamp_and_is_waited_for() {
     let dir = tempfile::tempdir().unwrap();
@@ -329,6 +337,7 @@ fn a_change_younger_than_20_ms_gives_no_stamp_and_is_waited_for() {
     assert!(waited.stamp().is_some());
 }
 
+// Rules: clone_deadline
 #[test]
 fn no_wait_goes_past_the_deadline() {
     let path = Path::new("busy.db");
@@ -344,6 +353,7 @@ fn no_wait_goes_past_the_deadline() {
     assert!(before.elapsed() >= YOUNG);
 }
 
+// Rules: clone_one_state
 #[test]
 fn a_clone_is_accepted_only_when_it_holds_one_state() {
     let dir = tempfile::tempdir().unwrap();
@@ -414,6 +424,7 @@ fn a_clone_is_accepted_only_when_it_holds_one_state() {
     }
 }
 
+// Rules: clone_second_look
 #[test]
 fn a_clone_of_a_database_that_changed_after_the_look_is_not_opened() {
     let (dir, scratch) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -430,6 +441,7 @@ fn a_clone_of_a_database_that_changed_after_the_look_is_not_opened() {
     );
 }
 
+// Rules: clone_removed
 #[test]
 fn a_clone_that_cannot_be_removed_is_not_read() {
     let (dir, scratch) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -447,6 +459,7 @@ fn a_clone_that_cannot_be_removed_is_not_read() {
     );
 }
 
+// Rules: clone_header
 #[test]
 fn only_a_wal_header_that_sqlite_accepts_counts() {
     let dir = tempfile::tempdir().unwrap();
@@ -469,6 +482,7 @@ fn only_a_wal_header_that_sqlite_accepts_counts() {
     assert_eq!(wal_header(&dir.path().join("none")).unwrap(), None);
 }
 
+// Rules: clone_leftover
 #[test]
 fn a_clone_in_use_is_left_and_one_that_nobody_locks_is_removed() {
     let dir = tempfile::tempdir().unwrap();

@@ -10,6 +10,8 @@ use sessidx::{
 };
 use std::fs;
 
+// Rules: codex_text_outcome, batch_rejection, result_container, mixed_outcome_failure
+// Rules: hook_prefix
 #[test]
 fn codex_text_array_batch_failures_and_quoted_negative_control() {
     let (_, items) = items(&CODEX, include_str!("../fixtures/outcomes.jsonl"));
@@ -32,6 +34,7 @@ fn codex_text_array_batch_failures_and_quoted_negative_control() {
     assert_eq!(outcome(7).exit_code, Some(2));
 }
 
+// Rules: exit_code_outcome, truncated_rejection, newline_hook
 #[test]
 fn split_script_error_and_truncated_batch_are_denials_with_transport_quote_control() {
     let (_, store, _) = indexed(&CODEX, include_str!("../fixtures/truncated.jsonl"));
@@ -69,6 +72,7 @@ fn split_script_error_and_truncated_batch_are_denials_with_transport_quote_contr
     );
 }
 
+// Rules: guard_stdout_control
 #[test]
 fn successful_stdout_guard_examples_are_not_denials() {
     for (agent, value) in [
@@ -102,6 +106,7 @@ fn successful_stdout_guard_examples_are_not_denials() {
     }
 }
 
+// Rules: claude_flag
 #[test]
 fn an_unflagged_claude_result_succeeds_unless_a_flag_or_denial_says_otherwise() {
     let (_, store, _) = indexed(
@@ -167,6 +172,7 @@ fn an_unflagged_claude_result_succeeds_unless_a_flag_or_denial_says_otherwise() 
     assert_eq!(denials, ["user_rejected"]);
 }
 
+// Rules: native_hook_flag, hook_check_error
 #[test]
 fn claude_hook_check_errors_respect_native_success_flags() {
     let (_, store, _) = indexed(&CLAUDE, include_str!("../fixtures/hook-check.jsonl"));
@@ -191,6 +197,7 @@ fn claude_hook_check_errors_respect_native_success_flags() {
     assert_eq!(flags, (1, 1));
 }
 
+// Rules: agent_outcome_scope
 #[test]
 fn tool_outcomes_are_isolated_by_agent() {
     let (dir, mut store, _) = indexed(
@@ -225,6 +232,7 @@ fn tool_outcomes_are_isolated_by_agent() {
     assert_eq!(rows[0]["calls"], 1);
 }
 
+// Rules: session_outcome_scope
 #[test]
 fn a_call_pairs_with_its_result_across_transcripts_of_one_session() {
     let dir = tempfile::tempdir().unwrap();
@@ -294,6 +302,7 @@ fn a_call_pairs_with_its_result_across_transcripts_of_one_session() {
     );
 }
 
+// Rules: call_outcome_evidence
 #[test]
 fn a_call_reads_its_result_first_recorded_in_another_session() {
     let dir = tempfile::tempdir().unwrap();
@@ -337,6 +346,7 @@ fn a_call_reads_its_result_first_recorded_in_another_session() {
     );
 }
 
+// Rules: mcp_transport_flag
 #[test]
 fn codex_mcp_transport_error_flag_is_text_evidence_with_content_control() {
     let mut state = transcript(&CODEX);
@@ -354,6 +364,8 @@ fn codex_mcp_transport_error_flag_is_text_evidence_with_content_control() {
     assert_eq!(denials(&es).count(), 0);
 }
 
+// Rules: script_header, labeled_transport, result_lists, transport_stdout_control, legacy_denial
+// Rules: exit_anchor
 #[test]
 fn result_envelopes_exclude_quoted_markers_and_preserve_native_denials() {
     let fixtures: serde_json::Value =
@@ -369,6 +381,7 @@ fn result_envelopes_exclude_quoted_markers_and_preserve_native_denials() {
     }
 }
 
+// Rules: native_denial_kind, permission_decision
 #[test]
 fn claude_denial_kinds_map_channels_and_interruptions_record_no_denial() {
     let cases: &[(&str, Option<serde_json::Value>, &str)] = &[
@@ -452,6 +465,7 @@ fn claude_denial_kinds_map_channels_and_interruptions_record_no_denial() {
     );
 }
 
+// Rules: legacy_guard_sentences
 #[test]
 fn published_guard_sentences_classify_and_recognize_only_leading_pi_reasons() {
     let fixtures: serde_json::Value =
@@ -596,6 +610,7 @@ fn marker_grammar_accepts_only_its_exact_shapes() {
     );
 }
 
+// Rules: reason_marker, marker_denial, claude_hook_wrapper, pi_blocked_default
 #[test]
 fn markers_read_at_slot_starts_and_win_over_frozen_sentences() {
     let fixtures: serde_json::Value =
@@ -666,6 +681,8 @@ fn marker_and_legacy_denial_rows_reach_the_sql_table() {
 
 /// Each record states the channel Codex's words give, or none where the same
 /// words are not Codex refusing this call.
+// Rules: codex_reviewer_rejection, codex_review_undecided, codex_user_rejection
+// Rules: codex_policy_rejection, codex_rejection_position
 #[test]
 fn codex_says_itself_that_it_did_not_run_a_call() {
     let cases: serde_json::Value =

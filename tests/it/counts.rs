@@ -17,6 +17,7 @@ use std::{
     },
 };
 
+// Rules: count_group_model, count_group_week, sql_duplicate_columns
 #[test]
 fn counts_select_by_program_and_shared_filters_and_sql_is_read_only() {
     let (_dir, mut store, roots) = indexed_files(
@@ -120,6 +121,7 @@ fn counts_select_by_program_and_shared_filters_and_sql_is_read_only() {
     assert_eq!(counting::doctor(&store.db).unwrap()["parse_errors"], 0);
 }
 
+// Rules: sql_row_bound, sql_deadline, doctor_models, doctor_denials
 #[test]
 fn doctor_reports_stored_coverage_gaps_and_sql_bounds() {
     let data = concat!(
@@ -298,6 +300,7 @@ fn copied_history() -> (tempfile::TempDir, Store) {
     (dir, store)
 }
 
+// Rules: count_view_parity
 #[test]
 fn counts_equal_the_public_views_over_copied_history() {
     let (_dir, store) = copied_history();
@@ -468,6 +471,7 @@ fn counts_equal_the_public_views_over_copied_history() {
     }
 }
 
+// Rules: count_window
 #[test]
 fn failure_count_work_follows_the_selected_calls() {
     let dir = tempfile::tempdir().unwrap();
@@ -539,6 +543,7 @@ fn failure_count_work_follows_the_selected_calls() {
     assert!(counted < 1000, "{counted} hundred instructions");
 }
 
+// Rules: canonical_first_copy
 #[test]
 fn canonical_rows_are_the_first_ranked_copy_of_each_native_event() {
     let (_dir, store) = copied_history();
@@ -555,6 +560,7 @@ fn canonical_rows_are_the_first_ranked_copy_of_each_native_event() {
     );
 }
 
+// Rules: count_partitions
 #[test]
 fn count_rows_partition_their_population() {
     let (_dir, store) = copied_history();
@@ -594,6 +600,7 @@ fn count_rows_partition_their_population() {
     }
 }
 
+// Rules: daily_counts_window
 #[test]
 fn whole_days_are_counted_from_daily_counts_not_events() {
     let (_dir, mut store, _) = indexed(&CLAUDE, include_str!("../fixtures/claude.jsonl"));
@@ -673,6 +680,7 @@ fn whole_days_are_counted_from_daily_counts_not_events() {
     assert!(work < 1000, "{work} hundred instructions");
 }
 
+// Rules: planner_statistics
 #[test]
 fn planner_statistics_guide_join_order_without_regressing_counts() {
     let (_dir, mut store, roots) = indexed_files(

@@ -69,6 +69,7 @@ fn clones(dir: &Path) -> usize {
     fs::read_dir(dir).unwrap().count()
 }
 
+// Rules: clone_writer
 #[test]
 fn beside_a_writer_that_checkpoints_nothing_read_is_mixed_or_old() {
     let serial = serial();

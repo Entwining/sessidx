@@ -19,6 +19,7 @@ use std::{
     time::Duration,
 };
 
+// Rules: claude_queued_prompt
 #[test]
 fn a_queued_prompt_or_message_between_agents_is_found_by_search() {
     let (_dir, mut store, _) = indexed(
@@ -65,6 +66,7 @@ fn a_queued_prompt_or_message_between_agents_is_found_by_search() {
     assert!(lines(&mut store, "delta").is_empty());
 }
 
+// Rules: transcript_path_access
 #[test]
 fn transcript_path_access_is_indexed_and_counts_stay_per_transcript() {
     let (_dir, mut store, _) = indexed_files(&CODEX, &[]);
@@ -196,6 +198,7 @@ fn transcript_path_access_is_indexed_and_counts_stay_per_transcript() {
     );
 }
 
+// Rules: session_access, grep_sqlite_deadline, show_seek
 #[test]
 fn session_access_uses_indexes_and_grep_bounds_the_first_sqlite_step() {
     let (_dir, mut store, roots) = indexed(&CLAUDE, include_str!("../fixtures/claude.jsonl"));
@@ -301,6 +304,7 @@ fn session_access_uses_indexes_and_grep_bounds_the_first_sqlite_step() {
     assert_eq!(coverage.continuation.unwrap().at, (1, 0));
 }
 
+// Rules: search_hit_lookup
 #[test]
 fn search_work_follows_its_matches_not_the_history() {
     let (_dir, mut store, _) = indexed(&CLAUDE, include_str!("../fixtures/claude.jsonl"));
@@ -318,6 +322,7 @@ fn search_work_follows_its_matches_not_the_history() {
     assert_eq!(found.sessions.len(), 1);
 }
 
+// Rules: cjk_spacing
 #[test]
 fn lookup_cjk_latin_filters_and_show_references() {
     let (_dir, mut store, _) = indexed_files(
@@ -391,7 +396,7 @@ fn lookup_cjk_latin_filters_and_show_references() {
     );
 }
 
-/// Rule: docs/formats.md `statement_reuse`.
+// Rules: statement_reuse
 #[test]
 fn show_keeps_its_statements_prepared_across_targets() {
     let (_dir, store, _roots) = indexed(&CLAUDE, include_str!("../fixtures/claude.jsonl"));
@@ -409,6 +414,7 @@ fn show_keeps_its_statements_prepared_across_targets() {
     assert_eq!(asked.get_status(rusqlite::StatementStatus::RePrepare), 0);
 }
 
+// Rules: show_unavailable_reason
 #[test]
 fn scan_reads_only_selected_ranges_and_reports_changed_source() {
     let (dir, mut store, _) = indexed(&CODEX, include_str!("../fixtures/codex.jsonl"));
@@ -512,6 +518,7 @@ fn records_of_every_kind() -> String {
     .concat()
 }
 
+// Rules: record_rows, record_role
 #[test]
 fn grep_and_show_print_every_record_that_parsed_once() {
     let (_dir, mut store, _) = indexed(&CLAUDE, &records_of_every_kind());
@@ -560,6 +567,7 @@ fn grep_and_show_print_every_record_that_parsed_once() {
     }
 }
 
+// Rules: named_record
 #[test]
 fn a_reference_shows_the_record_it_names_or_says_why_not() {
     let (_dir, store, roots) = indexed(&CLAUDE, &records_of_every_kind());
@@ -595,6 +603,7 @@ fn a_reference_shows_the_record_it_names_or_says_why_not() {
     assert!(!coverage.incomplete);
 }
 
+// Rules: in_flight_lookup
 #[test]
 fn search_and_grep_pass_over_a_sessidx_call_until_its_result_is_indexed() {
     let call = |id: &str, command: &str| {
@@ -683,6 +692,7 @@ fn search_and_grep_pass_over_a_sessidx_call_until_its_result_is_indexed() {
     assert_eq!(searched(&mut store), expected);
 }
 
+// Rules: search_excerpt
 #[test]
 fn search_shows_each_long_hit_text_around_its_matches() {
     let w = query::EXCERPT_BYTES;
@@ -895,6 +905,7 @@ fn search_fails_rather_than_finish_its_excerpts_past_the_deadline() {
     assert!(result.is_err() || started.elapsed() < budget);
 }
 
+// Rules: search_body_work
 #[test]
 fn search_excerpts_many_long_hits_without_stopping_early() {
     // Read the best text of the first excluded session to distinguish a full
@@ -953,6 +964,7 @@ fn search_excerpts_many_long_hits_without_stopping_early() {
     }
 }
 
+// Rules: session_search
 #[test]
 fn ranked_search_pages_sessions_before_selecting_best_hits() {
     let message = |session: &str, id: usize, ts: &str, text: &str| {
@@ -1071,6 +1083,7 @@ fn grep_reads_each_range_from_its_own_file() {
     );
 }
 
+// Rules: cwd_prefix
 #[test]
 fn cwd_filter_selects_the_directory_and_children_but_not_a_prefix_sibling() {
     let dir = tempfile::tempdir().unwrap();
@@ -1113,6 +1126,7 @@ fn cwd_filter_selects_the_directory_and_children_but_not_a_prefix_sibling() {
     }
 }
 
+// Rules: search_literal_terms
 #[test]
 fn search_terms_are_literal_phrases_joined_with_and() {
     let data: Vec<(&str, String)> = [
@@ -1173,6 +1187,7 @@ fn search_terms_are_literal_phrases_joined_with_and() {
     assert!(format!("{empty:#}").contains("the query is empty"));
 }
 
+// Rules: sql_fts_query
 #[test]
 fn sql_fts_query_matches_what_search_matches() {
     let data: Vec<(&str, String)> = [
@@ -1309,7 +1324,7 @@ fn grep_reads_only_the_selected_transcripts() {
     }
 }
 
-/// Rule: docs/formats.md `grep_records_left`.
+// Rules: grep_records_left
 #[test]
 fn a_grep_that_runs_out_of_time_says_how_many_records_are_left() {
     let log = |id: &str, lines: usize| -> String {
@@ -1373,6 +1388,7 @@ fn a_grep_that_runs_out_of_time_says_how_many_records_are_left() {
     assert_eq!(stopped.records_left, Some(5));
 }
 
+// Rules: search_deadline
 #[test]
 fn search_stops_at_its_budget_with_a_recovery_instruction() {
     let (_dir, mut store, _) = indexed(&CLAUDE, include_str!("../fixtures/claude.jsonl"));
@@ -1425,6 +1441,7 @@ fn search_stops_at_its_budget_with_a_recovery_instruction() {
     assert!(format!("{error:#}").contains("no such table"), "{error:#}");
 }
 
+// Rules: search_filtered_out
 #[test]
 fn a_filtered_search_without_sessions_counts_what_its_filters_hid() {
     let serial = serial();
@@ -1991,6 +2008,7 @@ fn grep_propagates_display_errors_verifies_mid_scan_changes_and_bounds_early_hit
     }
 }
 
+// Rules: fts_delete_scores
 #[test]
 fn deleting_transcripts_leaves_the_scores_of_a_fresh_index() {
     let line = |id: &str, text: &str| {

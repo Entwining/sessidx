@@ -43,7 +43,7 @@ fn empty_all(agent: &Adapter, data: &str) -> (String, u64) {
     (stored, emptying.values)
 }
 
-/// Rule: docs/formats.md `archive_emptied`.
+// Rules: archive_emptied
 #[test]
 fn only_the_opaque_reasoning_of_each_agent_is_emptied() {
     for (agent, lines, values) in [
@@ -62,7 +62,7 @@ fn only_the_opaque_reasoning_of_each_agent_is_emptied() {
     }
 }
 
-/// Rule: docs/formats.md `archive_proof`.
+// Rules: archive_proof
 #[test]
 fn the_proof_refuses_any_other_difference() {
     let original = original(CLAUDE_LINES);

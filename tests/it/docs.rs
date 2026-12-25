@@ -1,5 +1,5 @@
 use crate::common::{serial, sessidx, shell, stream, three_agents};
-use std::{path::Path, process::Output, sync::MutexGuard};
+use std::{collections::BTreeSet, path::Path, process::Output, sync::MutexGuard};
 
 const SKILL: &str = include_str!("../../skills/sessidx/SKILL.md");
 const SQL: &str = include_str!("../../skills/sessidx/references/sql.md");
@@ -145,7 +145,7 @@ fn skill_lists_every_relation_with_its_columns() {
         .prepare("SELECT name FROM sqlite_schema WHERE type = 'view' AND name NOT LIKE '%\\_base' ESCAPE '\\'")
         .unwrap();
     let views = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
-    let views: Result<std::collections::BTreeSet<_>, _> = views.collect();
+    let views: Result<BTreeSet<_>, _> = views.collect();
     assert_eq!(views.unwrap(), listed.into_keys().collect());
 }
 
@@ -176,66 +176,35 @@ fn cli_contract_lists_every_count_field() {
     }
 }
 
+/// Someone whose change breaks a test finds the reason of its rule, and a rule
+/// without a test is seen.
 #[test]
-fn formats_rows_name_existing_fixtures_and_tests() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let formats = std::fs::read_to_string(root.join("docs/formats.md")).unwrap();
-    let test_fn = |file: &str, name: &str| {
-        std::fs::read_to_string(root.join(file))
-            .unwrap()
-            .contains(&format!("#[test]\nfn {name}("))
-    };
-    let mut tests = Vec::new();
-    let mut in_rules = false;
-    for line in formats.lines() {
-        if line == "| Rule | Fixture | Reason | Regression test |" {
-            in_rules = true;
-        } else if !line.starts_with('|') {
-            in_rules = false;
-        } else if in_rules && !line.starts_with("| ---") {
-            let cell = line.trim_end_matches('|').rsplit(" | ").next().unwrap();
-            tests.push(cell.trim().trim_matches('`').to_owned());
-        }
-    }
-    assert!(tests.len() > 100, "rule tables not found");
-    let files: Vec<_> = std::fs::read_dir(root.join("tests/it"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
-        .map(|p| p.strip_prefix(root).unwrap().to_string_lossy().into_owned())
-        // Rules that only code inside their module can test.
-        .chain(
-            [
-                "src/clone/tests.rs",
-                "src/archive/tests.rs",
-                "src/archive/container/tests.rs",
-                "src/archive/opaque/tests.rs",
-                "src/query/grep/tests.rs",
-                "src/query/ranges/tests.rs",
-            ]
-            .map(str::to_owned),
-        )
+fn every_rule_is_named_above_a_test() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let formats = include_str!("../../docs/formats.md");
+    let row = regex::Regex::new(r"(?m)^\| `([a-z0-9_]+)` \| ").unwrap();
+    let rules: BTreeSet<_> = row
+        .captures_iter(formats)
+        .map(|c| c.get(1).unwrap().as_str())
         .collect();
-    for name in &tests {
-        assert!(
-            files.iter().any(|f| test_fn(f, name)),
-            "formats.md names missing test {name}"
-        );
-    }
-    let references = regex::Regex::new(r"`(tests/[^`\s:\[]+)(?:::([a-z0-9_]+))?").unwrap();
-    for c in references.captures_iter(&formats) {
-        assert!(
-            root.join(&c[1]).exists(),
-            "formats.md names missing file {}",
-            &c[1]
-        );
-        if let Some(name) = c.get(2) {
-            assert!(
-                test_fn(&c[1], name.as_str()),
-                "formats.md names missing test {}::{}",
-                &c[1],
-                name.as_str()
-            );
+    assert!(rules.len() > 100, "rule tables not found");
+    let mut sources = String::new();
+    let mut directories = vec![root.join("tests/it"), root.join("src")];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                directories.push(path);
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                sources += &std::fs::read_to_string(path).unwrap();
+            }
         }
     }
+    let above = regex::Regex::new(r"(?m)((?:^// Rules: .+\n)+)#\[test\]").unwrap();
+    let named: BTreeSet<_> = above
+        .captures_iter(&sources)
+        .flat_map(|c| c.get(1).unwrap().as_str().lines())
+        .flat_map(|line| line["// Rules: ".len()..].split(", "))
+        .collect();
+    assert_eq!(rules, named);
 }

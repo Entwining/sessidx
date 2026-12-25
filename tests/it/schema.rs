@@ -37,6 +37,7 @@ fn table_changes_raise_the_schema_version() {
     );
 }
 
+// Rules: schema_definitions
 #[test]
 fn changed_views_and_indexes_are_rebuilt_without_reindexing() {
     let (_dir, mut store, roots) = indexed(&CLAUDE, include_str!("../fixtures/claude.jsonl"));
@@ -185,6 +186,7 @@ fn layout(path: &Path) -> (i64, String) {
         .unwrap()
 }
 
+// Rules: schema_replacement, page_size
 #[test]
 fn index_replaces_an_earlier_schema_that_no_query_touches() {
     let serial = serial();
@@ -549,6 +551,7 @@ fn a_killed_replacement_goes_on_from_the_transcripts_it_finished() {
     assert!(contents(&path) == contents(&fresh));
 }
 
+// Rules: query_snapshot
 #[test]
 fn a_query_reads_the_index_its_refresh_left() {
     let dir = tempfile::tempdir().unwrap();
@@ -580,6 +583,7 @@ fn a_query_reads_the_index_its_refresh_left() {
     assert_eq!((files(&writer), files(&reader)), (0, 1));
 }
 
+// Rules: schema_refusal
 #[test]
 fn a_newer_or_foreign_database_is_refused_and_left_as_it_is() {
     let serial = serial();
@@ -665,6 +669,7 @@ fn previous_compact_schema_rebuilds_without_reading_new_columns() {
     }
 }
 
+// Rules: initial_writer_lock
 #[test]
 fn initial_schema_creation_respects_the_writer_lock() {
     let serial = serial();
@@ -717,6 +722,7 @@ fn initial_schema_creation_respects_the_writer_lock() {
     );
 }
 
+// Rules: busy_views
 #[test]
 fn a_busy_upgrade_reads_current_views_without_installing_them() {
     let (_dir, store, roots) = indexed(&CLAUDE, include_str!("../fixtures/claude.jsonl"));

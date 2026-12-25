@@ -18,7 +18,7 @@ pub enum RootKind {
 const SHELL: &str = "shell";
 
 impl RootKind {
-    /// What `--root` and `files.agent` call it.
+    /// What `--root` and `files.source` call it.
     pub fn name(self) -> &'static str {
         match self {
             Self::Agent(adapter) => adapter.name,
