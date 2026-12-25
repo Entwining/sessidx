@@ -28,8 +28,8 @@ The caller is almost always an agent with a shell, on the machine that wrote the
 
 | File | Owns |
 | --- | --- |
-| `README.md` | What Sessidx is for, lookup, SQL, and counting examples, what it covers, and the shortest path to installing it |
-| `docs/install.md` | Source builds, index setup and upgrades, history retention, and agent skill installation |
+| `README.md` | For a person who followed a link and has no task yet, and an agent finding out what Sessidx can do: what it is and how to install it on the first screen, then a few sentences for each capability with few links, each to the file that owns the details, and the limits. Command output is folded |
+| `docs/install.md` | The installation an agent follows from start to finish, upgrades, history retention, source builds, other ways to install the skill, and uninstalling |
 | `docs/cli.md` | Commands, output records, the relations `sql` reads, exit codes, and refresh: the contract callers rely on |
 | `--help` text (`src/main.rs`, `query::Filters`) | What each option means |
 | `skills/sessidx/SKILL.md` | When an agent should use Sessidx, and how it finds and reads a session |
