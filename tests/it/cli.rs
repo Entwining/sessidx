@@ -401,6 +401,54 @@ fn empty_grep_show_count_and_sql_results_exit_one_with_a_complete_end() {
     }
 }
 
+/// Agents pass the first characters of an ID. They are never taken for it, but
+/// the error saves the search for the whole one.
+// Rules: unmatched_selector
+#[test]
+fn the_error_for_the_start_of_an_id_names_the_only_session_that_begins_so() {
+    let serial = serial();
+    // Subagents of two sessions can have one ID.
+    let logs = [
+        ("one", "a1-one"),
+        ("two", "a1-one"),
+        ("three", "b1-one"),
+        ("four", "b1-two"),
+    ];
+    let logs = logs.map(|(parent, id)| {
+        let record = json!({"type":"user","uuid":parent,"agentId":id,"sessionId":parent,"message":{"role":"user","content":"kumquat"}});
+        (parent, format!("{record}\n"))
+    });
+    let sessions = logs.each_ref().map(|(file, log)| (*file, &**log));
+    let (_dir, store, roots) = indexed_files(&CLAUDE, &sessions);
+    let find = |args: &[&str], code: i32| {
+        let (page, exit) = text(&serial, &store.path, &roots, args);
+        assert_eq!(exit, Some(code), "{page}");
+        page
+    };
+    let named = "the only indexed one that begins with it is a1-one";
+    for args in [
+        &["show", "a1-o"][..],
+        &["show", "a1-o:1"],
+        &["search", "kumquat", "--session", "a1-o"],
+        &["sql", "--bind-session", "a1-o", "SELECT :session_id"],
+    ] {
+        let page = find(args, 2);
+        assert!(
+            page.contains("selector a1-o names no indexed transcript"),
+            "{page}"
+        );
+        assert!(page.contains(named), "{page}");
+    }
+    let page = find(&["show", "b1-one:1", "a1-o:1"], 0);
+    assert!(page.contains(named), "{page}");
+    // Two begin so, or none does.
+    for start in ["b1", "b1-p"] {
+        let page = find(&["show", start], 2);
+        assert!(!page.contains("begins with it"), "{page}");
+        assert!(page.contains("not a prefix"), "{page}");
+    }
+}
+
 // Rules: unmatched_selector
 #[test]
 fn unmatched_session_selectors_fail_naming_the_selector() {
@@ -419,20 +467,20 @@ fn unmatched_session_selectors_fail_naming_the_selector() {
     let absent = absent.to_str().unwrap();
     let absent_ref = format!("{absent}:1");
     for (selector, args) in [
-        // A prefix of a session ID.
-        ("claude-sess", vec!["show", "claude-sess"]),
+        // An ID that nothing indexed has.
+        ("claude-other", vec!["show", "claude-other"]),
         (
-            "claude-sess",
+            "claude-other",
             vec![
                 "sql",
                 "--bind-session",
-                "claude-sess",
+                "claude-other",
                 "SELECT :transcript_id",
             ],
         ),
         (
-            "claude-sess",
-            vec!["search", "sharedneedle", "--session", "claude-sess"],
+            "claude-other",
+            vec!["search", "sharedneedle", "--session", "claude-other"],
         ),
         (absent, vec!["show", &absent_ref]),
         (deleted, vec!["show", deleted]),
