@@ -55,6 +55,13 @@ CREATE TABLE IF NOT EXISTS files (
 CREATE INDEX IF NOT EXISTS files_pack ON files(pack_id);
 CREATE INDEX IF NOT EXISTS files_parse_errors ON files(parse_errors) WHERE parse_errors>0;
 CREATE INDEX IF NOT EXISTS files_deferred_tail ON files(status) WHERE status='deferred_tail';
+-- What each directory below the session roots held when it was last read, and how it looked before
+-- that: the names of the possible logs in it and of its directories, each ended by `/`. Rule:
+-- docs/formats.md `stored_list`.
+CREATE TABLE IF NOT EXISTS listed_directories (
+ path TEXT PRIMARY KEY, logs BLOB NOT NULL, directories BLOB NOT NULL,
+ dev INTEGER NOT NULL, inode INTEGER NOT NULL, size INTEGER NOT NULL, stamp TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
 -- A session as stored at one path, identified by its own header or name rather than by history
 -- copied into it. A session that goes on in another file has a transcript for each. Rule:
 -- docs/formats.md `transcript_identity`.
@@ -374,4 +381,4 @@ CREATE VIEW IF NOT EXISTS compactions AS
 CREATE VIEW IF NOT EXISTS typed_commands AS
  SELECT typed_commands_row.line_no,typed_commands_row.day,typed_commands_row.command,typed_commands_row.subcommand,
  typed_commands_row.exit_code,typed_commands_row.dir FROM typed_rows typed_commands_row;
-PRAGMA user_version=19;
+PRAGMA user_version=20;

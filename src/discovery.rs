@@ -1,11 +1,16 @@
 use crate::adapters::{ADAPTERS, Adapter, Find, Listing};
+use crate::{clone::rested, source::plain_path, store::Look};
 use anyhow::Result;
 use std::{
+    borrow::Cow,
+    collections::HashMap,
+    ffi::OsStr,
     fs, io,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
+    time::SystemTime,
 };
-use walkdir::WalkDir;
 
 /// What a root holds: one agent's session logs, or the log of commands a
 /// person typed in an interactive shell. Rule: docs/formats.md `typed_commands`.
@@ -99,6 +104,28 @@ pub struct Discovered {
     pub presence: Vec<Presence>,
     /// The [`crate::adapters::Listing::sign`] of each root that was listed.
     pub signs: Vec<Option<&'static str>>,
+    /// The directories that were read, by path, but those that had just changed.
+    pub listed: Vec<(PathBuf, Directory)>,
+}
+
+/// What a directory held when it was read. Rule: docs/formats.md `stored_list`.
+#[derive(Clone)]
+pub struct Directory {
+    /// From before it was read.
+    pub(crate) look: Look,
+    /// The names of the files that can be logs, each with a `/` after it.
+    pub(crate) logs: Vec<u8>,
+    /// Those of the directories.
+    pub(crate) directories: Vec<u8>,
+}
+
+/// Directories that an earlier refresh read, by path.
+pub type Directories = HashMap<String, Directory>;
+
+/// The names in a field of [`Directory`].
+pub(crate) fn names(field: &[u8]) -> impl Iterator<Item = &OsStr> {
+    let names = field.split_inclusive(|&byte| byte == b'/');
+    names.map(|name| OsStr::from_bytes(&name[..name.len() - 1]))
 }
 
 /// Whether a root exists and can be read. Only a lookup that finds nothing makes a root
@@ -124,19 +151,26 @@ pub fn presence(roots: &[Root]) -> Vec<Presence> {
         .collect()
 }
 
-/// Maximum worker threads for parallel directory walking: enough to overlap
-/// APFS `readdir`/`stat` calls across session roots without oversubscribing.
+/// Threads that walk the roots, whose calls mostly wait for the file system.
 const WALK_WORKERS: usize = 8;
 
-pub fn files(roots: &[Root]) -> Result<Discovered> {
-    let mut files = Vec::new();
-    let mut subdirs = Vec::new();
-    let mut failed = Vec::new();
+/// A directory to be walked, with the order of its root.
+type Place = (usize, &'static Adapter, PathBuf);
+
+#[derive(Default)]
+struct Walked {
+    files: Vec<DiscoveredFile>,
+    failed: Vec<(usize, String)>,
+    listed: Vec<(PathBuf, Directory)>,
+    below: Vec<Place>,
+}
+
+/// Finds the logs under `roots`. A directory of `known` is read only when it
+/// changed.
+pub fn files(roots: &[Root], known: &Directories) -> Result<Discovered> {
+    let mut found = Walked::default();
     let mut presence = presence(roots);
     let mut signs = vec![None; roots.len()];
-    // Read only top-level entries on the main thread; expand a root one level
-    // further only when it has very few top-level subdirectories (such as
-    // Codex's year-sharded tree), so flat project trees parallelize at once.
     let present = roots
         .iter()
         .zip(&presence)
@@ -145,7 +179,7 @@ pub fn files(roots: &[Root]) -> Result<Discovered> {
     for (root_order, (root, _)) in present {
         let RootKind::Agent(agent) = root.source else {
             // A shell root names its log file.
-            files.push(DiscoveredFile {
+            found.files.push(DiscoveredFile {
                 source: root.source,
                 path: root.path.clone(),
                 plain_on_disk: true,
@@ -155,68 +189,60 @@ pub fn files(roots: &[Root]) -> Result<Discovered> {
             continue;
         };
         if !matches!(agent.find, Find::Walk { .. }) {
-            match listed(root_order, agent, &root.path, &mut files) {
+            match agent_list(root_order, agent, &root.path, &mut found.files) {
                 Ok(sign) => signs[root_order] = sign,
-                Err(e) => failed.push((root_order, e.to_string())),
+                Err(e) => found.failed.push((root_order, e.to_string())),
             }
             continue;
         }
-        let mut root_dirs = Vec::new();
-        seed_dir(
-            root_order,
-            agent,
-            &root.path,
-            &mut files,
-            &mut root_dirs,
-            &mut failed,
-        );
-        if root_dirs.len() <= WALK_WORKERS {
-            for (order, agent, dir) in root_dirs {
-                seed_dir(order, agent, &dir, &mut files, &mut subdirs, &mut failed);
+        match fs::metadata(&root.path) {
+            Ok(meta) if meta.is_file() => {
+                push_if_session(root_order, agent, &root.path, Some(meta), &mut found.files);
             }
-        } else {
-            subdirs.extend(root_dirs);
+            // It can be a link to a directory. One below it is not followed.
+            _ => found.directory(
+                &(root_order, agent, root.path.clone()),
+                |path| fs::metadata(path),
+                known,
+            ),
         }
     }
-    if subdirs.len() <= 1 {
-        for (order, agent, dir) in subdirs {
-            walk_subtree(order, agent, &dir, &mut files, &mut failed);
+    loop {
+        let pending = std::mem::take(&mut found.below);
+        if pending.is_empty() {
+            break;
         }
-    } else {
         let next = AtomicUsize::new(0);
-        let workers = WALK_WORKERS.min(subdirs.len());
-        type Walked = (Vec<DiscoveredFile>, Vec<(usize, String)>);
-        let chunks: Result<Vec<Walked>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    let subdirs = &subdirs;
-                    let next = &next;
-                    scope.spawn(move || -> Walked {
-                        let (mut local, mut failed) = Walked::default();
-                        loop {
-                            let i = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&(order, agent, ref dir)) = subdirs.get(i) else {
-                                break;
-                            };
-                            walk_subtree(order, agent, dir, &mut local, &mut failed);
-                        }
-                        (local, failed)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
+        let walk = || {
+            let mut walked = Walked::default();
+            while let Some(place) = pending.get(next.fetch_add(1, Ordering::Relaxed)) {
+                walked.directory(place, |path| fs::symlink_metadata(path), known);
+            }
+            walked
+        };
+        let walked: Result<Vec<Walked>> = std::thread::scope(|scope| {
+            let threads = WALK_WORKERS.min(pending.len());
+            let handles: Vec<_> = (0..threads).map(|_| scope.spawn(walk)).collect();
+            (handles.into_iter())
                 .map(|h| {
                     h.join()
                         .map_err(|_| anyhow::anyhow!("session discovery panicked"))
                 })
                 .collect()
         });
-        for (chunk, errors) in chunks? {
-            files.extend(chunk);
-            failed.extend(errors);
+        for walked in walked? {
+            found.files.extend(walked.files);
+            found.failed.extend(walked.failed);
+            found.listed.extend(walked.listed);
+            found.below.extend(walked.below);
         }
     }
+    let Walked {
+        mut files,
+        failed,
+        listed,
+        ..
+    } = found;
     // What was not listed may still be there, so its root's rows stay.
     for (root_order, error) in failed {
         presence[root_order] = Presence::Unchecked(error);
@@ -225,23 +251,25 @@ pub fn files(roots: &[Root]) -> Result<Discovered> {
     // entry when both plain and `.jsonl.zst` exist during a rollout
     // compression transition, matching `source::open`.
     files.sort_by(|a, b| {
-        a.path
-            .cmp(&b.path)
+        // As bytes, because comparing the parts of each path is much slower.
+        (a.path.as_os_str())
+            .cmp(b.path.as_os_str())
             .then_with(|| a.root_order.cmp(&b.root_order))
             .then_with(|| b.plain_on_disk.cmp(&a.plain_on_disk))
     });
     // A rollout caught between its plain and compressed forms is one session.
-    files.dedup_by(|a, b| a.path == b.path);
+    files.dedup_by(|a, b| a.path.as_os_str() == b.path.as_os_str());
     Ok(Discovered {
         files,
         presence,
         signs,
+        listed,
     })
 }
 
 /// Takes in what an agent's own list of one root's sessions holds, and returns
 /// its sign.
-fn listed(
+fn agent_list(
     root_order: usize,
     agent: &'static Adapter,
     root: &Path,
@@ -271,107 +299,145 @@ fn listed(
     Ok(sign)
 }
 
-fn seed_dir(
-    root_order: usize,
-    agent: &'static Adapter,
-    dir: &Path,
-    files: &mut Vec<DiscoveredFile>,
-    subdirs: &mut Vec<(usize, &'static Adapter, PathBuf)>,
-    failed: &mut Vec<(usize, String)>,
-) {
-    // What vanished since it was listed is gone, not unreadable: agents move
-    // and delete their directories.
-    let mut fail = |e: std::io::Error| {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            failed.push((root_order, format!("{}: {e}", dir.display())));
-        }
-    };
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
-            match fs::metadata(dir) {
-                Ok(meta) if meta.is_file() => {
-                    push_if_session(root_order, agent, dir, || Some(meta), files);
-                }
-                Ok(_) => {}
-                Err(e) => fail(e),
-            }
-            return;
-        }
-        Err(e) => return fail(e),
-    };
-    for entry in entries {
-        let (entry, file_type) = match entry.and_then(|e| e.file_type().map(|t| (e, t))) {
-            Ok(found) => found,
+impl Walked {
+    fn directory(
+        &mut self,
+        (root_order, agent, path): &Place,
+        look: impl Fn(&Path) -> io::Result<fs::Metadata>,
+        known: &Directories,
+    ) {
+        let (directory, keep) = match read(path, look, known) {
+            Ok(read) => read,
+            // What vanished since it was listed is gone, not unreadable: agents
+            // move and delete their directories.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
             Err(e) => {
-                fail(e);
-                continue;
+                let error = format!("{}: {e}", path.display());
+                return self.failed.push((*root_order, error));
             }
         };
-        let path = entry.path();
-        if file_type.is_dir() {
-            subdirs.push((root_order, agent, path));
-        } else if file_type.is_file() {
-            push_if_session(root_order, agent, &path, || entry.metadata().ok(), files);
+        for log in names(&directory.logs) {
+            let log = path.join(log);
+            let meta = fs::symlink_metadata(&log).ok();
+            push_if_session(*root_order, agent, &log, meta, &mut self.files);
+        }
+        let below = names(&directory.directories).map(|name| path.join(name));
+        self.below
+            .extend(below.map(|path| (*root_order, *agent, path)));
+        if keep {
+            self.listed.push((path.clone(), directory.into_owned()));
         }
     }
 }
 
-fn walk_subtree(
-    root_order: usize,
-    agent: &'static Adapter,
-    dir: &Path,
-    files: &mut Vec<DiscoveredFile>,
-    failed: &mut Vec<(usize, String)>,
-) {
-    for entry in WalkDir::new(dir).follow_links(false) {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(e)
-                if e.io_error()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                continue;
-            }
-            Err(e) => {
-                let cause = match (e.path(), e.io_error()) {
-                    (Some(path), Some(cause)) => format!("{}: {cause}", path.display()),
-                    _ => format!("{}: {e}", dir.display()),
-                };
-                failed.push((root_order, cause));
-                continue;
-            }
-        };
-        if entry.file_type().is_file() {
-            push_if_session(
-                root_order,
-                agent,
-                entry.path(),
-                || fs::symlink_metadata(entry.path()).ok(),
-                files,
-            );
-        }
+/// What `path` holds, and whether that is new and can be kept. Adding, removing
+/// or renaming an entry changes the times of the directory, so one that looks as
+/// it did in `known` still holds the same.
+fn read<'k>(
+    path: &Path,
+    look: impl Fn(&Path) -> io::Result<fs::Metadata>,
+    known: &'k Directories,
+) -> io::Result<(Cow<'k, Directory>, bool)> {
+    let now = SystemTime::now();
+    let meta = look(path)?;
+    let seen = Look::of(&meta);
+    if let Some(directory) = path.to_str().and_then(|path| known.get(path))
+        && directory.look == seen
+    {
+        return Ok((Cow::Borrowed(directory), false));
     }
+    let (mut logs, mut directories) = (Vec::new(), Vec::new());
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let (name, kind) = (entry.file_name(), entry.file_type()?);
+        let names = if kind.is_dir() {
+            &mut directories
+        } else if kind.is_file() && plain_path(Path::new(&name)).is_some() {
+            &mut logs
+        } else {
+            continue;
+        };
+        names.extend_from_slice(name.as_bytes());
+        names.push(b'/');
+    }
+    let directory = Directory {
+        look: seen,
+        logs,
+        directories,
+    };
+    // The next change can leave the same time, and the path can have led to
+    // another directory when it was read.
+    let keep = rested(now, meta.ctime(), meta.ctime_nsec())
+        && look(path).is_ok_and(|meta| Look::of(&meta) == directory.look);
+    Ok((Cow::Owned(directory), keep))
 }
 
 fn push_if_session(
     root_order: usize,
     agent: &'static Adapter,
     disk_path: &Path,
-    metadata: impl FnOnce() -> Option<fs::Metadata>,
+    meta: Option<fs::Metadata>,
     files: &mut Vec<DiscoveredFile>,
 ) {
     if let Find::Walk { not_session } = agent.find
         && !not_session(disk_path)
-        && let Some(plain) = crate::source::plain_path(disk_path)
+        && let Some(plain) = plain_path(disk_path)
     {
         let plain_on_disk = plain == disk_path;
         files.push(DiscoveredFile {
             source: RootKind::Agent(agent),
             path: plain,
             plain_on_disk,
-            meta: metadata(),
+            meta,
             root_order,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Rules: stored_list
+    #[test]
+    fn a_directory_that_changes_while_it_is_read_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        // What changes before the look is in what is read after it.
+        let look = |path: &Path| {
+            fs::write(path.join("new.jsonl"), "")?;
+            fs::metadata(path)
+        };
+        let none = Directories::new();
+        let (first, _) = read(path, look, &none).unwrap();
+        let known = [(path.to_str().unwrap().into(), first.into_owned())].into();
+        let (next, _) = read(path, |path| fs::metadata(path), &known).unwrap();
+        assert_eq!(next.logs, b"new.jsonl/");
+    }
+
+    /// The directory above is exchanged for another one while a walk reads.
+    // Rules: stored_list
+    #[test]
+    fn what_another_directory_at_the_same_path_holds_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let [place, other, aside] = ["place", "other", "aside"].map(|name| dir.path().join(name));
+        for parent in [&place, &other] {
+            fs::create_dir_all(parent.join("logs")).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let path = place.join("logs");
+        let kept = |exchange: bool| {
+            let look = |path: &Path| {
+                let meta = fs::metadata(path);
+                if exchange && !aside.exists() {
+                    fs::rename(&place, &aside)?;
+                    fs::rename(&other, &place)?;
+                }
+                meta
+            };
+            read(&path, look, &Directories::new()).unwrap().1
+        };
+        assert!(kept(false));
+        assert!(!kept(true));
     }
 }

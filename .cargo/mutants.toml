@@ -57,10 +57,6 @@ exclude_re = [
   # Plain BufReader capacity only changes read syscall batching, never bytes
   # read or error semantics.
   'src/source\.rs:\d+:\d+: replace \* with (\+|/)$',
-  # Both branches walk the same subdirectories with follow_links(false) and the
-  # same root_order before sorting and deduplicating; these thresholds only
-  # change how subdirectories are scheduled across worker threads.
-  'src/discovery\.rs:\d+:\d+: replace <= with > in files',
   # How many records, jobs, and frames `grep` reads ahead, and how many records
   # before its threads start: more or less work and memory, while hits, coverage,
   # and cursors come from the ordered commit.
@@ -164,10 +160,7 @@ exclude_re = [
   # hides from `lstat`, a mode no agent's memory store is given.
   'src/memory\.rs:\d+:\d+: replace match guard absent\(&e\) with false in search',
   'src/memory\.rs:\d+:\d+: replace match guard absent\(&e\) with (true|false) in markdown',
-  # A session root that is neither a directory nor a regular file, such as a
-  # FIFO, which no agent creates where it keeps sessions.
-  'src/discovery\.rs:\d+:\d+: replace match guard meta\.is_file\(\) with true in seed_dir',
-  # A directory removed between being listed and being walked, which only a
-  # race with the agent that moves it reaches.
-  'src/discovery\.rs:\d+:\d+: replace match guard e\.io_error\(\).* with false in walk_subtree',
+  # A directory removed between being listed and being read, which only a race
+  # with the agent that moves it reaches.
+  'src/discovery\.rs:\d+:\d+: replace match guard e\.kind\(\) == io::ErrorKind::NotFound with false in Walked::directory',
 ]

@@ -52,7 +52,7 @@ Some sources behave unlike a directory of logs that only grow:
 
 A query refreshes the index first, with a budget; `sessidx index` has none. New records come first, then the rows of vanished files, then the files that an earlier parser indexed (`refresh_budget`). One writer at a time holds an advisory lock, up to the first read of the query's snapshot, so that the query reads the index its refresh left (`query_snapshot`).
 
-**The cost of a refresh grows with the number of logs.** It walks every root and compares each file's metadata with the stored one. It opens a file that differs, that an earlier parser read, or whose reading was cut off. The metadata is taken before the log is read, so what is written meanwhile is read next time.
+**The cost of a refresh grows with the number of logs.** It walks every root, reads only the directories that changed since the last one (`stored_list`), and compares each file's metadata with the stored one. It opens a file that differs, that an earlier parser read, or whose reading was cut off. The metadata is taken before the log is read, so what is written meanwhile is read next time.
 
 **What did not change keeps its rows and event IDs**, on which cursors depend. A log that only grew, in the same file, goes on after its last record, once its first and its last indexed record are found unchanged. Any other changed log is compared by digests, and rows are replaced from the first record that differs (`record_comparison`). Not seen: an edit in place between the first and the last indexed record of a log that also grew, which no agent here makes.
 

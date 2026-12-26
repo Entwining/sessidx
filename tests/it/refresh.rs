@@ -12,10 +12,11 @@ use sessidx::{
 use std::{
     fs,
     io::Write,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicI64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -520,8 +521,6 @@ fn files_another_parser_indexed_are_reindexed_after_new_records() {
 
 #[test]
 fn overlapping_roots_preserve_first_root_agent_and_skip_non_sessions() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().unwrap();
     let outer = dir.path().join("outer");
     // Nine subdirectories exceed WALK_WORKERS (8), so `outer` defers its
@@ -552,7 +551,7 @@ fn overlapping_roots_preserve_first_root_agent_and_skip_non_sessions() {
             path: inner,
         },
     ];
-    let discovered = sessidx::discovery::files(&roots).unwrap();
+    let discovered = sessidx::discovery::files(&roots, &Default::default()).unwrap();
     assert_eq!(discovered.files.len(), 1);
     assert_eq!(discovered.files[0].source, RootKind::Agent(&CLAUDE));
 
@@ -572,10 +571,13 @@ fn overlapping_roots_preserve_first_root_agent_and_skip_non_sessions() {
     fs::create_dir(&unreadable).unwrap();
     fs::write(unreadable.join("hidden.jsonl"), &session).unwrap();
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
-    let found = sessidx::discovery::files(&[Root {
-        source: RootKind::Agent(&CLAUDE),
-        path: unreadable.clone(),
-    }]);
+    let found = sessidx::discovery::files(
+        &[Root {
+            source: RootKind::Agent(&CLAUDE),
+            path: unreadable.clone(),
+        }],
+        &Default::default(),
+    );
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(matches!(
         found.unwrap().presence[..],
@@ -628,7 +630,7 @@ fn a_raised_adapter_version_reads_that_agents_transcripts_again() {
 }
 
 /// A Claude Code log of one message per word, a second apart.
-fn log(words: &[&str]) -> String {
+pub fn log(words: &[&str]) -> String {
     words
         .iter()
         .enumerate()
@@ -661,7 +663,7 @@ fn events(store: &Store) -> Vec<(String, i64)> {
 }
 
 /// Fails unless the index holds what one built now would.
-fn assert_fresh(store: &Store, roots: &[Root]) {
+pub fn assert_fresh(store: &Store, roots: &[Root]) {
     let dir = tempfile::tempdir().unwrap();
     let mut fresh = Store::open(&dir.path().join("fresh.db")).unwrap();
     fresh.refresh(roots, false, None).unwrap();
@@ -867,12 +869,17 @@ fn a_log_that_moves_before_it_is_opened_keeps_its_rows_until_it_is_found() {
 #[test]
 fn a_log_is_gone_only_when_two_walks_do_not_list_it() {
     static MOVES: Mutex<Vec<[PathBuf; 2]>> = Mutex::new(Vec::new());
+    static CLOSES: AtomicBool = AtomicBool::new(false);
     // A walk comes to its one file between the roots before and after it.
     static BETWEEN: Adapter = Adapter {
         find: Find::Walk {
             not_session: |_| {
                 if let Some([from, to]) = MOVES.lock().unwrap().pop() {
-                    fs::rename(from, to).unwrap();
+                    fs::rename(from, &to).unwrap();
+                    if CLOSES.load(Ordering::Relaxed) {
+                        let closed = fs::Permissions::from_mode(0o000);
+                        fs::set_permissions(to.parent().unwrap(), closed).unwrap();
+                    }
                 }
                 true
             },
@@ -920,6 +927,21 @@ fn a_log_is_gone_only_when_two_walks_do_not_list_it() {
         assert!(!store.refresh(&roots, false, None).unwrap().stale);
         assert_fresh(&store, &roots);
     }
+    // The second walk cannot read where the log went.
+    CLOSES.store(true, Ordering::Relaxed);
+    MOVES.lock().unwrap().push([live.clone(), archive.clone()]);
+    let roots = roots([&archive, &live]);
+    let report = store.refresh(&roots, false, None).unwrap();
+    let readable = fs::Permissions::from_mode(0o700);
+    fs::set_permissions(archive.parent().unwrap(), readable).unwrap();
+    assert!(report.stale && report.incomplete());
+    let kept: i64 = store
+        .db
+        .query_row("SELECT count(*) FROM files", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, 2);
+    assert!(!store.refresh(&roots, false, None).unwrap().stale);
+    assert_fresh(&store, &roots);
 }
 
 /// Time runs out in the comparison of a replaced log, while its parser reads

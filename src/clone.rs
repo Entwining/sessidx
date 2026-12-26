@@ -141,12 +141,18 @@ impl Look {
     fn older(&self, files: [Option<Stat>; 3]) -> bool {
         files.into_iter().flatten().all(|file| {
             let (secs, nanos) = file.ctime;
-            let since = Duration::new(secs.max(0) as u64, nanos.clamp(0, 999_999_999) as u32);
-            self.taken
-                .duration_since(UNIX_EPOCH + since)
-                .is_ok_and(|age| age >= YOUNG)
+            rested(self.taken, secs, nanos)
         })
     }
+}
+
+/// Whether what had this status-change time when it was looked at, at `taken`
+/// or later, last changed [`YOUNG`] before.
+pub(crate) fn rested(taken: SystemTime, secs: i64, nanos: i64) -> bool {
+    let since = Duration::new(secs.max(0) as u64, nanos.clamp(0, 999_999_999) as u32);
+    taken
+        .duration_since(UNIX_EPOCH + since)
+        .is_ok_and(|age| age >= YOUNG)
 }
 
 /// The directory of one clone, locked while it holds a file, so that

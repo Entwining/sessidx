@@ -134,6 +134,7 @@ fn earlier_index(path: &Path, version: i64, held: &Path) {
         .iter()
         .map(|(name, kind)| match (name.as_str(), kind.as_str()) {
             ("path", _) => format!("'{}'", held.display()),
+            ("pack_id", _) => "NULL".into(),
             ("state_json", _) => "hex(zeroblob(524288))".into(),
             (_, "INTEGER") => "0".into(),
             (_, "BLOB") => "x''".into(),
@@ -149,8 +150,9 @@ fn earlier_index(path: &Path, version: i64, held: &Path) {
     .unwrap();
 }
 
-/// Every row of every table, but the identity each index draws at random, and
-/// every definition.
+/// Every row of every table, but the identity each index draws at random and
+/// the directories, which are not stored right after a change, and every
+/// definition.
 fn contents(path: &Path) -> Vec<String> {
     let db = rusqlite::Connection::open(path).unwrap();
     let text = |sql: &str| -> Vec<String> {
@@ -165,7 +167,7 @@ fn contents(path: &Path) -> Vec<String> {
         "SELECT coalesce(sql,name) FROM sqlite_master UNION ALL SELECT CAST(user_version AS TEXT) FROM pragma_user_version ORDER BY 1",
     );
     for table in text(
-        "SELECT name FROM pragma_table_list WHERE schema='main' AND type='table' AND name NOT LIKE 'sqlite_%' AND name<>'index_identity' ORDER BY 1",
+        "SELECT name FROM pragma_table_list WHERE schema='main' AND type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('index_identity','listed_directories') ORDER BY 1",
     ) {
         let columns = text(&format!("SELECT name FROM pragma_table_info('{table}')"));
         let quoted: Vec<String> = columns.iter().map(|c| format!("quote(\"{c}\")")).collect();

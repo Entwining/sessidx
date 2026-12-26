@@ -19,6 +19,7 @@ mod docs;
 mod finding;
 mod identity;
 mod join_views;
+mod listed;
 mod lookup;
 mod memory;
 mod messages;
