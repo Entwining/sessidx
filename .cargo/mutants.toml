@@ -9,6 +9,8 @@ test_tool = "nextest"
 exclude_re = [
   # SQLite's open flags are distinct bits, so `^` joins them as `|` does.
   'src/clone\.rs:\d+:\d+: replace \| with \^ in connect',
+  # O_NOFOLLOW and O_NONBLOCK share no bits on macOS or Linux.
+  'src/discovery\.rs:\d+:\d+: replace \| with \^ in open_entry$',
   # Defensive 256 KiB source caps: only an input of exactly 256 KiB, or one
   # above it, behaves differently, and no recorded command approaches the cap.
   'src/(code_mode|shell)\.rs:\d+:\d+: replace > with (==|>=) in sites',
@@ -51,9 +53,6 @@ exclude_re = [
   # A text exactly one piece longer than the last piece's start adds an empty
   # piece, which matches nothing.
   'src/query/search\.rs:\d+:\d+: replace < with <= in pieces',
-  # The handle is reused only when the path names its inode, so reopening the
-  # path for every range reads the same file; reuse only saves an open per row.
-  'src/query/ranges\.rs:\d+:\d+: replace match guard cached\.identity == named_id with false in Log',
   # Plain BufReader capacity only changes read syscall batching, never bytes
   # read or error semantics.
   'src/source\.rs:\d+:\d+: replace \* with (\+|/)$',
@@ -64,14 +63,8 @@ exclude_re = [
   'src/query/grep/plan\.rs:\d+:\d+: replace \* with (\+|/)$',
   "src/query/grep/plan\\.rs:\\d+:\\d+: replace (\\+= with \\*=|\\|\\| with &&|> with (==|>=)) in Planner<'a, 'db>::read$",
   'src/query/grep\.rs:\d+:\d+: replace -= with (\+=|/=) in scan_start',
-  'src/query/grep\.rs:\d+:\d+: replace < with <= in scan_rest',
-  'src/query/grep\.rs:\d+:\d+: replace - with (\+|/) in scan_rest',
-  # The rows of a log that starts where the frame ends are read one frame early.
-  "src/query/grep/plan\\.rs:\\d+:\\d+: replace < with <= in Planner<'a, 'db>::frame",
-  # The rows of a log follow one another in its pack, so none starts before the
-  # frame of the row before it. Each row then looks for its frame itself and
-  # joins the same piece. Column 56 is that comparison, not the one of the ends.
-  "src/query/grep/plan\\.rs:\\d+:56: replace <= with > in Planner<'a, 'db>::read_on$",
+  'src/query/grep\.rs:\d+:\d+: replace < with <= in (scan_rest|read_ahead)',
+  'src/query/grep\.rs:\d+:\d+: replace > with >= in scan_rest',
   # A scan that neither reads ahead nor waits, that waits for a job when none is
   # running, or whose plan never gets on hangs, or goes on until its time ends,
   # for which most tests allow a minute; the timeout is the detection.
@@ -81,7 +74,8 @@ exclude_re = [
   'src/query/grep\.rs:\d+:\d+: replace read_ahead -> Result<bool> with Ok\(true\)$',
   "src/query/grep/plan\\.rs:\\d+:\\d+: replace Planner<'a, 'db>::step -> Result<bool> with Ok\\(true\\)$",
   "src/query/grep/plan\\.rs:\\d+:\\d+: replace Planner<'a, 'db>::leave_file with \\(\\)$",
-  "src/query/grep/plan\\.rs:\\d+:\\d+: replace Planner<'a, 'db>::plan_frame -> Result<\\(\\)> with Ok\\(\\(\\)\\)$",
+  "src/query/grep/plan\\.rs:\\d+:\\d+: replace Planner<'a, 'db>::pack -> Result<\\(\\)> with Ok\\(\\(\\)\\)$",
+  "src/query/grep/plan\\.rs:\\d+:\\d+: replace \\+ with \\* in Planner<'a, 'db>::pack$",
   'src/query/grep/pool\.rs:\d+:\d+: replace -= with \+= in Pool<K, J, R>::ended$',
   # `fts_query`'s flags share no bit, so `^` gives the same flags; `&` gives 0,
   # which SQLite registers as UTF-8 and which only stops it from evaluating a
@@ -129,27 +123,34 @@ exclude_re = [
   # A comparison that goes on, writes the places that a record has, or reads the
   # log again, where nothing asks for it: more work, the same rows.
   'src/store/files\.rs:\d+:\d+: replace > with >= in Known::start',
-  # A damaged frame that a comparison met just before its time ran out: the
-  # answer is stale either way, and the next refresh names the pack.
-  'src/store/files\.rs:\d+:\d+: replace match guard indexed\.is_err\(\) with true in Store::index_member',
-  # Only how many frames are compressed at once changes, never above four: the
-  # same pack at another speed.
-  'src/archive/container\.rs:\d+:\d+: replace threads -> usize with 1',
-  'src/archive/container\.rs:\d+:\d+: replace / with (%|\*) in threads',
-  # Which members a thread compares one after another: other groups decode the
-  # same frames more often and find the same differences.
-  'src/archive\.rs:\d+:\d+: replace / with (%|\*) in compare',
-  'src/archive\.rs:\d+:\d+: replace == with != in compare$',
+  # Only how many frames are compressed together changes, never above four.
+  'src/archive\.rs:\d+:\d+: replace / with (%|\*) in write_pack$',
+  # The large buffers of a pack are handed on, and have room to spare, only so
+  # that macOS counts less memory: the same bytes.
+  'src/archive/container\.rs:\d+:\d+: replace Buffers::((take|for_frame) -> Self with Default::default\(\)|give with \(\))$',
+  'src/archive/container\.rs:\d+:\d+: replace <impl Drop for Reader>::drop with \(\)$',
+  'src/archive/container\.rs:\d+:\d+: replace \+ with - in Reader::hold$',
+  'src/archive/container\.rs:\d+:\d+: replace << with >> in (Reader::hold|Buffers::for_frame)$',
+  # A file that fills its frame to the last byte then gets the next one, or a
+  # record that ends with its frame is copied: the same bytes in either.
+  'src/archive/container\.rs:\d+:\d+: replace > with >= in (Writer<W>::make_room|Reader::slice)$',
+  # A cache miss decodes the same manifest again from the open pack.
+  'src/archive/container\.rs:\d+:\d+: replace match guard index \+ 1 == self\.frames\.len\(\) with false in Reader::manifest_hash$',
+  'src/archive/container\.rs:\d+:44: replace \+ with \* in Reader::manifest_hash$',
+  # Copying even a single-frame record returns the same bytes.
+  'src/archive/container\.rs:\d+:\d+: replace match guard range\.end > frame\.end with true in Reader::slice$',
+  # A damaged frame still reports unreadable after an extra manifest check.
+  # Only a damaged or replaced manifest can change that diagnosis.
+  'src/query/ranges\.rs:\d+:\d+: replace match guard e\.kind\(\) == std::io::ErrorKind::UnexpectedEof with true in Files::record$',
+  # More empty blocks behind the two that end a `tar`.
+  'src/archive/container\.rs:\d+:\d+: replace \+ with \* in Writer<W>::finish$',
   # A reader that never reports end of input hangs; the timeout is the detection.
+  'src/archive\.rs:\d+:\d+: replace Taking<.*>::next -> Result<bool> with Ok\(true\)$',
+  'src/archive/container\.rs:\d+:\d+: replace < with <= in Reader::decode$',
+  "src/store/files\\.rs:\\d+:\\d+: replace <impl Read for Rest<'_, '_>>::read -> io::Result<usize> with Ok\\(1\\)$",
   'replace read_record -> io::Result<\(u64, bool\)> with Ok\(\([01], true\)\)',
-  'src/archive/container\.rs:\d+:\d+: replace <impl Read for Hashing<R>>::read -> io::Result<usize> with Ok\(1\)',
-  'src/archive/opaque\.rs:\d+:\d+: replace <impl Read for Emptying<R>>::read -> io::Result<usize> with Ok\(1\)',
-  "src/store/files\\.rs:\\d+:\\d+: replace <impl Read for MemberBytes<'_>>::read -> io::Result<usize> with Ok\\(1\\)",
-  "src/store/files\\.rs:\\d+:\\d+: replace \\+= with \\*= in <impl Read for MemberBytes<'_>>::read",
   # So does a query whose rest never becomes empty.
   'src/query/terms\.rs:\d+:\d+: replace (quoted|word) -> .* with .*"xyzzy"\)+$',
-  # So does a pack written again and again with the session that changed.
-  'src/archive\.rs:\d+:\d+: replace != with == in Writing::seal',
   # Sessidx never spawns a process and opens the lock file close-on-exec, so
   # closing it releases the lock. The unlock matters only in a test process that
   # forks while holding it, a window only an unsafe pre_exec hook can hold open;

@@ -109,7 +109,7 @@ fn changed_views_and_indexes_are_rebuilt_without_reindexing() {
     assert!(!report.stale && report.files_changed == 0, "{report:?}");
 }
 
-const EARLIER: &str = "an earlier Sessidx wrote this index; run `sessidx index`. It takes minutes for a long history; if it is cut off, run it again";
+const EARLIER: &str = "an earlier Sessidx wrote this index; run `sessidx index`. Rebuilding a long history can take minutes. If interrupted, run it again";
 
 /// An index as schema `version` left it: a transcript at `held`, and a
 /// megabyte that a replacement must not keep.
@@ -134,8 +134,8 @@ fn earlier_index(path: &Path, version: i64, held: &Path) {
         .iter()
         .map(|(name, kind)| match (name.as_str(), kind.as_str()) {
             ("path", _) => format!("'{}'", held.display()),
-            ("pack_id", _) => "NULL".into(),
             ("state_json", _) => "hex(zeroblob(524288))".into(),
+            ("pack_id", _) => "NULL".into(),
             (_, "INTEGER") => "0".into(),
             (_, "BLOB") => "x''".into(),
             _ => "''".into(),
@@ -392,7 +392,7 @@ fn a_replacement_beside_a_reader_keeps_its_page_size() {
 }
 
 /// Runs `index` until SQLite refuses the step `at`, and returns its error.
-fn stopped(path: &Path, roots: &[Root], full: bool, at: &'static str) -> String {
+pub(super) fn stopped(path: &Path, roots: &[Root], full: bool, at: &'static str) -> String {
     let mut store = Store::open_for_index(path).unwrap();
     store
         .db
@@ -413,6 +413,78 @@ fn stopped(path: &Path, roots: &[Root], full: bool, at: &'static str) -> String 
         }))
         .unwrap();
     format!("{:#}", store.refresh(roots, full, None).unwrap_err())
+}
+
+/// The upgrade needs the old pack IDs and seal times, but no old member rows.
+pub(super) fn as_v19(store: &Store) {
+    let db = &store.db;
+    db.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         DROP TABLE listed_directories;
+         DROP INDEX files_key;
+         ALTER TABLE files DROP COLUMN key;
+         CREATE TEMP TABLE known AS SELECT id,path,
+           iif(instr(sealed_at,'.'),rtrim(rtrim(sealed_at,'0Z'),'.')||'Z',sealed_at) AS sealed_at FROM packs;
+         DROP TABLE pack_members;
+         DROP TABLE packs;",
+    )
+    .unwrap();
+    db.execute_batch(include_str!("../fixtures/schema-v19.sql"))
+        .unwrap();
+    db.execute_batch(
+        "INSERT INTO packs(id,path,dev,inode,size,stamp,sealed_at) SELECT id,path,0,0,0,'',sealed_at FROM known;
+         DROP TABLE known;
+         PRAGMA foreign_keys=ON;",
+    )
+    .unwrap();
+}
+
+// Rules: schema_replacement, query_snapshot
+#[test]
+fn index_upgrades_live_files_in_one_locked_transaction() {
+    let (_dir, store, roots) = crate::common::three_agents();
+    let data = || {
+        let mut rows = contents(&store.path);
+        // ALTER keeps the comments of the earlier CREATE TABLE.
+        rows.retain(|r| !r.starts_with("CREATE TABLE files "));
+        rows.push(
+            store
+                .db
+                .query_row("SELECT instance FROM index_identity", [], |r| r.get(0))
+                .unwrap(),
+        );
+        rows
+    };
+    let expected = data();
+    as_v19(&store);
+    let before = contents(&store.path);
+    let mut writer = Store::open_for_index(&store.path).unwrap();
+    let held = store.lock(None).unwrap().unwrap();
+    assert!(writer.refresh(&roots, false, None).unwrap().writer_busy);
+    drop(held);
+    assert_eq!(contents(&store.path), before);
+    assert!(stopped(&store.path, &roots, false, "user_version=20").contains("run `sessidx index`"));
+    assert_eq!(contents(&store.path), before);
+    let report = writer.refresh(&roots, false, None).unwrap();
+    assert!(
+        !report.stale && report.records == 0 && report.files_changed == 0,
+        "{report:?}"
+    );
+    assert_eq!(data(), expected);
+}
+
+// Rules: schema_replacement
+#[test]
+fn index_replaces_live_files_on_full_or_with_other_roots() {
+    for full in [false, true] {
+        let (_dir, mut store, roots) = crate::common::three_agents();
+        as_v19(&store);
+        let roots = if full { &roots[..] } else { &roots[..1] };
+        assert_eq!(
+            store.refresh(roots, full, None).unwrap().files_changed,
+            roots.len()
+        );
+    }
 }
 
 #[test]

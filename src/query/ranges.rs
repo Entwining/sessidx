@@ -3,62 +3,77 @@ mod tests;
 
 use crate::{
     adapters::{self, Find},
-    archive::{Reader, Table},
+    archive::{REPLACED, Reader},
     clone::{self, Refused},
     normalize::sha256,
     redaction::redact_value,
-    store::{Look, open_known},
+    sources::Status,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 use serde_json::Value as Json;
 use std::{
     collections::HashMap,
     fs::Metadata,
-    io::{self, Read},
-    ops::Range,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::Instant,
 };
 
-/// The sources of a page that hold many sessions: a private snapshot per
-/// database and the frame table of each pack, each made once, also when that
-/// fails, and the pack that [`Shared::read_packed`] read last.
+/// Cache database failures too, so a page never retries a failed snapshot.
 pub(super) struct Shared {
     index: String,
     deadline: Instant,
     opened: HashMap<String, Result<Connection, String>>,
-    packs: HashMap<i64, (PathBuf, Look)>,
-    known: HashMap<i64, Result<KnownPack, String>>,
-    reader: Option<Opened>,
+    packs: HashMap<i64, IndexedPack>,
+    held: Option<(i64, Files)>,
 }
 
-/// A pack that the index was made from, and where its frames lie. Only a
-/// [`reader`](Self::reader) has its file open, so that the open files of a page
-/// do not grow with the packs. Rule: docs/formats.md `packed_frames`.
-#[derive(Clone)]
-pub(super) struct KnownPack {
-    pub path: PathBuf,
-    look: Look,
-    pub table: Table,
+pub(super) type IndexedPack = (PathBuf, [u8; 32]);
+
+pub(super) struct Files {
+    pack: IndexedPack,
+    reader: Result<Reader, String>,
+    manifest: Option<Result<[u8; 32]>>,
 }
 
-/// A pack with room for one decoded frame, or why it could not be opened.
-pub(super) type Opened = (i64, Result<Reader, String>);
-
-impl KnownPack {
-    fn read(path: &Path, look: &Look) -> Result<Self> {
-        Ok(Self {
-            path: path.to_path_buf(),
-            look: look.clone(),
-            table: Table::read(&open_known(path, look)?)?,
-        })
+impl Files {
+    pub fn open(pack: IndexedPack) -> Self {
+        Self {
+            reader: Reader::open(&pack.0).map_err(|e| e.root_cause().to_string()),
+            pack,
+            manifest: None,
+        }
     }
 
-    pub fn reader(&self) -> Result<Reader, String> {
-        let file = open_known(&self.path, &self.look).map_err(|e| format!("{e:#}"))?;
-        Ok(self.table.reader(file))
+    pub fn decodes(&self) -> usize {
+        self.reader.as_ref().map_or(0, |reader| reader.decodes)
+    }
+
+    /// Rule: docs/formats.md `source_read`.
+    pub fn record(&mut self, start: u64, length: u64, digest: [u8; 8]) -> Result<&[u8]> {
+        let (path, expected) = &self.pack;
+        let damaged = |reason| unreadable_pack(path, Status::Unreadable, reason);
+        let reader = self.reader.as_mut().map_err(|e| damaged(e.clone()))?;
+        let (reader, record) = reader.slice(start..start + length);
+        let short = match record {
+            Ok(record) if sha256(record) == digest => return Ok(record),
+            Ok(_) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Some(e),
+            Err(e) => return Err(damaged(e.to_string())),
+        };
+        let hash = self.manifest.get_or_insert_with(|| reader.manifest_hash());
+        let hash = hash.as_ref().map_err(|e| damaged(e.to_string()))?;
+        if hash != expected {
+            return Err(unreadable_pack(path, Status::Missing, REPLACED.into()));
+        }
+        if let Some(e) = short {
+            return Err(damaged(e.to_string()));
+        }
+        bail!(
+            "cannot read the pack {}: it does not hold the record where the index says; run sessidx index --full",
+            path.display()
+        )
     }
 }
 
@@ -69,6 +84,7 @@ impl KnownPack {
 #[derive(Debug)]
 pub(super) struct Unreadable {
     pub file: PathBuf,
+    pub status: Status,
     pub reason: String,
     /// What the record says, with what to do.
     message: String,
@@ -82,16 +98,30 @@ impl std::fmt::Display for Unreadable {
 
 impl std::error::Error for Unreadable {}
 
+pub(super) fn unreadable_pack(path: &Path, status: Status, reason: String) -> anyhow::Error {
+    let message = format!(
+        "cannot read the pack {}: {reason}; put it back, or put a sound copy in its place, and run this again",
+        path.display()
+    );
+    let file = path.to_owned();
+    anyhow::Error::from(Unreadable {
+        file,
+        status,
+        reason,
+        message,
+    })
+}
+
 /// Where a log lies in a pack: the pack, and its offset in it once decoded.
 pub(super) type Packed = (i64, u64);
 
 impl Shared {
     pub fn new(index: &Connection, deadline: Instant) -> Result<Self> {
         let packs = index
-            .prepare_cached("SELECT id,path,dev,inode,size,stamp FROM packs")?
+            .prepare_cached("SELECT id,path,manifest_hash FROM packs")?
             .query_map([], |r| {
-                let path = PathBuf::from(r.get::<_, String>(1)?);
-                Ok((r.get(0)?, (path, Look::read(r, 2)?)))
+                let path = r.get::<_, String>(1)?.into();
+                Ok((r.get(0)?, (path, r.get(2)?)))
             })?
             .collect::<rusqlite::Result<_>>()?;
         Ok(Self {
@@ -99,25 +129,14 @@ impl Shared {
             deadline,
             opened: HashMap::new(),
             packs,
-            known: HashMap::new(),
-            reader: None,
+            held: None,
         })
     }
 
-    pub fn known(&mut self, pack: i64) -> Result<&KnownPack> {
-        let (path, look) = self.packs.get(&pack).context("unknown pack")?;
-        let known = self
-            .known
-            .entry(pack)
-            .or_insert_with(|| KnownPack::read(path, look).map_err(|e| format!("{e:#}")));
-        match known {
-            Ok(known) => Ok(known),
-            Err(reason) => Err(unreadable_pack(path, reason.clone())),
-        }
+    pub fn pack(&self, pack: i64) -> Result<&IndexedPack> {
+        self.packs.get(&pack).context("unknown pack")
     }
 
-    /// Reads and verifies one record of a log in a pack. Rule: docs/formats.md
-    /// `packed_log`.
     pub fn read_packed(
         &mut self,
         (pack, start): Packed,
@@ -125,21 +144,13 @@ impl Shared {
         length: u64,
         digest: [u8; 8],
     ) -> Result<Vec<u8>> {
-        // One of another pack is dropped first, so that two frames are never held.
-        let held = self.reader.take().filter(|(id, _)| *id == pack);
-        let known = self.known(pack)?;
-        let path = known.path.clone();
-        let held = held.unwrap_or_else(|| (pack, known.reader()));
-        let reader = match self.reader.insert(held) {
-            (_, Ok(reader)) => reader,
-            (_, Err(reason)) => return Err(unreadable_pack(&path, reason.clone())),
-        };
-        let mut bytes = Vec::new();
-        (reader.range(start + offset, length))
-            .read_to_end(&mut bytes)
-            .map_err(|e| damaged_pack(&path, &e))?;
-        intact(&path, &bytes, digest)?;
-        Ok(bytes)
+        if self.held.as_ref().is_none_or(|(id, _)| *id != pack) {
+            // Release the frame buffer before opening the next pack.
+            self.held = None;
+            self.held = Some((pack, Files::open(self.pack(pack)?.clone())));
+        }
+        let (_, files) = self.held.as_mut().context("just read")?;
+        Ok(files.record(start + offset, length, digest)?.to_vec())
     }
 
     pub fn read(
@@ -191,6 +202,7 @@ impl Shared {
                 let reason = format!("{e:#}");
                 Err(Unreadable {
                     file: file.into(),
+                    status: Status::Unreadable,
                     message: format!(
                         "unreadable database {file}: {reason}. Make it readable and run sessidx index"
                     ),
@@ -203,53 +215,24 @@ impl Shared {
     }
 }
 
-pub(super) fn unreadable_pack(path: &Path, reason: String) -> anyhow::Error {
-    let name = path.display();
-    Unreadable {
-        file: path.to_owned(),
-        message: format!(
-            "cannot read the pack {name}: {reason}; put it back, or put a sound copy in its place, and run this again"
-        ),
-        reason,
-    }
-    .into()
-}
-
-fn damaged_pack(path: &Path, error: &io::Error) -> anyhow::Error {
-    unreadable_pack(path, format!("it is damaged where a record lies ({error})"))
-}
-
-/// What the frame that `pack` holds has of the record that lies in `range`.
-/// Rule: docs/formats.md `source_read`.
-pub(super) fn held<'a>(
-    path: &Path,
-    pack: &'a Result<Reader, String>,
-    range: Range<u64>,
-) -> Result<&'a [u8]> {
-    match pack {
-        Ok(pack) => pack.held(range).map_err(|e| damaged_pack(path, &e)),
-        Err(reason) => Err(unreadable_pack(path, reason.clone())),
-    }
-}
-
-/// Checks a whole record of a pack against its digest. The frames it lies in
-/// were decoded to the checksums at their ends, so what differs is the index.
-/// Rule: docs/formats.md `source_read`.
-pub(super) fn intact(path: &Path, bytes: &[u8], digest: [u8; 8]) -> Result<()> {
-    verify(bytes, digest).map_err(|_| {
-        anyhow::anyhow!(
-            "cannot read the pack {}: it does not hold the record where the index says; run sessidx index --full",
-            path.display()
-        )
-    })
-}
-
 /// The last opened file, as its path named it at the last [`Log::check`].
 pub(super) struct CachedSource {
+    path: String,
+    disk: PathBuf,
     identity: (u64, u64),
     stamp: Stamp,
     length: u64,
     ranges: crate::source::Ranges,
+}
+
+impl CachedSource {
+    fn metadata(&self, roots: &[crate::discovery::Root]) -> std::io::Result<Metadata> {
+        let meta = self.disk.symlink_metadata()?;
+        if meta.is_symlink() && roots.iter().any(|root| root.path == self.disk) {
+            return self.disk.metadata();
+        }
+        Ok(meta)
+    }
 }
 
 type Stamp = (i64, i64, i64, i64);
@@ -278,6 +261,7 @@ pub(super) enum Checks {
 /// place is never answered from an old descriptor or from buffered bytes. Rule:
 /// docs/formats.md `grep_source_check`.
 pub(super) struct Log<'a> {
+    pub roots: &'a [crate::discovery::Root],
     pub path: &'a str,
     pub expected: (u64, u64),
     pub source: &'a mut Option<CachedSource>,
@@ -288,38 +272,35 @@ impl Log<'_> {
     /// is open.
     pub fn check(&mut self) -> Result<()> {
         let path = Path::new(self.path);
-        let named =
-            crate::source::metadata(path).context("source unreadable; run sessidx index")?;
-        let named_id = (named.dev(), named.ino());
+        if let Some(cached) = self.source
+            && (cached.path.as_str(), cached.identity) == (self.path, self.expected)
+            && let Ok(named) = cached.metadata(self.roots)
+            && (named.dev(), named.ino()) == self.expected
+        {
+            cached.length = named.len();
+            let stamp = meta_stamp(&named);
+            if cached.stamp != stamp {
+                cached.ranges.invalidate_plain_buf();
+                cached.stamp = stamp;
+            }
+            return Ok(());
+        }
+        let (opened, disk) = crate::discovery::open_log(path, self.roots)
+            .and_then(|source| source.ok_or(std::io::ErrorKind::NotFound.into()))
+            .context("source unreadable; run sessidx index")?;
+        let identity = (opened.meta.dev(), opened.meta.ino());
         anyhow::ensure!(
-            named_id == self.expected,
+            identity == self.expected,
             "source replaced; run sessidx index"
         );
-        let cached = match self.source {
-            Some(cached) if cached.identity == named_id => cached,
-            _ => {
-                let opened = crate::source::open(path)
-                    .context("source unreadable; run sessidx index")?
-                    .context("source removed; run sessidx index")?;
-                let identity = (opened.meta.dev(), opened.meta.ino());
-                anyhow::ensure!(
-                    identity == self.expected,
-                    "source replaced; run sessidx index"
-                );
-                self.source.insert(CachedSource {
-                    identity,
-                    stamp: meta_stamp(&opened.meta),
-                    length: 0,
-                    ranges: opened.ranges(),
-                })
-            }
-        };
-        cached.length = named.len();
-        let stamp = meta_stamp(&named);
-        if cached.stamp != stamp {
-            cached.ranges.invalidate_plain_buf();
-            cached.stamp = stamp;
-        }
+        *self.source = Some(CachedSource {
+            path: self.path.to_owned(),
+            disk,
+            identity,
+            stamp: meta_stamp(&opened.meta),
+            length: opened.meta.len(),
+            ranges: opened.ranges(),
+        });
         Ok(())
     }
 
@@ -338,8 +319,8 @@ impl Log<'_> {
 
     /// Whether the path names the file as it was at the last check.
     fn unchanged(&self) -> bool {
-        crate::source::metadata(Path::new(self.path)).is_ok_and(|now| {
-            self.source.as_ref().is_some_and(|then| {
+        self.source.as_ref().is_some_and(|then| {
+            then.metadata(self.roots).is_ok_and(|now| {
                 (then.identity, then.stamp, then.length)
                     == ((now.dev(), now.ino()), meta_stamp(&now), now.len())
             })

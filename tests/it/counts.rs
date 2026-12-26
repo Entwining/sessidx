@@ -89,6 +89,7 @@ fn counts_select_by_program_and_shared_filters_and_sql_is_read_only() {
     ] {
         for session in &sessions {
             let mut filters = Filters {
+                roots: Default::default(),
                 agent: vec![&CLAUDE, &PI],
                 role: Some(role),
                 session_kind: Some(SessionKind::Unknown),

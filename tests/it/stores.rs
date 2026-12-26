@@ -100,13 +100,14 @@ fn read_store(adapter: &'static Adapter, made: &Path) {
             .unwrap();
         db.execute("UPDATE event_sequence SET seq=seq+1", [])
             .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(25));
         added
     } else {
         (logs.iter())
             .map(|(_, whole)| whole.lines().count() - whole.lines().count() / 2)
             .sum()
     };
+    // Let both directory listings and database stamps settle before measuring writes.
+    std::thread::sleep(std::time::Duration::from_millis(25));
     let appended = store.refresh(&roots, false, None).unwrap();
     assert_eq!(appended.records, new_lines, "{name}");
     // The first half's rows stay as they were, under the same IDs.

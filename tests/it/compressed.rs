@@ -109,6 +109,85 @@ fn a_compressed_rollout_is_indexed_shown_and_grepped_under_its_plain_path() {
     assert_eq!(store.refresh(&roots, false, None).unwrap().files_changed, 0);
 }
 
+// Rules: source_links
+#[test]
+fn only_a_file_root_may_follow_a_link_beside_a_compressed_log() {
+    use crate::common::{serial, sessidx, stream};
+    use std::os::unix::fs::symlink;
+    let serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, roots, plain) = codex(dir.path());
+    let outside = dir.path().join("outside");
+    fs::write(&outside, FIXTURE.replace("codex-fixture", "other")).unwrap();
+    symlink(outside, &plain).unwrap();
+    fs::write(zst(&plain), compress(FIXTURE.as_bytes())).unwrap();
+
+    // Leave the same rows as an earlier release that followed the link.
+    let direct = [Root {
+        source: roots[0].source,
+        path: plain.clone(),
+    }];
+    for args in [["show", "other:1"], ["grep", "other"]] {
+        let out = sessidx(&serial, &store.path, &direct, &args)
+            .output()
+            .unwrap();
+        assert_eq!(stream(&out, 0).last().unwrap()["complete"], true);
+    }
+    assert!(
+        crate::common::records(&store.db, "other", 0)
+            .unwrap()
+            .1
+            .unavailable_ranges
+            > 0
+    );
+    assert_eq!(store.refresh(&roots, false, None).unwrap().files_changed, 1);
+    assert!(!shown(&store, "codex-fixture").is_empty());
+    assert!(!grepped(&mut store, "太长").is_empty());
+    assert_eq!(store.refresh(&roots, false, None).unwrap().files_changed, 0);
+
+    let compressed = dir.path().join("linked.jsonl.zst");
+    symlink(zst(&plain), &compressed).unwrap();
+    fs::write(compressed.with_extension(""), "wrong\n").unwrap();
+    let both = [
+        Root {
+            source: roots[0].source,
+            path: compressed,
+        },
+        direct[0].clone(),
+    ];
+    let out = sessidx(
+        &serial,
+        &dir.path().join("direct.db"),
+        &both,
+        &["show", "codex-fixture:1", "other:1"],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(stream(&out, 0).last().unwrap()["complete"], true);
+}
+
+// Rules: source_links
+#[test]
+fn a_fifo_beside_a_compressed_log_needs_no_writer() {
+    use crate::common::{serial, shell};
+    let serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, roots, plain) = codex(dir.path());
+    fs::write(zst(&plain), compress(FIXTURE.as_bytes())).unwrap();
+    assert!(
+        shell(&serial, r#"mkfifo "$1""#)
+            .arg("sh")
+            .arg(&plain)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let report = store.refresh(&roots, false, None).unwrap();
+    assert!(report.stale);
+    assert!(report.problems[0].2.contains("not a regular file"));
+    assert!(files(&store).is_empty());
+}
+
 // Rules: codex_rollout_form_change
 #[test]
 fn compression_and_materialization_keep_one_file_that_equals_a_clean_rebuild() {

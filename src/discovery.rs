@@ -1,12 +1,19 @@
-use crate::adapters::{ADAPTERS, Adapter, Find, Listing};
-use crate::{clone::rested, source::plain_path, store::Look};
+use crate::adapters::{ADAPTERS, Adapter, CLAUDE, COPILOT, Find, Listing};
+use crate::{
+    clone::rested,
+    source::{self, plain_path},
+    store::Look,
+};
 use anyhow::Result;
 use std::{
     borrow::Cow,
     collections::HashMap,
     ffi::OsStr,
     fs, io,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
     time::SystemTime,
@@ -69,6 +76,55 @@ impl RootKind {
 pub struct Root {
     pub source: RootKind,
     pub path: PathBuf,
+}
+
+/// A listed log may open under its other name. Apply the walk's policy
+/// to each candidate at open, including one that replaced a listed file.
+/// Rule: docs/formats.md `source_links`.
+pub(crate) fn open_log(
+    plain: &Path,
+    roots: &[Root],
+) -> io::Result<Option<(source::Source, PathBuf)>> {
+    let direct = roots.iter().find(|root| {
+        root.path.as_os_str() == plain.as_os_str()
+            || root.path.extension() == Some(OsStr::new("zst"))
+                && plain_path(&root.path).as_deref() == Some(plain)
+    });
+    let mut disk = PathBuf::new();
+    let source = source::open_with(plain, |path| {
+        let file = match direct {
+            Some(root) if root.path == path => fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)?,
+            Some(_) => return Err(io::ErrorKind::NotFound.into()),
+            None => match open_entry(path) {
+                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                other => other?,
+            },
+        };
+        disk = path.to_owned();
+        Ok(file)
+    })?;
+    source
+        .map(|source| regular(source).map(|source| (source, disk)))
+        .transpose()
+}
+
+pub(crate) fn open_entry(path: &Path) -> io::Result<fs::File> {
+    fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+pub(crate) fn regular(source: source::Source) -> io::Result<source::Source> {
+    if !source.meta.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    Ok(source)
 }
 
 /// The shell log is where the XDG Base Directory specification puts state
@@ -155,7 +211,7 @@ pub fn presence(roots: &[Root]) -> Vec<Presence> {
 const WALK_WORKERS: usize = 8;
 
 /// A directory to be walked, with the order of its root.
-type Place = (usize, &'static Adapter, PathBuf);
+type Place = (usize, PathBuf);
 
 #[derive(Default)]
 struct Walked {
@@ -197,11 +253,12 @@ pub fn files(roots: &[Root], known: &Directories) -> Result<Discovered> {
         }
         match fs::metadata(&root.path) {
             Ok(meta) if meta.is_file() => {
-                push_if_session(root_order, agent, &root.path, Some(meta), &mut found.files);
+                push_if_session(root_order, root, &root.path, Some(meta), &mut found.files);
             }
             // It can be a link to a directory. One below it is not followed.
             _ => found.directory(
-                &(root_order, agent, root.path.clone()),
+                &(root_order, root.path.clone()),
+                roots,
                 |path| fs::metadata(path),
                 known,
             ),
@@ -216,7 +273,7 @@ pub fn files(roots: &[Root], known: &Directories) -> Result<Discovered> {
         let walk = || {
             let mut walked = Walked::default();
             while let Some(place) = pending.get(next.fetch_add(1, Ordering::Relaxed)) {
-                walked.directory(place, |path| fs::symlink_metadata(path), known);
+                walked.directory(place, roots, |path| fs::symlink_metadata(path), known);
             }
             walked
         };
@@ -302,7 +359,8 @@ fn agent_list(
 impl Walked {
     fn directory(
         &mut self,
-        (root_order, agent, path): &Place,
+        (root_order, path): &Place,
+        roots: &[Root],
         look: impl Fn(&Path) -> io::Result<fs::Metadata>,
         known: &Directories,
     ) {
@@ -316,14 +374,14 @@ impl Walked {
                 return self.failed.push((*root_order, error));
             }
         };
+        let root = &roots[*root_order];
         for log in names(&directory.logs) {
             let log = path.join(log);
             let meta = fs::symlink_metadata(&log).ok();
-            push_if_session(*root_order, agent, &log, meta, &mut self.files);
+            push_if_session(*root_order, root, &log, meta, &mut self.files);
         }
         let below = names(&directory.directories).map(|name| path.join(name));
-        self.below
-            .extend(below.map(|path| (*root_order, *agent, path)));
+        self.below.extend(below.map(|path| (*root_order, path)));
         if keep {
             self.listed.push((path.clone(), directory.into_owned()));
         }
@@ -372,16 +430,48 @@ fn read<'k>(
     Ok((Cow::Owned(directory), keep))
 }
 
+/// Whether a directory is a session's, not `memory` or a copy of it.
+pub(crate) fn is_uuid(name: &[u8]) -> bool {
+    name.len() == 36
+        && name.iter().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// The plain log path for a live file or archive member. `below` is its
+/// location relative to the session root, empty for a single-file root.
+/// Rules: docs/formats.md `archive_side_files`, `claude_workflow_journal`, `copilot_session_log`.
+pub(crate) fn transcript(agent: &Adapter, disk: &Path, below: &Path) -> Option<PathBuf> {
+    let Find::Walk { not_session } = agent.find else {
+        return None;
+    };
+    let plain = plain_path(disk)?;
+    let mut parts = below.iter();
+    if *agent == COPILOT {
+        return (!not_session(disk) && parts.nth(2).is_none()).then_some(plain);
+    }
+    if *agent == CLAUDE
+        && parts
+            .nth(1)
+            .is_some_and(|name| is_uuid(name.as_encoded_bytes()))
+        && parts.next().is_none_or(|dir| dir != "subagents")
+    {
+        return None;
+    }
+    (!not_session(&plain)).then_some(plain)
+}
+
 fn push_if_session(
     root_order: usize,
-    agent: &'static Adapter,
+    root: &Root,
     disk_path: &Path,
     meta: Option<fs::Metadata>,
     files: &mut Vec<DiscoveredFile>,
 ) {
-    if let Find::Walk { not_session } = agent.find
-        && !not_session(disk_path)
-        && let Some(plain) = plain_path(disk_path)
+    if let RootKind::Agent(agent) = root.source
+        && let Ok(below) = disk_path.strip_prefix(&root.path)
+        && let Some(plain) = transcript(agent, disk_path, below)
     {
         let plain_on_disk = plain == disk_path;
         files.push(DiscoveredFile {

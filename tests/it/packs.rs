@@ -12,7 +12,7 @@ use sessidx::{
 };
 use std::{
     fs::{self, File},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -132,7 +132,7 @@ impl Home {
     }
 
     fn pack(&self) -> PathBuf {
-        let (pack, _) = archive::pack(&self.archive(), &self.roots, true).unwrap();
+        let (pack, _) = archive::pack(&self.archive(), &self.roots, true, archive::FRAME).unwrap();
         pack.unwrap().pack
     }
 
@@ -296,6 +296,39 @@ fn a_log_is_read_from_its_pack_once_its_file_is_gone() {
     assert_eq!(grep(&mut store, words), found);
 }
 
+// Rules: packed_log, agent_identity
+#[test]
+fn changing_the_agent_of_a_root_does_not_let_an_older_pack_win() {
+    let log = ".claude/projects/work/rollout-a.jsonl";
+    for (first, second) in [(&CLAUDE, &CODEX), (&CODEX, &CLAUDE)] {
+        let mut home = Home::new();
+        home.roots[0].source = RootKind::Agent(first);
+        home.write(log, rollout());
+        home.pack();
+
+        home.roots[0].source = RootKind::Agent(second);
+        let mut store = home.store("index.db", true);
+        let mut check = |source: &str, packed: bool| {
+            home.settle(&mut store);
+            let row: (String, bool) = store
+                .db
+                .query_row("SELECT source,pack_id IS NOT NULL FROM files", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!((row.0.as_str(), row.1), (source, packed));
+        };
+        check(second.name, false);
+        home.delete();
+        check(first.name, true);
+        home.write(log, rollout());
+        home.pack();
+        home.delete();
+        check(second.name, true);
+        home.assert_fresh(&store);
+    }
+}
+
 // Rules: packed_log
 #[test]
 fn a_log_that_is_back_shorter_than_its_packed_copy_keeps_no_more_rows() {
@@ -363,6 +396,35 @@ fn places_change_only_together_with_the_source_of_the_log() {
     home.assert_fresh(&store);
 }
 
+// Rules: archive_side_files, claude_workflow_journal, copilot_session_log
+#[test]
+fn side_files_are_never_logs_even_when_an_earlier_pack_says_they_are() {
+    let home = Home::new();
+    let tree = format!(".claude/projects/-work/{SESSION}");
+    home.write(CLAUDE_LOG, lines(&[claude("one", "")]));
+    home.write(&format!("{tree}/tool-results/b.jsonl"), "{}\n");
+    home.write(".copilot/session-state/g1/files/events.jsonl", "{}\n");
+    let old = home.pack();
+    edit_manifest(&old, &[(r#""transcript":false"#, r#""transcript":true "#)]);
+    home.write(
+        &format!("{tree}/subagents/workflows/run/journal.jsonl.zst"),
+        zstd::encode_all(&b"{}\n"[..], 3).unwrap(),
+    );
+    let mut store = home.store("index.db", true);
+    home.settle(&mut store);
+    assert_eq!(logs(&home, &store), [(CLAUDE_LOG.to_owned(), false)]);
+
+    let newer = home.pack();
+    home.delete();
+    let aside = home.path("aside");
+    fs::rename(&newer, &aside).unwrap();
+    home.settle(&mut store);
+    assert_eq!(logs(&home, &store), [(CLAUDE_LOG.to_owned(), true)]);
+    fs::rename(aside, newer).unwrap();
+    home.assert_fresh(&store);
+}
+
+// Rules: pack_trouble
 #[test]
 fn the_agents_file_wins_over_every_pack_and_the_last_pack_over_the_others() {
     let home = Home::new();
@@ -418,6 +480,17 @@ fn the_agents_file_wins_over_every_pack_and_the_last_pack_over_the_others() {
     home.assert_fresh(&store);
     assert_eq!(listed().len(), packs.len());
 
+    // The upgrade kept the rows but has not read either manifest yet.
+    let ids = event_ids(&store, CLAUDE_LOG);
+    crate::schema::as_v19(&store);
+    crate::schema::stopped(&store.path, &home.roots, false, "journal_mode=WAL");
+    fs::rename(&second, &aside).unwrap();
+    assert!(home.refresh(&mut store).stale);
+    assert_eq!(event_ids(&store, CLAUDE_LOG), ids);
+    fs::rename(&aside, &second).unwrap();
+    home.settle(&mut store);
+    home.assert_fresh(&store);
+
     // The file is back, as it was, and then goes on.
     home.write(CLAUDE_LOG, log(&["one", "two"]));
     home.settle(&mut store);
@@ -428,10 +501,10 @@ fn the_agents_file_wins_over_every_pack_and_the_last_pack_over_the_others() {
     home.assert_fresh(&store);
 }
 
-// Rules: packed_moved
+// Rules: packed_moved, agent_identity, refresh_budget
 #[test]
 fn a_rollout_that_moved_after_it_was_packed_is_one_transcript() {
-    let home = Home::new();
+    let mut home = Home::new();
     let live = format!(".codex/sessions/2026/09/01/{ROLLOUT}");
     let archived = format!(".codex/archived_sessions/{ROLLOUT}");
     // The same name says nothing about two sessions of another agent.
@@ -461,11 +534,22 @@ fn a_rollout_that_moved_after_it_was_packed_is_one_transcript() {
     home.settle(&mut store);
     assert_eq!(logs(&home, &store), with((&archived, false)));
     home.assert_fresh(&store);
+    // Only a Codex root at the new path supersedes the packed rollout.
+    for agent in [&CLAUDE, &CODEX] {
+        home.roots[2].source = RootKind::Agent(agent);
+        home.settle(&mut store);
+        home.assert_fresh(&store);
+    }
     // Deleted there before that place was packed.
     let mut deleted = home.store("deleted.db", true);
     home.settle(&mut deleted);
     let aside = home.path("aside");
     fs::rename(home.path(&archived), &aside).unwrap();
+    let spent = deleted
+        .refresh(&home.roots, false, Some(Duration::ZERO))
+        .unwrap();
+    assert!(spent.stale && spent.continuation.is_some());
+    assert_eq!(logs(&home, &deleted), with((&archived, false)));
     home.settle(&mut deleted);
     assert_eq!(logs(&home, &deleted), with((&live, true)));
     home.assert_fresh(&deleted);
@@ -489,6 +573,24 @@ fn a_rollout_that_moved_after_it_was_packed_is_one_transcript() {
     // One query reads from both packs.
     let (refs, unavailable) = grep(&mut store, "\"text\":\"(one|codexword)\"");
     assert_eq!((refs.len(), unavailable), (2, 0));
+}
+
+/// The archived path sorts first. The live copy must take over the call count.
+// Rules: packed_moved
+#[test]
+fn a_rollout_that_is_back_from_the_archived_ones_counts_as_its_packed_copy_did() {
+    let home = Home::new();
+    let archived = format!(".codex/archived_sessions/{ROLLOUT}");
+    let call = json!({"type":"response_item","timestamp":"2026-09-01T00:00:03Z","payload":{"type":"function_call","call_id":"c","name":"shell","arguments":"{}"}});
+    home.write(&archived, rollout() + &lines(&[call]));
+    home.pack();
+    let aside = home.path("aside");
+    fs::rename(home.path(&archived), &aside).unwrap();
+    let mut store = home.store("index.db", true);
+    home.settle(&mut store);
+    fs::rename(&aside, home.path(&format!(".codex/sessions/{ROLLOUT}"))).unwrap();
+    home.settle(&mut store);
+    home.assert_fresh(&store);
 }
 
 /// A walk that lists a log at another place, or cannot list that place, says
@@ -549,15 +651,76 @@ fn a_rollout_has_moved_only_when_it_is_read_at_the_other_place() {
     home.assert_fresh(&store);
 }
 
+// Rules: source_read, pack_replaced
+#[test]
+fn a_different_pack_at_the_indexed_path_calls_for_the_original() {
+    let home = Home::new();
+    let long = claude(&"x".repeat(8_000), "");
+    home.write(CLAUDE_LOG, lines(&[claude("one", ""), long]));
+    let path = home.pack();
+    home.delete();
+    let mut store = home.store("index.db", true);
+    home.settle(&mut store);
+    home.write(CLAUDE_LOG, lines(&[claude("two", "")]));
+    fs::rename(home.pack(), path).unwrap();
+    home.delete();
+
+    // The first record differs. The second runs past the replacement's end.
+    for n in [1, 2] {
+        let error = records(&store.db, &format!("{SESSION}:{n}"), 0).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("another pack has its name"), "{message}");
+        assert!(
+            message.contains("put it back") && !message.contains("--full"),
+            "{message}"
+        );
+    }
+    let guard = serial();
+    let db = home.path("index.db");
+    let out = sessidx(&guard, &db, &home.roots, &["grep", "two"])
+        .output()
+        .unwrap();
+    let end = stream(&out, 1).pop().unwrap();
+    assert_eq!(end["complete"], false);
+    assert_eq!(end["stale"], true);
+    assert_eq!(end["refresh"]["sources"][0]["status"], "missing");
+}
+
+// Rules: pack_trouble
+#[test]
+fn a_link_to_a_pack_can_be_read_but_a_fifo_needs_no_writer() {
+    let guard = serial();
+    let home = Home::new();
+    home.write(CLAUDE_LOG, lines(&[claude("one", "")]));
+    let pack = home.pack();
+    home.delete();
+    let target = home.path("target");
+    fs::rename(&pack, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &pack).unwrap();
+    let mut store = home.store("index.db", true);
+    home.settle(&mut store);
+    assert_eq!(grep(&mut store, "one").0.len(), 1);
+
+    fs::remove_file(&target).unwrap();
+    assert!(
+        crate::common::shell(&guard, r#"mkfifo "$1""#)
+            .arg("sh")
+            .arg(&target)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (_, coverage) = scan(&mut store, "one");
+    let reason = coverage.unavailable_reason.unwrap();
+    assert!(reason.contains("not a regular file"), "{reason}");
+}
+
 // Rules: pack_trouble
 #[test]
 fn a_pack_that_is_gone_or_damaged_leaves_answers_incomplete_and_is_named() {
     let home = Home::packed();
     let mut store = home.store("index.db", true);
     home.settle(&mut store);
-    home.delete();
-    home.settle(&mut store);
-    let rows = snapshot(&store);
     let pack = fs::read_dir(home.archive()).unwrap().next().unwrap();
     let pack = pack.unwrap().path();
     let trouble = |report: &Refresh| {
@@ -569,9 +732,17 @@ fn a_pack_that_is_gone_or_damaged_leaves_answers_incomplete_and_is_named() {
         (json!(trouble.status), trouble.reason.clone())
     };
     let name = pack.to_str().unwrap();
+    let aside = home.path("aside");
+    home.delete();
+    fs::rename(&pack, &aside).unwrap();
+    let (status, reason) = trouble(&home.refresh(&mut store));
+    assert_eq!(status, "missing");
+    assert!(!reason.contains("2 packs"), "{reason}");
+    fs::rename(&aside, &pack).unwrap();
+    home.settle(&mut store);
+    let rows = snapshot(&store);
 
     // Gone alone, and then with its directory.
-    let aside = home.path("aside");
     fs::rename(&pack, &aside).unwrap();
     let (status, reason) = trouble(&home.refresh(&mut store));
     assert_eq!(status, "missing");
@@ -601,9 +772,6 @@ fn a_pack_that_is_gone_or_damaged_leaves_answers_incomplete_and_is_named() {
     assert_eq!(status, "unreadable");
     assert!(reason.contains(name) && reason.contains("archive verify"));
     assert_eq!(logs(&home, &other), [(CLAUDE_LOG.to_owned(), false)]);
-    // The same of one that was read before.
-    assert_eq!(trouble(&home.refresh(&mut store)).0, "unreadable");
-    assert_eq!(snapshot(&store), rows);
     fs::remove_file(&pack).unwrap();
     let empty = home.path("empty");
     fs::rename(home.archive(), &empty).unwrap();
@@ -713,8 +881,7 @@ fn a_rebuild_that_is_cut_off_still_knows_its_archive() {
     home.settle(&mut store);
     assert_eq!(snapshot(&store), rows);
 
-    let pack = fs::read_dir(home.archive()).unwrap().next().unwrap();
-    fs::write(pack.unwrap().path(), "no pack").unwrap();
+    fs::write(home.archive().join("0000.tar.zst"), "no pack").unwrap();
     let reason = home.refresh(&mut store).sources.remove(0).reason;
     let verify = format!("archive verify --archive {}", home.archive().display());
     assert!(reason.contains(&verify), "{reason}");
@@ -748,97 +915,77 @@ fn a_later_pack_does_not_stand_for_one_that_is_gone() {
     home.assert_fresh(&store);
 }
 
-/// Two archives can each have a pack of one name, and a person can rename one.
-// Rules: pack_replaced
+// Rules: packed_log
 #[test]
-fn another_pack_under_a_known_name_is_not_taken_for_that_one() {
-    let home = Home::new();
-    let late = ".claude/projects/-work/late.jsonl";
-    let (pack, elsewhere) = (home.archive().join("a.tar.zst"), home.path("elsewhere"));
-    let other = elsewhere.join("a.tar.zst");
-    home.write(CLAUDE_LOG, lines(&[claude("one", "")]));
-    fs::rename(home.pack(), &pack).unwrap();
-    home.delete();
-    home.write(late, lines(&[claude("late", "")]));
-    let (packed, _) = archive::pack(&elsewhere, &home.roots, true).unwrap();
-    fs::rename(packed.unwrap().pack, &other).unwrap();
-    home.delete();
-    let mut store = home.store("index.db", true);
-    home.settle(&mut store);
-    let rows = snapshot(&store);
-    let refused = |store: &mut Store| {
-        // Also once nothing has changed since.
-        for _ in 0..2 {
-            let report = home.refresh(store);
-            assert!(report.stale && report.incomplete());
-            assert_eq!(report.sources.len(), 1, "{report:?}");
-            let trouble = &report.sources[0];
-            assert_eq!(json!(trouble.status), "missing");
-            assert!(
-                trouble.reason.contains("another pack has its name"),
-                "{trouble:?}"
-            );
-            assert_eq!(snapshot(store), rows);
-        }
-    };
-    let archive = |path: &Path, given| {
-        let path = path.to_owned();
-        Some(ArchiveDir { path, given })
-    };
-
-    store.archive = archive(&elsewhere, true);
-    refused(&mut store);
-    store.archive = archive(&home.archive(), false);
-    assert_eq!(home.settle(&mut store).files_changed, 0);
-
-    // In its place, while its logs are to be read by another parser.
-    let aside = home.path("aside");
-    fs::rename(&pack, &aside).unwrap();
-    fs::rename(&other, &pack).unwrap();
-    let wrong = "UPDATE files SET parser=1; UPDATE packs SET settled=1;";
-    store.db.execute_batch(wrong).unwrap();
-    refused(&mut store);
-    let error = store.refresh(&home.roots, true, None).unwrap_err();
-    assert!(error.to_string().contains("another pack has its name"));
-    assert_eq!(snapshot(&store), rows);
-
-    // As the answer says.
-    let renamed = home.archive().join("b.tar.zst");
-    fs::rename(&pack, &renamed).unwrap();
-    fs::rename(&aside, &pack).unwrap();
-    home.settle(&mut store);
-    let both = [(CLAUDE_LOG.to_owned(), true), (late.to_owned(), true)];
-    assert_eq!(logs(&home, &store), both);
-    home.assert_fresh(&store);
-    // Or without the one that is gone.
-    fs::rename(&renamed, &pack).unwrap();
-    store.archive = archive(&home.archive(), true);
-    assert!(!store.refresh(&home.roots, true, None).unwrap().stale);
-    assert_eq!(logs(&home, &store), both[1..]);
+fn the_last_pack_wins_even_within_one_second() {
+    for earlier in [".00000Z", ".70790Z"] {
+        let home = Home::new();
+        fs::create_dir(home.archive()).unwrap();
+        let last = home.archive().join("a.tar.zst");
+        let first = home.archive().join("b.tar.zst");
+        fs::write(&last, include_bytes!("../fixtures/pack-0.0.29.tar.zst")).unwrap();
+        fs::copy(&last, &first).unwrap();
+        edit_manifest(&first, &[(".70796Z", earlier)]);
+        let mut store = home.store("index.db", true);
+        home.settle(&mut store);
+        let sql = "SELECT count(*) FROM files WHERE pack_id=(SELECT id FROM packs WHERE path=?)";
+        let files: i64 = (store.db)
+            .query_row(sql, [last.to_string_lossy()], |r| r.get(0))
+            .unwrap();
+        assert_eq!(files, 2, "{earlier}");
+    }
 }
 
-// Rules: root_absolute
+/// Keep the original filename and seal time to exercise the v19 catalog.
+// Rules: archive_earlier, pack_replaced, schema_replacement, pack_trouble
 #[test]
-fn a_pack_with_relative_roots_is_refused_with_the_way_out() {
+fn a_pack_of_an_earlier_release_is_known_read_restored_and_added_to() {
     let home = Home::new();
-    home.write(CLAUDE_LOG, lines(&[claude("one", "")]));
-    let pack = home.pack();
-    let root = format!("\"{}", home.dir.path().display());
-    let relative = root.replacen('/', "_", 1);
-    edit_manifest(&pack, &[(root.as_str(), relative.as_str())]);
-    let mut store = home.store("index.db", true);
-    let report = home.refresh(&mut store);
-    assert!(report.stale && report.incomplete());
-    let reason = &report.sources[0].reason;
-    assert!(reason.contains("relative --root"), "{reason}");
-    assert_eq!(logs(&home, &store), [(CLAUDE_LOG.to_owned(), false)]);
+    fs::create_dir(home.archive()).unwrap();
+    let pack = home.archive().join("2026-12-26T032122.019Z.tar.zst");
+    fs::write(&pack, include_bytes!("../fixtures/pack-0.0.29.tar.zst")).unwrap();
+    let verified = archive::verify(&home.archive()).unwrap();
+    assert_eq!((verified[0].members, &verified[0].error), (2, &None));
 
-    fs::rename(&pack, home.path("aside")).unwrap();
-    home.pack();
-    home.delete();
+    home.write(PI_LOG, lines(&[json!({"type":"session","id":"p1"})]));
+    let later = home.pack();
+    let mut store = home.store("index.db", false);
     home.settle(&mut store);
-    assert_eq!(logs(&home, &store), [(CLAUDE_LOG.to_owned(), true)]);
-    home.assert_fresh(&store);
+    crate::schema::as_v19(&store);
+    let known = "INSERT INTO packs(path,dev,inode,size,stamp,sealed_at) VALUES (?,0,0,0,'','2026-12-26T03:21:36.70796Z')";
+    store.db.execute(known, [pack.to_string_lossy()]).unwrap();
+    let aside = home.path("aside");
+    fs::rename(&pack, &aside).unwrap();
+    fs::copy(later, &pack).unwrap();
+    let refused = store.refresh(&home.roots, false, None).unwrap_err();
+    assert!(refused.to_string().contains("another pack has its name"));
+    fs::rename(&aside, &pack).unwrap();
+    // No file referred to the old pack yet, so the live Pi log stays indexed.
+    assert_eq!(home.settle(&mut store).files_changed, 2);
+    assert_eq!(shown(&store, SESSION).len(), 3);
+    let (hits, unavailable) = grep(&mut store, "lock");
+    assert_eq!((hits.len(), unavailable), (3, 0));
+
+    let to = home.path("restored");
+    let restored = archive::restore(&home.archive(), SESSION, &to, &home.roots).unwrap();
+    assert_eq!((restored.len(), restored[0].members), (1, 2));
+
+    // The live log stays put. Only the two packed logs need comparing.
+    let rows = snapshot(&store);
+    crate::schema::as_v19(&store);
+    let report = home.settle(&mut store);
+    assert_eq!((report.files_changed, report.records), (2, 0));
+    assert_eq!(snapshot(&store), rows);
+    assert_eq!(home.settle(&mut store).files_changed, 0);
+
+    crate::schema::as_v19(&store);
+    crate::schema::stopped(&store.path, &home.roots, false, "journal_mode=WAL");
+    fs::rename(&pack, &aside).unwrap();
+    assert!(home.refresh(&mut store).stale);
+    assert_eq!(records(&store.db, SESSION, 0).unwrap().0.len(), 3);
+    fs::rename(aside, pack).unwrap();
+    assert_eq!(home.settle(&mut store).records, 0);
+    assert_eq!(snapshot(&store), rows);
 }
 
 // Rules: deferred_tail
@@ -897,6 +1044,26 @@ fn packs_are_read_within_the_budget_and_again_by_another_parser() {
         .unwrap();
     let parsers = [&CLAUDE, &CODEX, &PI, &COPILOT].map(|agent| RootKind::Agent(agent).version());
     assert_eq!(settled, parsers.iter().sum::<i64>());
+}
+
+#[test]
+fn a_long_log_in_a_pack_goes_on_where_the_refresh_before_it_ended() {
+    let home = Home::new();
+    let log: Vec<_> = (0..3_000)
+        .map(|i| claude(&format!("w{i}"), "Zm9v"))
+        .collect();
+    home.write(CLAUDE_LOG, lines(&log));
+    home.pack();
+    home.delete();
+    let mut store = home.store("index.db", true);
+    let budget = Some(Duration::from_millis(100));
+    let mut rounds = 0;
+    while store.refresh(&home.roots, false, budget).unwrap().stale {
+        rounds += 1;
+        assert!(rounds < 1000, "no refresh gets on");
+    }
+    assert!(rounds > 1);
+    home.assert_fresh(&store);
 }
 
 /// What goes on while the packs are not all there, for logs that are in none.
@@ -1004,6 +1171,29 @@ fn a_newer_pack(newer: [(&str, &str); 2]) {
     assert_eq!(logs(&home, &store).len(), 5);
 }
 
+// Rules: pack_trouble
+#[test]
+fn a_newer_manifest_never_calls_for_a_replacement_pack() {
+    let home = Home::new();
+    home.write(CLAUDE_LOG, lines(&[claude("one", "")]));
+    let pack = home.pack();
+    let mut store = home.store("index.db", true);
+    home.settle(&mut store);
+    edit_manifest(&pack, &[("\"version\":1", "\"version\":2")]);
+
+    let (archive, roots) = (home.archive(), &home.roots);
+    for error in [
+        archive::pack(&archive, roots, true, archive::FRAME).unwrap_err(),
+        archive::restore(&archive, SESSION, &home.path("out"), roots).unwrap_err(),
+        store.refresh(roots, true, None).unwrap_err(),
+    ] {
+        let reason = format!("{error:#}");
+        assert!(reason.contains(pack.to_str().unwrap()), "{reason}");
+        assert!(reason.ends_with("update Sessidx"), "{reason}");
+        assert!(!reason.contains("out of the archive"), "{reason}");
+    }
+}
+
 /// Replaces texts of a pack's manifest by others of the same length.
 fn edit_manifest(pack: &Path, changes: &[(&str, &str)]) {
     // The manifest is the last frame, before a table of eight bytes a frame.
@@ -1047,18 +1237,6 @@ fn a_refresh_without_a_change_does_no_work_for_packed_logs() {
         assert_eq!(home.settle(&mut store).files_changed, sessions + 1);
 
         fs::set_permissions(&pack, fs::Permissions::from_mode(0o000)).unwrap();
-        let meta = fs::metadata(&pack).unwrap();
-        let stamp = [
-            meta.mtime(),
-            meta.mtime_nsec(),
-            meta.ctime(),
-            meta.ctime_nsec(),
-        ];
-        let stamp = stamp.map(|n| n.to_string()).join(":");
-        store
-            .db
-            .execute("UPDATE packs SET stamp=?", [stamp])
-            .unwrap();
         // What a long history leaves the planner to choose by.
         store.db.execute_batch("ANALYZE").unwrap();
         // One refresh for the page cache of the connection.
@@ -1240,12 +1418,13 @@ fn an_archived_session_is_said_to_be_one_and_every_command_reads_it() {
 
 /// Sessions of another directory in the default archive would be searched with
 /// the user's own.
-// Rules: archive_root_given
+// Rules: archive_root_given, archive_name
 #[test]
 fn packing_other_roots_needs_an_archive_of_its_own() {
     let serial = serial();
     let home = Home::new();
     home.write(CLAUDE_LOG, lines(&[claude("one", "")]));
+    home.write(PI_LOG, lines(&[json!({"type":"session","id":"p1"})]));
     let db = home.path("index.db");
     let run = |args: &[&str], exit| {
         let out = sessidx(&serial, &db, &home.roots, args).output().unwrap();
@@ -1256,7 +1435,51 @@ fn packing_other_roots_needs_an_archive_of_its_own() {
     assert!(!home.path(".local").exists());
     let own = home.archive();
     let packed = run(&["archive", "pack", "--archive", own.to_str().unwrap()], 0);
-    assert!(Path::new(packed[0]["pack"].as_str().unwrap()).starts_with(own));
+    assert_eq!(packed.len(), 2);
+    assert_eq!(packed[0]["sessions"], 2);
+    let file = packed[0]["pack"].as_str().unwrap();
+    assert!(Path::new(file).starts_with(own));
+    assert!(file.ends_with("Z.tar.zst"));
+}
+
+// Rules: archive_root_given
+#[test]
+fn a_root_too_deep_to_pack_whole_sessions_stops_the_run() {
+    let serial = serial();
+    let home = Home::new();
+    home.write(".copilot/session-state/g1/files/notes", "notes");
+    let archive = home.archive();
+    let args = ["archive", "pack", "--archive", archive.to_str().unwrap()];
+    let run = |agent, path, exit| {
+        let roots = [Root {
+            source: RootKind::Agent(agent),
+            path,
+        }];
+        let out = sessidx(&serial, &home.path("index.db"), &roots, &args)
+            .output()
+            .unwrap();
+        stream(&out, exit).remove(0)
+    };
+    let refuse = |agent, path| {
+        let error = run(agent, path, 2);
+        let error = error["error"].as_str().unwrap();
+        assert!(error.contains("--root") && error.ends_with(agent.roots[0]));
+    };
+    for (agent, log) in [(&CLAUDE, CLAUDE_LOG), (&COPILOT, COPILOT_LOG)] {
+        home.write(log, "{}\n");
+        refuse(agent, home.path(log).parent().unwrap().to_owned());
+    }
+    let log = format!(".codex/sessions/{ROLLOUT}");
+    home.write(&log, rollout());
+    let link = home.path("linked.jsonl");
+    std::os::unix::fs::symlink(home.path(&log), &link).unwrap();
+    refuse(&CODEX, home.path(&log));
+    refuse(&CODEX, link);
+    assert_eq!(fs::read_dir(&archive).unwrap().count(), 0);
+
+    let directory = home.path("sessions");
+    std::os::unix::fs::symlink(home.path(".codex/sessions"), &directory).unwrap();
+    assert_eq!(run(&CODEX, directory, 0)["members"], 1);
 }
 
 // Rules: root_absolute, archive_root_given
@@ -1328,4 +1551,23 @@ fn an_archive_inside_an_agents_directory_is_refused() {
         assert!(error.contains("inside an agent's"), "{error}");
         assert!(!archive.exists());
     }
+}
+
+// Rules: archive_outside
+#[test]
+fn a_default_source_is_protected_even_when_another_root_is_given() {
+    let serial = serial();
+    let home = Home::new();
+    home.write("archive/unsealed", "typed\n");
+    let log = home.path(".local/state/zsh/commands.tsv");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(home.path("archive/unsealed"), &log).unwrap();
+    let archive = home.archive();
+    let args = ["archive", "pack", "--archive", archive.to_str().unwrap()];
+    let out = sessidx(&serial, &home.path("index.db"), &home.roots, &args)
+        .output()
+        .unwrap();
+    let error = stream(&out, 2).remove(0);
+    assert!(error["error"].as_str().unwrap().contains("--archive"));
+    assert_eq!(fs::read(log).unwrap(), b"typed\n");
 }

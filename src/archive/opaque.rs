@@ -6,10 +6,7 @@ mod tests;
 
 use crate::adapters::{Adapter, CLAUDE, CODEX, COPILOT, PI};
 use serde_json::{Value, value::RawValue};
-use std::{
-    collections::BTreeMap,
-    io::{self, BufRead, Cursor, Read},
-};
+use std::collections::BTreeMap;
 
 /// What a manifest calls [`RULES`]. Sealed packs keep the name they were
 /// written with, so other rules need another one.
@@ -62,49 +59,8 @@ pub fn rules(agent: &str) -> Vec<&'static Rule> {
     RULES.iter().filter(|r| r.agent.name == agent).collect()
 }
 
-/// Passes `data` on with the values of `rules` emptied, and nothing else
-/// changed.
-pub struct Emptying<R> {
-    data: R,
-    rules: Vec<&'static Rule>,
-    line: Cursor<Vec<u8>>,
-    /// How many values were emptied.
-    pub values: u64,
-}
-
-impl<R: BufRead> Emptying<R> {
-    pub fn new(data: R, rules: Vec<&'static Rule>) -> Self {
-        Self {
-            data,
-            rules,
-            line: Cursor::default(),
-            values: 0,
-        }
-    }
-
-    pub fn into_inner(self) -> R {
-        self.data
-    }
-}
-
-impl<R: BufRead> Read for Emptying<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.rules.is_empty() {
-            return self.data.read(buf);
-        }
-        if self.line.position() == self.line.get_ref().len() as u64 {
-            self.line.set_position(0);
-            let line = self.line.get_mut();
-            line.clear();
-            self.data.read_until(b'\n', line)?;
-            self.values += empty(line, &self.rules);
-        }
-        self.line.read(buf)
-    }
-}
-
-/// Empties the values in one line and returns how many there were.
-fn empty(line: &mut Vec<u8>, rules: &[&Rule]) -> u64 {
+/// An invalid line stays intact. A failed proof must keep the session out.
+pub fn emptied(line: &mut Vec<u8>, before: &mut Vec<u8>, rules: &[&Rule]) -> Option<u64> {
     let mut found = Vec::new();
     if let Ok(text) = str::from_utf8(line)
         // Most lines hold no key, and parsing them takes much longer.
@@ -121,18 +77,15 @@ fn empty(line: &mut Vec<u8>, rules: &[&Rule]) -> u64 {
     // `RawValue` lets through strings that are not Unicode text, with which a
     // line does not parse for any other reader.
     if cuts.is_empty() || serde_json::from_slice::<Value>(line).is_err() {
-        return 0;
+        return Some(0);
     }
+    before.clone_from(line);
     cuts.sort_by_key(|cut| cut.start);
-    let mut kept = Vec::with_capacity(line.len());
-    let mut from = 0;
-    for cut in &cuts {
-        kept.extend_from_slice(&line[from..cut.start]);
-        from = cut.end;
+    for cut in cuts.iter().rev() {
+        line.drain(*cut);
     }
-    kept.extend_from_slice(&line[from..]);
-    *line = kept;
-    cuts.len() as u64
+    let values = cuts.len() as u64;
+    (proved(before, line, rules)? == values).then_some(values)
 }
 
 type Fields<'a> = BTreeMap<String, &'a RawValue>;
@@ -167,33 +120,9 @@ fn find<'a>(json: &'a str, path: &[&str], rule: &Rule, found: &mut Vec<&'a str>)
     }
 }
 
-/// How many values of `rules` are empty in `stored` and not in `original`, or
-/// `None` when that is not the only difference. It shares only the rules with
-/// [`Emptying`], whose work it proves: the bytes may differ by strings that
-/// became empty, and the parsed records by the values of the rules.
-pub fn prove(
-    mut original: impl BufRead,
-    mut stored: impl BufRead,
-    rules: &[&Rule],
-) -> io::Result<Option<u64>> {
-    let (mut before, mut after) = (Vec::new(), Vec::new());
-    let mut values = Some(0);
-    loop {
-        before.clear();
-        after.clear();
-        // Read to its end in any case: the caller wants its digest.
-        original.read_until(b'\n', &mut before)?;
-        stored.read_until(b'\n', &mut after)?;
-        if before.is_empty() && after.is_empty() {
-            return Ok(values);
-        }
-        if before != after {
-            values = values.and_then(|n| Some(n + emptied(&before, &after, rules)?));
-        }
-    }
-}
-
-fn emptied(before: &[u8], after: &[u8], rules: &[&Rule]) -> Option<u64> {
+/// Check the parsed values independently of [`emptied`]'s byte ranges.
+/// JSON equality alone would allow changes to whitespace and escapes.
+fn proved(before: &[u8], after: &[u8], rules: &[&Rule]) -> Option<u64> {
     let mut expected: Value = serde_json::from_slice(before).ok()?;
     let record = expected["type"].clone();
     let values = (rules.iter())

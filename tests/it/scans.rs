@@ -15,6 +15,7 @@ use sessidx::{
 };
 use std::{
     fs::{self, File},
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -107,8 +108,8 @@ impl Logs {
     fn pack(&self, store: &mut Store, size: usize) -> usize {
         let claude = &self.roots[..1];
         let archive = self.dir.path().join("archive");
-        let (pack, _) = archive::pack(&archive, claude, true).unwrap();
-        let frames = recut(&pack.unwrap().pack, size);
+        let (pack, _) = archive::pack(&archive, claude, true, size).unwrap();
+        let frames = frames(&fs::read(pack.unwrap().pack).unwrap()).len();
         store.archive = Some(ArchiveDir {
             path: archive,
             given: true,
@@ -126,25 +127,52 @@ impl Logs {
         packs.next().unwrap().unwrap().path()
     }
 
-    /// Puts what `change` makes of the second of a pack's `frames` in its place.
+    /// Damage the second data frame and return its decoded range.
     fn damage(
         &self,
         store: &mut Store,
-        frames: usize,
         change: impl Fn(&[u8]) -> Vec<u8>,
-    ) -> PathBuf {
+    ) -> (PathBuf, Range<usize>) {
         let pack = self.only_pack();
         let mut bytes = fs::read(&pack).unwrap();
-        let table = bytes.len() - 9 - 8 * (frames + 1);
-        let size = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
-        let (first, second) = (size(table), size(table + 8));
-        let changed = change(&bytes[first..first + second]);
-        bytes[table + 8..table + 12].copy_from_slice(&(changed.len() as u32).to_le_bytes());
-        bytes.splice(first..first + second, changed);
+        let frame = frames(&bytes).remove(1);
+        let changed = change(&bytes[frame.at.clone()]);
+        bytes[frame.entry..frame.entry + 4].copy_from_slice(&(changed.len() as u32).to_le_bytes());
+        bytes.splice(frame.at, changed);
         fs::write(&pack, &bytes).unwrap();
         self.refresh(store);
-        pack
+        (pack, frame.decoded)
     }
+}
+
+struct Frame {
+    at: Range<usize>,
+    decoded: Range<usize>,
+    /// Byte offset of the compressed size in the seek table.
+    entry: usize,
+}
+
+/// Count only frames with log data. A large file can have a header-only frame.
+fn frames(bytes: &[u8]) -> Vec<Frame> {
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let count = word(bytes.len() - 9);
+    let table = bytes.len() - 9 - 8 * count;
+    let (mut at, mut start) = (0, 0);
+    let mut frames = Vec::new();
+    for entry in (table..).step_by(8).take(count - 1) {
+        let (size, decoded) = (word(entry), word(entry + 4));
+        let frame = Frame {
+            at: at..at + size,
+            decoded: start..start + decoded,
+            entry,
+        };
+        (at, start) = (at + size, start + decoded);
+        let data = zstd::decode_all(&bytes[frame.at.clone()]).unwrap();
+        if data.windows(9).any(|text| text == b"timestamp") {
+            frames.push(frame);
+        }
+    }
+    frames
 }
 
 fn zeros(frame: &[u8]) -> Vec<u8> {
@@ -168,8 +196,7 @@ fn compress(data: &[u8]) -> Vec<u8> {
     compressor.compress(data).unwrap()
 }
 
-/// Writes a pack again with frames of `size`, but for the last, which holds the
-/// manifest. Returns how many others there are.
+/// Reproduce 0.0.29's fixed-size cuts, including cuts inside a record.
 fn recut(pack: &Path, size: usize) -> usize {
     let bytes = fs::read(pack).unwrap();
     let last = bytes.len() - 9 - 4;
@@ -210,6 +237,50 @@ fn scan(
     )
 }
 
+/// Logs one and three share a frame. Log two is in another pack.
+// Rules: grep_progress
+#[test]
+fn a_page_behind_the_end_of_a_log_reads_the_next_one_first() {
+    let logs = Logs::new(&[3, 3, 3], &[]);
+    let mut store = logs.index();
+    let archive = logs.dir.path().join("archive");
+    let project = logs.roots[0].path.join("-work");
+    let second = project.join("00000000-0000-4000-8000-000000000001.jsonl");
+    let aside = logs.dir.path().join("aside");
+    fs::rename(&second, &aside).unwrap();
+    archive::pack(&archive, &logs.roots, true, archive::FRAME).unwrap();
+    fs::rename(&aside, &second).unwrap();
+    logs.pack(&mut store, archive::FRAME);
+    let all = whole(&mut store, "every");
+
+    let budget = Duration::from_millis(150);
+    // Reading ahead to log three exhausts the budget before log two can run.
+    let slow = move |ctx: &mut rusqlite::functions::Context<'_>| {
+        if ctx.get::<i64>(0)? == 3 {
+            std::thread::sleep(budget);
+        }
+        ctx.get::<Vec<u8>>(1)
+    };
+    (store.db)
+        .create_scalar_function("slow", 2, FunctionFlags::SQLITE_UTF8, slow)
+        .unwrap();
+    store
+        .db
+        .execute_batch("CREATE TEMP VIEW records AS SELECT transcript_id,line_no,ts_ms,byte_off,byte_len,slow(transcript_id,digest) AS digest FROM main.records")
+        .unwrap();
+    let (first, coverage) = scan(&mut store, "every", 3, None, LONG);
+    assert_eq!(first, all.0[..3]);
+    let mut from = coverage.continuation;
+    let mut hits = Vec::new();
+    // One page may only advance past the end of log one.
+    for _ in 0..2 {
+        let (found, coverage) = scan(&mut store, "every", 20, from.as_ref(), budget);
+        hits.extend(found);
+        from = coverage.continuation;
+    }
+    assert!(hits.starts_with(&all.0[3..6]), "{hits:?}");
+}
+
 /// Every hit and the number of records read, on pages that are not ended by
 /// time.
 fn whole(store: &mut Store, pattern: &str) -> (Vec<String>, usize) {
@@ -246,10 +317,6 @@ const SESSIONS: [usize; 8] = [30, 90, 1, 400, 20, 20, 60, 10];
 // Rules: packed_frames
 #[test]
 fn a_frame_is_decoded_once_for_sessions_that_go_back_and_forth_between_frames() {
-    // The longest log goes through several of them. In the second pack others
-    // need the last frame of the fourth log before its first, with more frames
-    // in between than are held, and those of the fifth follow, so that one
-    // decoded twice is counted before the end.
     for (sessions, size) in [(&SESSIONS[..], 20_000), (&[80, 1, 80, 80, 300], 16_000)] {
         let logs = Logs::new(sessions, &[]);
         let mut store = logs.index();
@@ -381,7 +448,8 @@ fn a_page_whose_time_is_short_still_reads_a_record() {
     let logs = Logs::new(&[3, 300, 2], &[("rollout-a", 70)]);
     let mut store = logs.index();
     // No frame holds a whole record, so the first of a page needs several.
-    logs.pack(&mut store, 200);
+    logs.pack(&mut store, archive::FRAME);
+    recut(&logs.only_pack(), 200);
     let all = whole(&mut store, "every");
     let budget = Duration::from_millis(150);
     let slow_from = Arc::new(AtomicI64::new(i64::MAX));
@@ -413,6 +481,7 @@ fn a_page_whose_time_is_short_still_reads_a_record() {
         slow_from.store(1, Ordering::SeqCst);
         let (found, coverage) = scan(&mut store, "every", 20, from.as_ref(), budget);
         assert!(coverage.records > 0 && coverage.out_of_time, "{coverage:?}");
+        assert!(coverage.decoded_frames > 1, "{coverage:?}");
         hits.extend(found);
         from = coverage.continuation;
     }
@@ -481,10 +550,10 @@ fn reading_ahead_in_the_index_ends_when_the_page_is_full() {
     let taken = [true, false].map(|others| {
         let logs = Logs::new(&[3], &[]);
         let mut store = logs.index();
-        logs.pack(&mut store, 1 << 20);
+        logs.pack(&mut store, 4 << 20);
         logs.add(1, &[200; 10]);
         logs.refresh(&mut store);
-        assert_eq!(logs.pack(&mut store, 1 << 20), 1);
+        assert_eq!(logs.pack(&mut store, 4 << 20), 1);
         let rows = watch(&store, others);
         let (hits, coverage) = scan(&mut store, "every", 1, None, LONG);
         assert_eq!((hits.len(), coverage.decoded_frames), (1, 1));
@@ -590,14 +659,14 @@ fn what_a_damaged_frame_holds_is_counted_once_and_the_rest_is_read() {
     let reason = coverage.unavailable_reason.unwrap();
     assert!(reason.contains("run sessidx index --full"), "{reason}");
 
-    let pack = logs.damage(&mut store, frames, zeros);
+    let (pack, held) = logs.damage(&mut store, zeros);
     let lost: usize = store
         .db
         .query_row(
             "SELECT count(*) FROM records r JOIN transcripts t ON t.id=r.transcript_id JOIN pack_members m ON m.path=t.path
-             WHERE (m.byte_off+r.byte_off<40000 AND m.byte_off+r.byte_off+r.byte_len>20000)
+             WHERE (m.byte_off+r.byte_off>=?1 AND m.byte_off+r.byte_off<?2)
              OR r.digest=zeroblob(8)",
-            [],
+            [held.start, held.end],
             |row| row.get(0),
         )
         .unwrap();
@@ -615,12 +684,11 @@ fn what_a_damaged_frame_holds_is_counted_once_and_the_rest_is_read() {
 // Rules: source_read
 #[test]
 fn a_pack_is_named_only_for_a_record_that_the_page_came_to() {
-    // The first frame has the first record of each log, and one of the third
-    // log that ends in the second frame.
+    // The two short logs share a frame. Only the third needs the damaged one.
     let logs = Logs::new(&[1, 1, 100], &[]);
     let mut store = logs.index();
-    let frames = logs.pack(&mut store, 8_000);
-    let pack = logs.damage(&mut store, frames, zeros);
+    logs.pack(&mut store, 8_000);
+    let (pack, _) = logs.damage(&mut store, zeros);
     for (limit, named) in [(2, None), (3, Some(pack))] {
         let (hits, coverage) = scan(&mut store, "[01]-1 every", limit, None, LONG);
         assert_eq!(hits.len(), 2);
@@ -632,21 +700,19 @@ fn a_pack_is_named_only_for_a_record_that_the_page_came_to() {
 
 // Rules: source_read
 #[test]
-fn a_record_across_two_frames_tells_a_damaged_pack_from_a_wrong_index() {
-    // As above, the third log has a record that ends in the second frame, and
-    // it is the first of them that cannot be read once that frame is altered.
+fn a_damaged_pack_is_told_from_a_wrong_index() {
     let long = "00000000-0000-4000-8000-000000000002";
     for sound in [true, false] {
         let logs = Logs::new(&[1, 1, 100], &[]);
         let mut store = logs.index();
-        let frames = logs.pack(&mut store, 8_000);
+        logs.pack(&mut store, 8_000);
         let (named, reason) = if sound {
             let wrong = "UPDATE records SET digest=zeroblob(8) WHERE transcript_id=(SELECT id FROM transcripts WHERE session_id=?)";
             assert_eq!(store.db.execute(wrong, [long]).unwrap(), 100);
             (None, "run sessidx index --full")
         } else {
-            let pack = logs.damage(&mut store, frames, altered);
-            (Some(pack), "it is damaged where a record lies")
+            let (pack, _) = logs.damage(&mut store, altered);
+            (Some(pack), "put a sound copy in its place")
         };
         let (_, searched) = scan(&mut store, "nothing", 20, None, LONG);
         let (_, shown) = records(&store.db, long, 0).unwrap();
@@ -672,9 +738,9 @@ fn a_frame_that_only_the_end_of_a_record_lies_in_is_checked_whole() {
         let (session, end): (String, usize) = (store.db)
             .query_row(first, [], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap();
-        let frames = recut(&logs.only_pack(), end - usize::from(goes_on));
+        recut(&logs.only_pack(), end - usize::from(goes_on));
         // The checksum at the end of the second, far behind the record.
-        let pack = logs.damage(&mut store, frames, |frame| {
+        let (pack, _) = logs.damage(&mut store, |frame| {
             let mut frame = frame.to_vec();
             *frame.last_mut().unwrap() ^= 1;
             frame
@@ -696,8 +762,46 @@ fn a_frame_that_only_the_end_of_a_record_lies_in_is_checked_whole() {
     }
 }
 
-/// The index names more records of the first log than one job reads. Rules:
-/// docs/formats.md `packed_frames`, `source_read`.
+// Rules: archive_earlier
+#[test]
+fn a_pack_whose_frames_end_anywhere_is_read_like_any_other() {
+    for size in [700, 16_000, 20_000] {
+        let logs = Logs::new(&[80, 1, 80, 80, 300], &[]);
+        let mut store = logs.index();
+        let mut live = whole(&mut store, "third");
+        live.0.sort();
+        logs.pack(&mut store, 1 << 20);
+        let frames = recut(&logs.only_pack(), size);
+        let mut anew = Store::open(&logs.dir.path().join("anew.db")).unwrap();
+        anew.archive = Some(ArchiveDir {
+            path: logs.dir.path().join("archive"),
+            given: true,
+        });
+        logs.refresh(&mut anew);
+        for store in [&mut store, &mut anew] {
+            for limit in [1000, 7] {
+                let mut found = pages(store, "third", limit, |_| LONG);
+                found.0.sort();
+                assert_eq!(found, live);
+            }
+            // Allow one extra decode per frame for a record that began in an
+            // earlier frame and one for a log resumed after this frame's other logs.
+            let (_, coverage) = scan(store, "nothing", 20, None, LONG);
+            assert!(coverage.decoded_frames <= 3 * frames, "{coverage:?}");
+            let long = "00000000-0000-4000-8000-000000000004";
+            let (shown, coverage) = records(&store.db, long, 0).unwrap();
+            assert_eq!((shown.len(), coverage.unavailable_ranges), (300, 0));
+        }
+        assert!(
+            archive::verify(&logs.dir.path().join("archive")).unwrap()[0]
+                .error
+                .is_none()
+        );
+    }
+}
+
+/// The index names more records of the first log than one job reads.
+// Rules: packed_frames, source_read
 #[test]
 fn a_pack_that_goes_before_or_during_a_scan_is_named_and_passed_over() {
     for late in [false, true] {
@@ -735,7 +839,7 @@ fn a_pack_that_goes_before_or_during_a_scan_is_named_and_passed_over() {
             (0, true)
         );
         let reason = coverage.unavailable_reason.unwrap();
-        assert!(reason.contains("it is gone"), "{reason}");
+        assert!(reason.contains("put it back"), "{reason}");
         assert_eq!(coverage.unavailable_source, Some(pack));
     }
 }

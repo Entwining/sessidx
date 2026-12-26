@@ -3,33 +3,37 @@
 
 use super::{
     Refresh, Store,
-    files::{FileCoverage, FileMeta, Held, Look, Member},
+    files::{FileCoverage, FileMeta, Look, Member},
 };
 use crate::{
-    archive::{self, AGENTS, Newer, Pack, Reader, Table},
+    adapters::Adapter,
+    archive::{self, AGENTS, Newer, Pack, REPLACED, Reader},
     discovery::{Presence, RootKind},
     sources::{Archive, Status},
 };
-use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::{
-    cell::RefCell,
-    collections::{BTreeSet, HashSet},
-    fs::{self, File},
-    io,
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     time::Instant,
 };
 
+pub(super) type Checked = (i64, PathBuf, [u8; 32]);
+
+fn expected(db: &Connection, path: &Path) -> rusqlite::Result<[u8; 32]> {
+    db.prepare_cached("SELECT manifest_hash FROM packs WHERE path=?")?
+        .query_row([path.to_string_lossy()], |r| r.get(0))
+}
+
 /// What a refresh found in the archive directory. It opens no pack.
 pub(super) struct Listing {
     pub(super) seen: Archive,
-    packs: Vec<(PathBuf, Look)>,
-    /// The packs that were read before and whose names are there now, each with
-    /// when it was sealed.
-    kept: Vec<(PathBuf, String)>,
-    /// The packs that were read before and are not there now.
-    missing: Vec<PathBuf>,
+    /// Includes known packs whose manifests still need indexing after a reset.
+    new: BTreeSet<PathBuf>,
+    /// Current path and indexed path, which can differ after a move.
+    kept: Vec<(PathBuf, PathBuf)>,
+    pub(super) missing: Vec<PathBuf>,
 }
 
 impl Listing {
@@ -37,7 +41,7 @@ impl Listing {
     /// would. Rule: docs/formats.md `pack_trouble`.
     /// Every pack is read whole for that, which takes seconds of the minutes
     /// that a rebuild does.
-    pub(super) fn refuse_reset(&self) -> Result<()> {
+    pub(super) fn refuse_reset(&self, db: &Connection) -> Result<Vec<Checked>> {
         let path = self.seen.path.display();
         match &self.seen.presence {
             Presence::Unchecked(error) => anyhow::bail!(
@@ -55,34 +59,50 @@ impl Listing {
             ),
             _ => {}
         }
-        for (pack, sealed_at) in &self.kept {
-            let name = pack.display();
-            let read = Pack::open(pack).and_then(|read| read.check().map(|()| read));
-            match read {
-                Err(e) => anyhow::bail!(
-                    "the pack {name} holds indexed sessions and cannot be read: {}; put a sound copy in its place, or move it out of the archive and pass --archive {path} to rebuild from the packs that remain",
-                    e.root_cause()
-                ),
-                Ok(read) if !self.seen.given && !same(sealed_at, &read) => anyhow::bail!(
-                    "the pack {name} holds indexed sessions and is gone, and another pack has its name; rename that one and put the pack back, or pass --archive {path} to rebuild from the packs that remain"
-                ),
-                Ok(_) => {}
+        let mut checked = Vec::new();
+        let hashes = db.column_exists(None, "packs", "manifest_hash")?;
+        for (pack, old) in &self.kept {
+            let read = Pack::open(pack).and_then(|read| {
+                let hash = read.reader.manifest_hash()?;
+                let time = read.manifest.sealed_at;
+                read.check()?;
+                Ok((hash, time))
+            });
+            let (hash, time) = match read {
+                Ok(checked) => checked,
+                Err(e) => {
+                    ensure!(!e.is::<Newer>(), "{e:#}");
+                    anyhow::bail!(
+                        "the pack {} holds indexed sessions and cannot be read: {}; put a sound copy in its place, or move it out of the archive and pass --archive {path} to rebuild from the packs that remain",
+                        pack.display(),
+                        e.root_cause()
+                    )
+                }
+            };
+            if !self.seen.given {
+                let same = if hashes {
+                    expected(db, old)? == hash
+                } else {
+                    db.query_row(
+                        "SELECT sealed_at='' OR sealed_at=? FROM packs WHERE path=?",
+                        params![time.to_string(), old.to_string_lossy()],
+                        |row| row.get(0),
+                    )?
+                };
+                ensure!(
+                    same,
+                    "the pack {} is missing ({REPLACED}); put it back, or pass --archive {path} to rebuild from the packs that remain",
+                    pack.display()
+                );
             }
-        }
-        Ok(())
-    }
-
-    /// Has an index that was just reset know the packs that the one before it
-    /// had read, each still to be read again, so that a rebuild that is cut off
-    /// goes on with them. Rule: docs/formats.md `pack_trouble`.
-    pub(super) fn keep(&self, tx: &Transaction) -> Result<()> {
-        for (pack, _) in &self.kept {
-            tx.execute(
-                "INSERT INTO packs(path,dev,inode,size,stamp,sealed_at) VALUES (?,0,0,0,'','')",
-                [pack.to_string_lossy()],
+            let id = db.query_row(
+                "SELECT id FROM packs WHERE path=?",
+                [old.to_string_lossy()],
+                |row| row.get(0),
             )?;
+            checked.push((id, pack.clone(), hash));
         }
-        Ok(())
+        Ok(checked)
     }
 
     /// Adds the packs that are gone to what the refresh could not read.
@@ -98,68 +118,54 @@ impl Listing {
     }
 }
 
-/// The logs whose rows are read from the agent's own file, but for `vanished`,
-/// by the names of the agents that move them. A walk does not say it: it lists
-/// a file that cannot be read, and none below a root that it cannot list.
+/// Agents with multiple roots move logs between them without renaming them.
 /// Rule: docs/formats.md `packed_moved`.
-struct Live(HashSet<(String, String)>);
-
-impl Live {
-    fn read(db: &Connection, vanished: &HashSet<&str>) -> Result<Self> {
-        let mut names = HashSet::new();
-        let mut files = db.prepare("SELECT source,path FROM files WHERE pack_id IS NULL")?;
-        let mut rows = files.query([])?;
-        while let Some(row) = rows.next()? {
-            let (source, path): (String, String) = (row.get(0)?, row.get(1)?);
-            if !vanished.contains(&*path)
-                && let Some(name) = moving_name(&source, Path::new(&path))
-            {
-                names.insert((source, name.to_owned()));
-            }
-        }
-        Ok(Self(names))
-    }
-
-    /// Whether the log at `path`, which is not there, is read at another place.
-    fn moved(&self, source: &str, path: &Path) -> bool {
-        moving_name(source, path)
-            .is_some_and(|name| self.0.contains(&(source.to_owned(), name.to_owned())))
-    }
+pub(crate) fn key<'p>(source: &str, path: &'p str) -> &'p str {
+    let moves = crate::adapters::named(source).is_some_and(|a| a.roots.len() > 1);
+    let name = moves
+        .then(|| Path::new(path).file_name()?.to_str())
+        .flatten();
+    name.unwrap_or(path)
 }
 
-/// The file name of a log that its agent can move to another directory, which
-/// tells it from every other log of that agent. An agent with one session
-/// directory moves none. Rule: docs/formats.md `packed_moved`.
-fn moving_name<'p>(source: &str, path: &'p Path) -> Option<&'p str> {
-    crate::adapters::named(source).filter(|a| a.roots.len() > 1)?;
-    path.file_name()?.to_str()
+/// Changing the live log's agent can bring a packed copy back into use,
+/// so look in the manifests even when the copy has no rows in `files`.
+pub(super) fn recheck_moved(db: &Connection, source: &str, path: &str) -> Result<()> {
+    db.prepare_cached(
+        "UPDATE packs SET settled=0 WHERE id IN (SELECT pack_id FROM pack_members WHERE key=? AND source=? AND path<>?)",
+    )?
+    .execute([key(source, path), source, path])?;
+    Ok(())
 }
 
-/// A pack that was read, as the index knows it.
-struct Known {
-    id: i64,
+/// The newest copy without a live file. A path can change agents when a root
+/// is corrected. Only within an agent can a key match a different path.
+/// Files in `?1` have vanished but still have rows until the replacement is known.
+/// A pack whose manifest is pending after an upgrade may hold the newest copy.
+const WANTED: &str = "SELECT m.*,p.path AS pack_path,p.sealed_at
+ FROM pack_members m JOIN packs p ON p.id=m.pack_id
+ WHERE NOT EXISTS (SELECT 1 FROM files f
+   WHERE (f.path=m.path OR f.key=m.key AND f.source=m.source)
+   AND (f.pack_id IS NULL AND f.id NOT IN (SELECT value FROM json_each(?1))
+        OR f.pack_id IN (SELECT id FROM packs WHERE sealed_at='')))
+  AND NOT EXISTS (SELECT 1 FROM pack_members n JOIN packs q ON q.id=n.pack_id
+   WHERE (n.path=m.path OR n.key=m.key AND n.source=m.source)
+   AND (q.sealed_at,q.path)>(p.sealed_at,p.path))";
+
+struct Wanted {
+    pack: i64,
     path: PathBuf,
-    look: Look,
-    sealed_at: String,
-    settled: i64,
+    name: String,
+    copy: Copy,
 }
 
-/// Whether `pack` is the one that was read under its name, sealed at
-/// `sealed_at`, which a reset forgets. Rule: docs/formats.md `pack_replaced`.
-fn same(sealed_at: &str, pack: &Pack) -> bool {
-    sealed_at.is_empty() || sealed_at == pack.manifest.sealed_at.to_string()
-}
-
-/// Opens the pack at `path` for a caller that has its catalog, if the file is
-/// still the one that `look` describes.
-pub(crate) fn open_known(path: &Path, look: &Look) -> Result<File> {
-    let file = File::open(path).map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound => anyhow::anyhow!("it is gone"),
-        _ => e.into(),
-    })?;
-    let now = Look::of(&file.metadata()?);
-    anyhow::ensure!(now == *look, "it is not the file that was read");
-    Ok(file)
+pub(super) struct Copy {
+    pub(super) offset: u64,
+    pub(super) length: u64,
+    /// The original file's timestamp in [`Look::modified`] format.
+    pub(super) modified: String,
+    /// Bytes omitted from the original log.
+    pub(super) emptied: u64,
 }
 
 /// What `packs.settled` says of a pack whose logs are all read as this version
@@ -168,49 +174,8 @@ fn settled() -> i64 {
     AGENTS.iter().map(|a| RootKind::Agent(a).version()).sum()
 }
 
-fn known(db: &Connection) -> Result<Vec<Known>> {
-    Ok(db
-        .prepare_cached("SELECT id,path,sealed_at,settled,dev,inode,size,stamp FROM packs ORDER BY sealed_at DESC,path DESC")?
-        .query_map([], |r| {
-            Ok(Known {
-                id: r.get(0)?,
-                path: PathBuf::from(r.get::<_, String>(1)?),
-                sealed_at: r.get(2)?,
-                settled: r.get(3)?,
-                look: Look::read(r, 4)?,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?)
-}
-
-/// The pack that holds the latest copy of a log, and whether under this path.
-/// Two files of one name in one pack were there at once, so they are two logs.
-fn latest(db: &Connection, source: &str, path: &str) -> Result<Option<(i64, bool)>> {
-    Ok(db
-        .prepare_cached(
-            "SELECT m.pack_id,m.path=?1 FROM pack_members m JOIN packs p ON p.id=m.pack_id
-             WHERE m.path=?1 OR (m.file_name=?2 AND m.source=?3)
-             ORDER BY p.sealed_at DESC,p.path DESC,m.path=?1 DESC LIMIT 1",
-        )?
-        .query_row(
-            params![path, moving_name(source, Path::new(path)), source],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?)
-}
-
-/// Has the packs settled again that gave rows to a log which is now found at
-/// `path`, live or in another pack. Rule: docs/formats.md `packed_moved`.
-pub(super) fn replace_moved(db: &Connection, source: &str, path: &Path) -> Result<()> {
-    if let Some(name) = moving_name(source, path) {
-        db.prepare_cached(
-            "UPDATE packs SET settled=0 WHERE id IN
-             (SELECT f.pack_id FROM pack_members m JOIN files f ON f.path=m.path
-              WHERE m.file_name=? AND m.source=? AND m.path<>? AND f.pack_id IS NOT NULL)",
-        )?
-        .execute(params![name, source, path.to_string_lossy()])?;
-    }
-    Ok(())
+fn archived(source: &str) -> bool {
+    AGENTS.iter().any(|agent| agent.name == source)
 }
 
 impl Store {
@@ -218,16 +183,14 @@ impl Store {
     /// read from; `None` when there is neither.
     pub(super) fn list_packs(&self) -> Result<Option<Listing>> {
         // An index that is about to be replaced can have other columns.
-        let known: Vec<(PathBuf, String)> = if self.db.table_exists(None, "packs")? {
-            self.db
-                .prepare("SELECT path,sealed_at FROM packs ORDER BY path")?
-                .query_map([], |r| {
-                    Ok((PathBuf::from(r.get::<_, String>(0)?), r.get(1)?))
-                })?
-                .collect::<rusqlite::Result<_>>()?
-        } else {
-            Vec::new()
-        };
+        let mut known: Vec<(PathBuf, bool)> = Vec::new();
+        if self.db.column_exists(None, "packs", "sealed_at")? {
+            let mut packs = self
+                .db
+                .prepare("SELECT path,sealed_at<>'' FROM packs ORDER BY path")?;
+            let packs = packs.query_map([], |r| Ok((r.get::<_, String>(0)?.into(), r.get(1)?)))?;
+            known = packs.collect::<rusqlite::Result<_>>()?;
+        }
         let (path, given) = match &self.archive {
             Some(archive) => (archive.path.clone(), archive.given),
             None => match known.last().and_then(|(path, _)| path.parent()) {
@@ -235,39 +198,28 @@ impl Store {
                 None => return Ok(None),
             },
         };
-        let unchecked = |path: &Path, e: &dyn std::fmt::Display| {
-            Presence::Unchecked(format!("{}: {e}", path.display()))
-        };
-        let mut presence = match path.try_exists() {
-            Ok(true) => Presence::Present,
-            Ok(false) => Presence::Missing,
-            Err(e) => unchecked(&path, &e),
-        };
-        let mut packs = Vec::new();
-        if matches!(presence, Presence::Present) {
-            match archive::sealed(&path) {
-                Ok(sealed) => {
-                    for pack in sealed {
-                        match fs::metadata(&pack) {
-                            Ok(meta) => packs.push((pack, Look::of(&meta))),
-                            Err(e) => presence = unchecked(&pack, &e),
-                        }
-                    }
-                }
-                Err(e) => presence = unchecked(&path, &e.root_cause()),
+        let (mut presence, mut new) = (Presence::Missing, BTreeSet::new());
+        match archive::sealed(&path) {
+            Ok(Some(sealed)) => (presence, new) = (Presence::Present, sealed.into_iter().collect()),
+            Ok(None) => {}
+            Err(e) => {
+                presence = Presence::Unchecked(format!("{}: {}", path.display(), e.root_cause()));
             }
         }
         let held = !known.is_empty();
         let (mut kept, mut missing) = (Vec::new(), Vec::new());
-        for (old, sealed_at) in known {
-            let Some(name) = old.file_name() else {
-                continue;
-            };
-            let old = path.join(name);
-            if packs.iter().any(|(pack, _)| *pack == old) {
-                kept.push((old, sealed_at));
+        for (old, read) in known {
+            // By name so that an archive can be moved.
+            let pack = path.join(old.file_name().context("a pack has a name")?);
+            let present = if read {
+                new.remove(&pack)
             } else {
-                missing.push(old);
+                new.contains(&pack)
+            };
+            if present {
+                kept.push((pack, old));
+            } else {
+                missing.push(pack);
             }
         }
         Ok(Some(Listing {
@@ -277,15 +229,13 @@ impl Store {
                 presence,
                 held,
             },
-            packs,
+            new,
             kept,
             missing,
         }))
     }
 
-    /// Reads the manifests of the packs that are new or no longer look as they
-    /// did, and returns whether the index now knows every pack there is. While
-    /// it does not, a log that is gone may be in the one it does not know.
+    /// Returns false while a missing log could be in an unindexed pack.
     pub(super) fn read_manifests(
         &mut self,
         listing: &Listing,
@@ -294,255 +244,228 @@ impl Store {
     ) -> Result<bool> {
         let mut whole =
             listing.missing.is_empty() && !matches!(listing.seen.presence, Presence::Unchecked(_));
-        let known = known(&self.db)?;
-        for (path, look) in &listing.packs {
-            let old = known
-                .iter()
-                .find(|k| k.path.file_name() == path.file_name());
-            if old.is_some_and(|old| old.path == *path && old.look == *look) {
-                continue;
-            }
+        for (path, old) in listing.kept.iter().filter(|(path, old)| path != old) {
+            let paths = [path, old].map(|path| path.to_string_lossy());
+            self.db
+                .execute("UPDATE packs SET path=? WHERE path=?", paths)?;
+        }
+        for path in &listing.new {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 report.leave(path);
                 return Ok(false);
             }
-            if let Err((status, reason)) = self.read_manifest(path, look, old)? {
-                whole = false;
-                report.problems.push((path.clone(), status, reason));
-            }
+            let pack = Pack::open(path).and_then(|pack| {
+                let manifest = &pack.manifest;
+                ensure!(
+                    manifest.members.iter().all(|m| manifest
+                        .location(m)
+                        .is_some_and(|(agent, ..)| archived(agent))),
+                    Newer("sessions of another agent".into())
+                );
+                Ok(pack)
+            });
+            let (status, reason) = match pack {
+                Ok(pack) => {
+                    if self.add_pack(path, pack)? {
+                        continue;
+                    }
+                    (Status::Missing, REPLACED.into())
+                }
+                Err(e) => match e.downcast_ref::<Newer>() {
+                    Some(newer) => (Status::Unsupported, newer.to_string()),
+                    None => (Status::Unreadable, e.root_cause().to_string()),
+                },
+            };
+            whole = false;
+            report.problems.push((path.clone(), status, reason));
         }
         Ok(whole)
     }
 
-    /// The inner error is the pack's, whose catalog then stays as it was. `old`
-    /// is the pack that was read under its name. Rule: docs/formats.md
-    /// `pack_replaced`.
-    fn read_manifest(
-        &mut self,
-        path: &Path,
-        look: &Look,
-        old: Option<&Known>,
-    ) -> Result<Result<(), (Status, String)>> {
-        let newer = |e: &Newer| Ok(Err((Status::Unsupported, e.to_string())));
-        let pack = match Pack::open(path) {
-            Ok(pack) => pack,
-            Err(e) => {
-                return match e.downcast_ref::<Newer>() {
-                    Some(e) => newer(e),
-                    None => Ok(Err((Status::Unreadable, e.root_cause().to_string()))),
-                };
-            }
-        };
-        if old.is_some_and(|old| !same(&old.sealed_at, &pack)) {
-            let reason = "another pack has its name, and is not read until it is renamed";
-            return Ok(Err((Status::Missing, reason.into())));
-        }
+    /// A rebuild can stop after saving the digest and before adding any member.
+    fn add_pack(&mut self, path: &Path, pack: Pack) -> Result<bool> {
+        let hash = pack.reader.manifest_hash()?;
         let manifest = pack.manifest;
-        if manifest.roots.values().any(|root| root.is_relative()) {
-            let reason = "an unreleased Sessidx packed it by a relative --root, which does not say where its logs were; move it to a directory of its own, run `sessidx archive pack` again for the logs that are still there, and get the others with `sessidx archive restore`";
-            return Ok(Err((Status::Unsupported, reason.into())));
-        }
         let tx = self.db.transaction()?;
-        let name = path.to_string_lossy();
-        let sealed_at = manifest.sealed_at.to_string();
-        let pack = match old {
-            Some(&Known { id, .. }) => {
-                tx.execute("DELETE FROM pack_members WHERE pack_id=?", [id])?;
-                tx.execute(
-                    "UPDATE packs SET path=?,dev=?,inode=?,size=?,stamp=?,sealed_at=?,settled=0 WHERE id=?",
-                    params![name, look.dev, look.inode, look.size, look.stamp, sealed_at, id],
-                )?;
-                id
-            }
-            None => {
-                tx.execute(
-                    "INSERT INTO packs(path,dev,inode,size,stamp,sealed_at) VALUES (?,?,?,?,?,?)",
-                    params![name, look.dev, look.inode, look.size, look.stamp, sealed_at],
-                )?;
-                tx.last_insert_rowid()
-            }
+        let add = "INSERT INTO packs(path,sealed_at,manifest_hash) VALUES (?,?,?)
+                   ON CONFLICT(path) DO UPDATE SET sealed_at=excluded.sealed_at,settled=0
+                   WHERE packs.manifest_hash=excluded.manifest_hash RETURNING id";
+        let sealed_at = format!("{:.9}", manifest.sealed_at);
+        let values = (path.to_string_lossy(), sealed_at, hash);
+        let Some(pack) = tx
+            .query_row(add, values, |r| r.get::<_, i64>(0))
+            .optional()?
+        else {
+            return Ok(false);
         };
-        for member in manifest.members.iter().filter(|m| m.transcript) {
-            let place = manifest
-                .place(member)
-                .filter(|(agent, _)| AGENTS.iter().any(|a| a.name == *agent));
-            let Some((agent, original)) = place else {
-                return newer(&Newer("sessions of another agent".into()));
+        for member in &manifest.members {
+            let Some((agent, original)) = manifest.transcript(member) else {
+                continue;
             };
-            let length = member.digest.length;
-            let emptied = member.original().length.saturating_sub(length);
+            let original = original.to_string_lossy();
+            let emptied = member.original().length - member.digest.length;
             let modified = Look::modified(
                 member.modified.as_second(),
                 member.modified.subsec_nanosecond().into(),
             );
-            tx.prepare_cached("INSERT INTO pack_members(pack_id,byte_off,byte_len,modified,emptied,source,path,file_name) VALUES (?,?,?,?,?,?,?,?)")?
-                .execute(params![pack, member.offset, length, modified, emptied, agent, original.to_string_lossy(), moving_name(agent, &original)])?;
-            replace_moved(&tx, agent, &original)?;
+            tx.prepare_cached("INSERT INTO pack_members(pack_id,byte_off,byte_len,modified,emptied,source,path,key) VALUES (?,?,?,?,?,?,?,?)")?
+                .execute(params![pack, member.offset, member.digest.length, modified, emptied, agent, original, key(agent, &original)])?;
         }
         tx.commit()?;
-        Ok(Ok(()))
+        Ok(true)
     }
 
-    /// Tells the logs of `vanished` that a pack holds from those that are gone
-    /// for good, which it returns. The packs of the others are to be settled
-    /// again.
+    /// Return logs safe to delete and leave possible replacements in `vanished`.
     pub(super) fn keep_packed(
         &mut self,
         vanished: &mut Vec<(i64, String)>,
-        source: impl Fn(&str) -> String,
+        existing: &HashMap<String, FileMeta>,
         whole: bool,
     ) -> Result<Vec<(i64, String)>> {
-        if vanished.is_empty() {
-            return Ok(Vec::new());
-        }
-        let paths = vanished.iter().map(|(_, path)| path.as_str()).collect();
-        let live = Live::read(&self.db, &paths)?;
         let mut gone = Vec::new();
-        let mut kept = Vec::new();
-        let mut packs = BTreeSet::new();
-        for (id, path) in vanished.drain(..) {
-            let source = source(&path);
-            if !AGENTS.iter().any(|a| a.name == source) || live.moved(&source, Path::new(&path)) {
-                gone.push((id, path));
-                continue;
-            }
-            match latest(&self.db, &source, &path)? {
-                Some((pack, same)) => {
-                    packs.insert(pack);
-                    if same { &mut kept } else { &mut gone }.push((id, path));
-                }
-                None if whole => gone.push((id, path)),
-                None => {}
-            }
+        if vanished.is_empty() {
+            return Ok(gone);
         }
-        *vanished = kept;
-        // Before any row goes, so that a refresh that is cut off comes back.
         let tx = self.db.transaction()?;
-        for pack in packs {
-            tx.prepare_cached("UPDATE packs SET settled=0 WHERE id=?")?
-                .execute([pack])?;
+        let mut unsettle = tx.prepare(
+            "UPDATE packs SET settled=0 WHERE id IN (SELECT m.pack_id FROM pack_members m
+             JOIN files f ON f.path=m.path OR f.key=m.key AND f.source=m.source WHERE f.id=?)",
+        )?;
+        for (id, path) in std::mem::take(vanished) {
+            if unsettle.execute([id])? > 0 || !whole && archived(&existing[&path].source) {
+                vanished.push((id, path));
+            } else {
+                gone.push((id, path));
+            }
         }
+        drop(unsettle);
         tx.commit()?;
         Ok(gone)
     }
 
-    /// Reads from the packs, the latest first, the logs that no agent's file
-    /// holds: those that the index lacks, those of `vanished`, and those that
-    /// an earlier parser or an older copy gave their rows.
+    /// Failed packs must stay unsettled so the next refresh retries them.
     pub(super) fn settle_packs(
         &mut self,
         vanished: &[(i64, String)],
         deadline: Option<Instant>,
         report: &mut Refresh,
     ) -> Result<()> {
-        let mut packs = known(&self.db)?;
-        packs.retain(|pack| pack.settled != settled());
-        if packs.is_empty() {
+        let unsettled = "SELECT count(*) FROM packs WHERE settled<>?";
+        if self
+            .db
+            .query_row(unsettled, [settled()], |r| r.get::<_, i64>(0))?
+            == 0
+        {
             return Ok(());
         }
-        let vanished: HashSet<&str> = vanished.iter().map(|(_, path)| path.as_str()).collect();
-        let live = Live::read(&self.db, &vanished)?;
-        for pack in packs {
+        let vanished = serde_json::to_string(&Vec::from_iter(vanished.iter().map(|(id, _)| id)))?;
+        for (id, path) in self.elsewhere(&vanished)? {
             if deadline.is_some_and(|d| Instant::now() >= d) {
-                report.leave(&pack.path);
+                report.leave(Path::new(&path));
                 return Ok(());
             }
-            let mut problem = None;
-            if !self.settle_pack(&pack, &vanished, &live, deadline, report, &mut problem)? {
-                return Ok(());
-            }
-            if let Some(reason) = problem
-                && !report.problems.iter().any(|(path, ..)| *path == pack.path)
-            {
-                report
-                    .problems
-                    .push((pack.path, Status::Unreadable, reason));
+            self.delete_file(id)?;
+        }
+        let mut failed = HashSet::new();
+        for agent in AGENTS {
+            let wanted = self.wanted(agent, &vanished)?;
+            for logs in wanted.chunk_by(|a, b| a.pack == b.pack) {
+                let path = &logs[0].path;
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    report.leave(path);
+                    return Ok(());
+                }
+                let mut fail = |report: &mut Refresh, status, reason| {
+                    if failed.insert(logs[0].pack)
+                        && !report.problems.iter().any(|(file, ..)| file == path)
+                    {
+                        report.problems.push((path.clone(), status, reason));
+                    }
+                };
+                let hash = expected(&self.db, path)?;
+                let read = Reader::open(path).and_then(|r| Ok((r.manifest_hash()?, r)));
+                let mut reader = match read {
+                    Ok((found, reader)) if hash == found => reader,
+                    Ok(_) => {
+                        fail(report, Status::Missing, REPLACED.into());
+                        continue;
+                    }
+                    Err(e) => {
+                        fail(report, Status::Unreadable, e.root_cause().to_string());
+                        continue;
+                    }
+                };
+                for log in logs {
+                    let copy = &log.copy;
+                    if let Err(e) = reader.sound(copy.offset, copy.length) {
+                        fail(report, Status::Unreadable, e.to_string());
+                        continue;
+                    }
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        report.leave(path);
+                        return Ok(());
+                    }
+                    let (kind, name) = (RootKind::Agent(agent), Path::new(&log.name));
+                    let member = Member::new(log.pack, &mut reader, copy);
+                    let old = FileMeta::named(&self.db, &log.name)?;
+                    let indexed = self.index_member(kind, name, member, old.as_ref(), deadline)?;
+                    let coverage = indexed.coverage;
+                    report.add(name, indexed);
+                    if coverage == FileCoverage::BudgetExhausted {
+                        report.leave(name);
+                        return Ok(());
+                    }
+                }
             }
         }
+        self.db.execute(
+            "UPDATE packs SET settled=? WHERE id NOT IN (SELECT value FROM json_each(?))",
+            params![settled(), serde_json::to_string(&failed)?],
+        )?;
         Ok(())
     }
 
-    /// Returns whether time was left. `problem` is the first reason why the
-    /// pack could not be read.
-    fn settle_pack(
-        &mut self,
-        pack: &Known,
-        vanished: &HashSet<&str>,
-        live: &Live,
-        deadline: Option<Instant>,
-        report: &mut Refresh,
-        problem: &mut Option<String>,
-    ) -> Result<bool> {
-        let members: Vec<(String, String, Held)> = self
+    /// A missing manifest after an interrupted upgrade cannot prove a path superseded.
+    fn elsewhere(&self, vanished: &str) -> Result<Vec<(i64, String)>> {
+        let sql = format!(
+            "SELECT f.id,f.path FROM files f
+             WHERE (f.pack_id IN (SELECT id FROM packs WHERE sealed_at<>'')
+                OR f.id IN (SELECT value FROM json_each(?1)) AND EXISTS
+                   (SELECT 1 FROM pack_members m WHERE f.path=m.path OR f.key=m.key AND f.source=m.source))
+              AND f.path NOT IN (SELECT path FROM ({WANTED}))"
+        );
+        let files = self
             .db
-            .prepare_cached("SELECT path,source,byte_off,byte_len,modified,emptied FROM pack_members WHERE pack_id=? ORDER BY byte_off")?
-            .query_map([pack.id], |r| {
-                let held = Held {
-                    offset: r.get(2)?,
-                    length: r.get(3)?,
-                    modified: r.get(4)?,
-                    emptied: r.get(5)?,
-                };
-                Ok((r.get(0)?, r.get(1)?, held))
+            .prepare(&sql)?
+            .query_map([vanished], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(files)
+    }
+
+    fn wanted(&self, agent: &'static Adapter, vanished: &str) -> Result<Vec<Wanted>> {
+        let sql = format!(
+            "SELECT m.pack_id,m.pack_path,m.path,m.byte_off,m.byte_len,m.modified,m.emptied FROM ({WANTED}) m
+             LEFT JOIN files f ON f.path=m.path AND f.pack_id=m.pack_id AND f.parser=?3 AND f.status<>'budget_exhausted'
+             WHERE m.source=?2 AND f.id IS NULL ORDER BY m.sealed_at DESC,m.pack_path,m.byte_off"
+        );
+        let version = RootKind::Agent(agent).version();
+        let wanted = self
+            .db
+            .prepare(&sql)?
+            .query_map(params![vanished, agent.name, version], |r| {
+                Ok(Wanted {
+                    pack: r.get(0)?,
+                    path: PathBuf::from(r.get::<_, String>(1)?),
+                    name: r.get(2)?,
+                    copy: Copy {
+                        offset: r.get(3)?,
+                        length: r.get(4)?,
+                        modified: r.get(5)?,
+                        emptied: r.get(6)?,
+                    },
+                })
             })?
             .collect::<rusqlite::Result<_>>()?;
-        let mut reader: Option<RefCell<Reader>> = None;
-        let mut settled_now = true;
-        for (name, source, held) in members {
-            let path = Path::new(&name);
-            let kind = RootKind::named(&source).context("unknown agent in pack_members")?;
-            let file = FileMeta::named(&self.db, &name)?;
-            // The agent's file is read, or lies under a root that is not now.
-            if (file.as_ref()).is_some_and(|f| f.pack.is_none() && !vanished.contains(&*name)) {
-                continue;
-            }
-            let copy = latest(&self.db, &source, &name)?;
-            let replaced = live.moved(&source, path) || matches!(copy, Some((_, false)));
-            if !replaced && copy != Some((pack.id, true)) {
-                continue;
-            }
-            if deadline.is_some_and(|d| Instant::now() >= d) {
-                report.leave(path);
-                return Ok(false);
-            }
-            if replaced {
-                if let Some(file) = file {
-                    self.delete_file(file.id)?;
-                }
-                continue;
-            }
-            let reader = match &reader {
-                Some(reader) => reader,
-                None => match open_known(&pack.path, &pack.look)
-                    .and_then(|file| Ok(Table::read(&file)?.reader(file)))
-                {
-                    Ok(opened) => reader.insert(RefCell::new(opened)),
-                    Err(e) => {
-                        problem.get_or_insert(format!("{e:#}"));
-                        return Ok(true);
-                    }
-                },
-            };
-            let member = Member::new(pack.id, &pack.sealed_at, reader, held);
-            if file.as_ref().is_some_and(|f| f.describes(kind, &member)) {
-                continue;
-            }
-            let indexed = self.index_member(kind, path, &member, file.as_ref(), deadline)?;
-            let coverage = indexed.coverage;
-            if let Some(reason) = report.add(path, indexed) {
-                problem.get_or_insert(reason);
-                settled_now = false;
-            }
-            if coverage == FileCoverage::BudgetExhausted {
-                return Ok(false);
-            }
-        }
-        if settled_now {
-            self.db.execute(
-                "UPDATE packs SET settled=? WHERE id=?",
-                [settled(), pack.id],
-            )?;
-        }
-        Ok(true)
+        Ok(wanted)
     }
 }

@@ -37,10 +37,14 @@ fn original(lines: &str) -> String {
 }
 
 fn empty_all(agent: &Adapter, data: &str) -> (String, u64) {
-    let mut emptying = Emptying::new(data.as_bytes(), rules(agent.name));
-    let mut stored = String::new();
-    emptying.read_to_string(&mut stored).unwrap();
-    (stored, emptying.values)
+    let rules = rules(agent.name);
+    let (mut stored, mut values) = (String::new(), 0);
+    for line in data.split_inclusive('\n') {
+        let mut line = line.as_bytes().to_vec();
+        values += emptied(&mut line, &mut Vec::new(), &rules).unwrap();
+        stored += str::from_utf8(&line).unwrap();
+    }
+    (stored, values)
 }
 
 // Rules: archive_emptied
@@ -54,11 +58,7 @@ fn only_the_opaque_reasoning_of_each_agent_is_emptied() {
     ] {
         let original = original(lines);
         let expected = original.replace(VALUE, "");
-        assert_eq!(empty_all(agent, &original), (expected.clone(), values));
-        let prove = |stored: &str| {
-            prove(original.as_bytes(), stored.as_bytes(), &rules(agent.name)).unwrap()
-        };
-        assert_eq!(prove(&expected), Some(values));
+        assert_eq!(empty_all(agent, &original), (expected, values));
     }
 }
 
@@ -66,9 +66,9 @@ fn only_the_opaque_reasoning_of_each_agent_is_emptied() {
 #[test]
 fn the_proof_refuses_any_other_difference() {
     let original = original(CLAUDE_LINES);
-    let (stored, _) = empty_all(&CLAUDE, &original);
-    let prove =
-        |stored: &str| prove(original.as_bytes(), stored.as_bytes(), &rules(CLAUDE.name)).unwrap();
+    let line = original.split_inclusive('\n').next().unwrap();
+    let stored = line.replace(VALUE, "");
+    let rules = rules(CLAUDE.name);
     for (from, to) in [
         // Another value emptied, or one of the values only shortened or left.
         (
@@ -84,15 +84,17 @@ fn the_proof_refuses_any_other_difference() {
         ("1.0", "1.00"),
         (r"caf\u00e9", "café"),
         (r#""type":"assistant", "#, r#""type":"assistant","#),
-        // Text changed, added, or missing in a line, and lines missing.
         ("plan", "plane"),
         ("plan", "plam"),
         (r#""signature":"kept"}"#, r#""signature":"kept"} "#),
         (r#""signature":"kept"}"#, r#""signature":"kept""#),
-        (stored.lines().last().unwrap(), ""),
     ] {
         let other = stored.replacen(from, to, 1);
         assert_ne!(other, stored, "{from}");
-        assert_eq!(prove(&other), None, "{from} to {to}");
+        assert_eq!(
+            proved(line.as_bytes(), other.as_bytes(), &rules),
+            None,
+            "{from} to {to}"
+        );
     }
 }

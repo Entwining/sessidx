@@ -890,6 +890,7 @@ dependencies = [
  "clap",
  "hex",
  "jiff",
+ "libc",
  "regex",
  "rusqlite",
  "serde",

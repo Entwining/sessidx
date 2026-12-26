@@ -4,7 +4,7 @@ use super::{pool::Pool, read::*, *};
 #[test]
 fn a_job_that_panics_is_answered_and_its_thread_goes_on() {
     std::thread::scope(|scope| {
-        let mut pool = Pool::start(scope, 1, |job: u32| {
+        let mut pool = Pool::start(scope, 1, |job: u32, _| {
             assert_ne!(job, 1, "a synthetic panic");
             job
         });
@@ -24,7 +24,7 @@ fn the_job_that_comes_first_in_the_scan_is_run_first() {
     let (go, wait) = std::sync::mpsc::channel();
     let wait = &std::sync::Mutex::new(wait);
     std::thread::scope(|scope| {
-        let mut pool = Pool::start(scope, 1, |job: u32| {
+        let mut pool = Pool::start(scope, 1, |job: u32, _| {
             wait.lock().unwrap().recv().unwrap();
             job
         });
@@ -95,13 +95,13 @@ fn piece(lines: i64) -> Piece {
     Piece {
         key: (0, 0),
         file: Arc::new(SelectedFile {
+            roots: Arc::default(),
             transcript_id: 1,
             path: "log".into(),
             agent: crate::adapters::CLAUDE.name.into(),
             dev: 0,
             inode: 0,
             pack: None,
-            length: 0,
             last: i64::MAX,
         }),
         rows: (1..=lines).map(row).collect(),
@@ -130,13 +130,14 @@ fn a_part_with_a_record_that_cannot_be_printed_is_not_whole() {
     assert_eq!(records(&part), 1);
 }
 
-/// Rules: docs/formats.md `source_read`, `grep_waiting`.
+// Rules: source_read, grep_waiting
 #[test]
 fn a_source_that_cannot_be_read_is_named_behind_another_cause() {
     let search = search(9, Instant::now() + Duration::from_secs(60));
     let named = |file: &str| {
         Err(crate::query::ranges::unreadable_pack(
             file.as_ref(),
+            crate::sources::Status::Unreadable,
             "r".into(),
         ))
     };

@@ -1,4 +1,8 @@
-use super::{SCHEMA_VERSION, Store, WriterLock, derived::create_work_tables, packs::Listing};
+use super::{
+    SCHEMA_VERSION, Store, WriterLock,
+    derived::create_work_tables,
+    packs::{self, Checked},
+};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, ErrorCode};
 use std::{
@@ -90,8 +94,9 @@ impl Store {
         &mut self,
         _lock: &WriterLock,
         reset: bool,
-        packs: Option<&Listing>,
+        packs: &[Checked],
         budgeted: bool,
+        reuse: bool,
     ) -> Result<()> {
         self.db
             .execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;")?;
@@ -106,31 +111,18 @@ impl Store {
             tx.execute_batch(include_str!("../schema.sql"))?;
             tx.commit()?;
         }
-        let emptied = reset && version != 0;
-        if emptied {
+        let replacing = reset && version != 0;
+        if replacing {
             // With foreign keys on, each DROP TABLE first deletes its rows,
             // firing triggers on tables that may already be gone.
             self.db.execute_batch("PRAGMA foreign_keys=OFF;")?;
-            let tx = self.db.transaction()?;
-            // The schema recreates the index identity at random, so that
-            // every earlier cursor is refused instead of resolving to new rows
-            // whose file IDs restart.
-            let objects: Vec<(String, String)> = tx
-                .prepare("SELECT type,name FROM pragma_table_list WHERE schema='main' AND type IN ('view','table','virtual') AND name NOT LIKE 'sqlite_%' ORDER BY type='view' DESC")?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            for (kind, name) in objects {
-                let kind = if kind == "view" { "VIEW" } else { "TABLE" };
-                tx.execute_batch(&format!("DROP {kind} IF EXISTS \"{name}\";"))?;
-            }
-            tx.execute_batch(include_str!("../schema.sql"))?;
-            if let Some(packs) = packs {
-                packs.keep(&tx)?;
-            }
-            tx.commit()?;
+            let result = replace_tables(&mut self.db, packs, reuse);
             self.db.execute_batch("PRAGMA foreign_keys=ON;")?;
+            result.context(
+                "could not update the index; resolve the cause, then run `sessidx index` again",
+            )?;
         }
-        self.lay_out(emptied, budgeted).context(
+        self.lay_out(replacing && !reuse, budgeted).context(
             "the index file is not ready; resolve the cause, then run `sessidx index`, which goes on from here",
         )?;
         // After any change of the page size, for which SQLite would keep the
@@ -191,6 +183,46 @@ impl Store {
     }
 }
 
+fn replace_tables(db: &mut Connection, packs: &[Checked], reuse: bool) -> Result<()> {
+    let tx = db.transaction()?;
+    if !reuse {
+        // A new index identity refuses earlier cursors when file IDs restart.
+        let objects: Vec<(String, String)> = tx
+            .prepare("SELECT type,name FROM pragma_table_list WHERE schema='main' AND type IN ('view','table','virtual') AND name NOT LIKE 'sqlite_%' ORDER BY type='view' DESC")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (kind, name) in objects {
+            let kind = if kind == "view" { "VIEW" } else { "TABLE" };
+            tx.execute_batch(&format!("DROP {kind} IF EXISTS \"{name}\";"))?;
+        }
+    } else {
+        // The old catalog has no manifest hashes. Compare archived records
+        // before trusting even a file at the same pack ID and offset.
+        tx.execute_batch(
+            "ALTER TABLE files ADD COLUMN key TEXT NOT NULL DEFAULT '';
+             UPDATE files SET status='budget_exhausted',reason=NULL,stamp='' WHERE pack_id IS NOT NULL;
+             DROP TABLE pack_members;
+             DROP TABLE packs;",
+        )?;
+        let files = tx
+            .prepare("SELECT id,source,path FROM files")?
+            .query_map([], |r| <(i64, String, String)>::try_from(r))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut set = tx.prepare("UPDATE files SET key=? WHERE id=?")?;
+        for (id, agent, path) in files {
+            set.execute((packs::key(&agent, &path), id))?;
+        }
+    }
+    tx.execute_batch(include_str!("../schema.sql"))?;
+    for (id, path, hash) in packs {
+        tx.execute(
+            "INSERT INTO packs(id,path,manifest_hash) VALUES (?,?,?)",
+            (id, path.to_string_lossy(), hash),
+        )?;
+    }
+    Ok(tx.commit()?)
+}
+
 fn page_size(db: &Connection) -> Result<i64> {
     Ok(db.query_row("PRAGMA page_size", [], |r| r.get(0))?)
 }
@@ -228,7 +260,7 @@ pub(super) fn schema_version(db: &Connection, path: &Path, replacing: bool) -> R
     );
     anyhow::ensure!(
         replacing,
-        "an earlier Sessidx wrote this index; run `sessidx index`. It takes minutes for a long history; if it is cut off, run it again"
+        "an earlier Sessidx wrote this index; run `sessidx index`. Rebuilding a long history can take minutes. If interrupted, run it again"
     );
     Ok(version)
 }

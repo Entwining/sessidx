@@ -15,8 +15,8 @@ use derived::{delete_file, settle};
 pub(crate) use files::Look;
 use files::{FileCoverage, FileMeta, IndexedFile};
 pub use lock::WriterLock;
-pub(crate) use packs::open_known;
-use packs::{Listing, replace_moved};
+pub(crate) use packs::key as log_key;
+use packs::{Listing, recheck_moved};
 pub use rollups::{DAILY_COUNTS, PROGRAM_COUNTS, Rollup};
 use rusqlite::{Connection, config::DbConfig};
 use schema::schema_version;
@@ -188,8 +188,7 @@ impl Store {
         WriterLock::acquire(&self.path, deadline)
     }
 
-    /// Refreshes as `index` does: `full`, or an earlier schema, has the index
-    /// replaced.
+    /// Refreshes as `index` does. Only `full` always replaces an existing index.
     pub fn refresh(
         &mut self,
         roots: &[Root],
@@ -205,7 +204,17 @@ impl Store {
         // follow one another.
         let version = schema_version(&self.db, &self.path, true)?;
         let reset = full || (version != 0 && version != SCHEMA_VERSION);
-        self.refresh_locked(&lock, roots, reset, budget, deadline)
+        // The walk fills the directory cache. The catalog and file keys can
+        // be rebuilt in place. Rule: docs/formats.md `schema_replacement`.
+        let reuse = !full
+            && budget.is_none()
+            && (version, SCHEMA_VERSION) == (19, 20)
+            && self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM files WHERE records_indexed>0)",
+                [],
+                |r| r.get(0),
+            )?;
+        self.refresh_locked(&lock, roots, reset, reuse, deadline)
     }
 
     /// Refreshes within `budget`, then begins the read transaction a query
@@ -220,7 +229,7 @@ impl Store {
                 // Another Sessidx can have written the index since this one
                 // opened it.
                 schema_version(&self.db, &self.path, false)?;
-                self.refresh_locked(lock, roots, false, Some(budget), deadline)?
+                self.refresh_locked(lock, roots, false, false, deadline)?
             }
             None => self.busy_refresh(roots)?,
         };
@@ -233,7 +242,7 @@ impl Store {
         lock: &WriterLock,
         roots: &[Root],
         reset: bool,
-        budget: Option<Duration>,
+        reuse: bool,
         deadline: Option<Instant>,
     ) -> Result<Refresh> {
         let known = self.known_directories(reset)?;
@@ -241,7 +250,7 @@ impl Store {
         // are walked. Neither read depends on the other.
         let (discovered, metadata) = std::thread::scope(|scope| {
             let walk = scope.spawn(|| discovery::files(roots, &known));
-            let metadata = self.load_existing(reset);
+            let metadata = self.load_existing(reset && !reuse);
             (walk.join().expect("discovery worker panicked"), metadata)
         });
         let discovery::Discovered {
@@ -250,27 +259,30 @@ impl Store {
             signs,
             listed,
         } = discovered?;
-        let (existing, rebuild_paths) = metadata?;
+        let (mut existing, rebuild_paths) = metadata?;
         let held = |root: &Path| {
-            if reset {
-                rebuild_paths
-                    .iter()
-                    .any(|path| Path::new(path).starts_with(root))
-            } else {
-                existing
-                    .keys()
-                    .any(|path| Path::new(path).starts_with(root))
-            }
+            rebuild_paths
+                .iter()
+                .chain(existing.keys())
+                .any(|path| Path::new(path).starts_with(root))
         };
         // A missing session directory that never held indexed files is one this
         // user does not have; one that did (moved, unmounted) leaves its rows
         // unverified. A root that could not be checked may hold anything.
         let mut observed = observe(&self.path, roots, presence, signs, held);
         let mut packs = self.list_packs()?;
-        if reset {
-            refuse_reset(&observed, packs.as_ref())?;
+        let checked = if reset {
+            refuse_reset(&observed, packs.as_ref(), &self.db)?
+        } else {
+            Vec::new()
+        };
+        let reuse = reuse
+            && packs.as_ref().is_none_or(|packs| packs.missing.is_empty())
+            && can_reuse_paths(&existing, &files, roots);
+        if reset && !reuse {
+            existing.clear();
         }
-        self.initialize(lock, reset, packs.as_ref(), budget.is_some())?;
+        self.initialize(lock, reset, &checked, deadline.is_some(), reuse)?;
         if reset {
             packs = self.list_packs()?;
         }
@@ -278,12 +290,8 @@ impl Store {
         // the writer's upserts name unique indexes as their conflict targets;
         // it reports the work left like a spent budget, and `index` builds
         // the indexes.
-        let reconciled = self.reconcile_definitions(budget.is_none())?;
-        let deadline = if reconciled.pending_indexes {
-            Some(Instant::now())
-        } else {
-            deadline
-        };
+        let reconciled = self.reconcile_definitions(deadline.is_none())?;
+        let deadline = reconciled.pending_indexes.then(Instant::now).or(deadline);
         let mut report = Refresh::default();
         // Paths are compared as bytes, because hashing the parts of each is much
         // slower.
@@ -329,7 +337,7 @@ impl Store {
         }
         vanished.sort_by_key(|(id, _)| *id);
         let (stale_files, current) = partition_stale_parser(&files, &existing);
-        self.index_files(&current, &existing, deadline, &mut report)?;
+        self.index_files(&current, roots, &existing, deadline, &mut report)?;
         let whole = match &packs {
             Some(packs) => {
                 packs.report(&mut report);
@@ -341,14 +349,13 @@ impl Store {
         // first, and within the same budget, because each deletion is a
         // transaction that cannot be interrupted. Rule: docs/formats.md
         // `refresh_budget`.
-        let source = |path: &str| existing[path].source.clone();
-        let gone = self.keep_packed(&mut vanished, source, whole)?;
+        let gone = self.keep_packed(&mut vanished, &existing, whole)?;
         self.delete_files(gone, &existing, deadline, &mut report)?;
-        self.index_files(&stale_files, &existing, deadline, &mut report)?;
+        self.index_files(&stale_files, roots, &existing, deadline, &mut report)?;
         self.settle_packs(&vanished, deadline, &mut report)?;
         self.keep_directories(listed)?;
         self.fill_directories(roots, deadline)?;
-        if budget.is_none() {
+        if deadline.is_none() {
             self.maintenance(reconciled.changed_indexes)?;
         }
         report.parse_errors = parse_errors(&self.db)?;
@@ -481,6 +488,7 @@ impl Store {
     fn index_files(
         &mut self,
         files: &[&DiscoveredFile],
+        roots: &[Root],
         existing: &HashMap<String, FileMeta>,
         deadline: Option<Instant>,
         report: &mut Refresh,
@@ -491,23 +499,21 @@ impl Store {
                 break;
             }
             let path = file.path.to_string_lossy();
-            // One that is back in place of its copy in a pack.
-            let packed = match existing.get(path.as_ref()) {
-                Some(_) => None,
-                None => {
-                    replace_moved(&self.db, file.source.name(), &file.path)?;
-                    FileMeta::named(&self.db, &path)?
+            let live = existing.get(path.as_ref());
+            let source = file.source.name();
+            if live.is_none_or(|old| old.source != source) {
+                if let Some(old) = live {
+                    recheck_moved(&self.db, &old.source, &path)?;
                 }
+                recheck_moved(&self.db, source, &path)?;
+            }
+            // One that is back in place of its copy in a pack.
+            let packed = match live {
+                Some(_) => None,
+                None => FileMeta::named(&self.db, &path)?,
             };
-            let cached = existing.get(path.as_ref()).or(packed.as_ref());
-            let Some(result) = self.index_file(
-                file.source,
-                &file.path,
-                file.meta.as_ref(),
-                cached,
-                deadline,
-            )?
-            else {
+            let cached = live.or(packed.as_ref());
+            let Some(result) = self.index_file(file, roots, cached, deadline)? else {
                 // The agent archived or deleted the log after the walk listed
                 // it, so the next walk finds where it is. Rule: docs/formats.md
                 // `moved_log`.
@@ -531,8 +537,29 @@ impl Store {
     }
 }
 
+/// SQLite distinguishes spellings that Path treats as equal. A vanished log
+/// can go through normal refresh only if the walk covered its root.
+fn can_reuse_paths(
+    existing: &HashMap<String, FileMeta>,
+    files: &[DiscoveredFile],
+    roots: &[Root],
+) -> bool {
+    let discovered: HashSet<&Path> = files.iter().map(|f| f.path.as_path()).collect();
+    existing.keys().all(|path| {
+        let path = Path::new(path);
+        match discovered.get(path) {
+            Some(found) => found.as_os_str() == path.as_os_str(),
+            None => roots.iter().any(|root| path.starts_with(&root.path)),
+        }
+    })
+}
+
 /// Refuses a rebuild that would drop the rows that keep later refreshes stale.
-fn refuse_reset(observed: &[Observed], packs: Option<&Listing>) -> Result<()> {
+fn refuse_reset(
+    observed: &[Observed],
+    packs: Option<&Listing>,
+    db: &Connection,
+) -> Result<Vec<packs::Checked>> {
     for seen in observed {
         let (source, path) = (seen.root.source.name(), seen.root.path.display());
         match &seen.presence {
@@ -545,7 +572,7 @@ fn refuse_reset(observed: &[Observed], packs: Option<&Listing>) -> Result<()> {
             _ => {}
         }
     }
-    packs.map_or(Ok(()), Listing::refuse_reset)
+    packs.map_or_else(|| Ok(Vec::new()), |packs| packs.refuse_reset(db))
 }
 
 /// Pairs each root with what was seen of it. A shell log is one file the user

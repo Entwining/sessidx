@@ -3,6 +3,7 @@ use crate::{
     normalize::stored_time,
     output::{Print, number, push_block, time},
     redaction::redact,
+    sources::Status,
 };
 use jiff::Timestamp;
 use serde::Serialize;
@@ -173,10 +174,10 @@ pub struct Coverage {
     /// The source that this first cause lies in, if it is a whole one.
     pub unavailable_source: Option<std::path::PathBuf>,
     /// Source errors found by a page after its refresh.
-    pub unreadable: std::collections::BTreeMap<std::path::PathBuf, String>,
+    pub unreadable: std::collections::BTreeMap<std::path::PathBuf, (Status, String)>,
     pub records: usize,
     pub bytes: u64,
-    /// How many frames of packs `grep` decoded, which no output states.
+    /// Frames decoded for records, excluding manifest checks after a mismatch.
     pub decoded_frames: usize,
     /// `end.not_recorded`: what the answer took that an agent never writes.
     pub not_recorded: std::collections::BTreeMap<String, Vec<&'static str>>,
@@ -197,9 +198,10 @@ impl Coverage {
     /// Notes the source that an error of the answer lies in, if it is a whole
     /// one, and returns its file. Rule: docs/formats.md `source_read`.
     pub(super) fn source_of(&mut self, error: &anyhow::Error) -> Option<std::path::PathBuf> {
-        let Unreadable { file, reason, .. } = error.downcast_ref()?;
-        (self.unreadable.entry(file.clone())).or_insert_with(|| reason.clone());
-        Some(file.clone())
+        let cause = error.downcast_ref::<Unreadable>()?;
+        let slot = self.unreadable.entry(cause.file.clone());
+        slot.or_insert_with(|| (cause.status, cause.reason.clone()));
+        Some(cause.file.clone())
     }
 }
 
