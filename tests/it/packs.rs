@@ -296,6 +296,21 @@ fn a_log_is_read_from_its_pack_once_its_file_is_gone() {
     assert_eq!(grep(&mut store, words), found);
 }
 
+// Rules: packed_log
+#[test]
+fn a_log_that_is_back_shorter_than_its_packed_copy_keeps_no_more_rows() {
+    let home = Home::new();
+    let log = [claude("one", ""), claude("two", "")];
+    home.write(CLAUDE_LOG, lines(&log));
+    home.pack();
+    home.delete();
+    let mut store = home.store("index.db", true);
+    home.settle(&mut store);
+    home.write(CLAUDE_LOG, lines(&log[..1]));
+    home.settle(&mut store);
+    home.assert_fresh(&store);
+}
+
 // Rules: packed_places
 #[test]
 fn a_log_that_is_not_the_one_packed_is_read_again_whole() {
