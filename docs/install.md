@@ -44,9 +44,11 @@ Sessidx finds each supported agent's sessions in their [default directories](cli
 
 ## Keep history searchable
 
-When an agent deletes an old session file, Sessidx drops its rows too, and the session is no longer searchable, unless [`sessidx archive pack`](cli.md#archive) copied it before. That command keeps compressed copies of logs idle for 90 days, which stay searchable and can be restored, but which the agent cannot continue. It covers Claude Code, Codex, Pi, and GitHub Copilot CLI. OpenCode keeps all its sessions in one database and Antigravity CLI keeps part of each session in one, so copying files would not keep a whole session of either.
+Keep your original logs and hold off on `sessidx archive pack` while we evaluate changes to how it writes packs. Once an agent deletes a session, Sessidx needs a readable archived copy to find it. The archive excludes Antigravity CLI and OpenCode 2 sessions.
 
-Claude Code deletes transcripts older than [`cleanupPeriodDays`](https://code.claude.com/docs/en/claude-directory#cleaned-up-automatically), 30 days by default. Raise it to keep a longer searchable history. To archive those sessions, set it well above 90 and run `sessidx archive pack` regularly, because a session deleted before it has been idle for 90 days never reaches the archive. Transcripts of sessions you started in Claude Desktop or Cowork, or most recently continued there, are kept at any age by default.
+To keep Claude Code transcripts longer, raise [`cleanupPeriodDays`](https://code.claude.com/docs/en/claude-directory#cleaned-up-automatically) from its default of 30 days. Transcripts of sessions you started in Claude Desktop or Cowork, or most recently continued there, are kept at any age by default.
+
+Keep any packs you already have. Use the current release to [restore a session](cli.md#pack-verify-restore) with `sessidx archive restore SESSION_ID --to DIR`. Choose an empty directory outside the agents' session directories. Packs and restored files are unredacted, so keep both private. The agent cannot resume a session from files that omit signatures or encrypted reasoning.
 
 ## Build from source
 
