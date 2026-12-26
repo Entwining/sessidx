@@ -36,7 +36,7 @@ brew upgrade sessidx
 
 This updates the program and the linked skill together. Sessidx never updates itself.
 
-When the index tables change, queries ask you to run `sessidx index`. Use your usual options and leave [existing packs](cli.md#reading-archived-sessions) in place. You can upgrade directly from 0.0.28 or 0.0.29 and Sessidx may [reuse rows for unchanged logs](cli.md#refresh). A rebuild can take as long as the first index.
+When upgrading to 0.0.30, run `sessidx index` once on each Mac before querying. Use your usual sources and keep all [existing packs](cli.md#reading-archived-sessions) in place. Sessidx can [reuse rows for unchanged logs](cli.md#refresh) from 0.0.28 or 0.0.29. Rebuilding an older index can take as long as the first index. If interrupted, repeat the same command without adding `--full`.
 
 Nothing runs in the background. Each query refreshes the index with a two-second budget. After a change to how Sessidx reads logs, answers stay incomplete until it catches up. `sessidx index` finishes the work without that time limit.
 
@@ -46,11 +46,21 @@ Sessidx finds each supported agent's sessions in their [default directories](cli
 
 ## Keep history searchable
 
-Keep your original logs and hold off on `sessidx archive pack` while we evaluate changes to how it writes packs. Once an agent deletes a session, Sessidx needs a readable archived copy to find it. The archive excludes Antigravity CLI and OpenCode 2 sessions.
+Keep your original logs. If an agent deletes a log that you archived, Sessidx reads the latest archived copy automatically. You can still use `sessidx search` and `sessidx show` without restoring any files.
 
-To keep Claude Code transcripts longer, raise [`cleanupPeriodDays`](https://code.claude.com/docs/en/claude-directory#cleaned-up-automatically) from its default of 30 days. Transcripts of sessions you started in Claude Desktop or Cowork, or most recently continued there, are kept at any age by default.
+When you run [`sessidx archive pack`](cli.md#archive), it copies Claude Code, Codex, Pi, and GitHub Copilot CLI sessions whose files have all been idle for at least 90 days. It leaves the originals in place. Antigravity CLI and OpenCode 2 sessions stay searchable only as long as the agents keep them.
 
-Keep all existing packs under their original names. A session can have files in several packs. Use the current release to [restore a session](cli.md#pack-verify-restore) with `sessidx archive restore SESSION_ID --to DIR`. Choose an empty directory outside the agents' session directories. Packs and restored files are unredacted, so keep both private. The agent cannot resume a session from files that omit signatures or encrypted reasoning.
+Claude Code normally deletes transcripts after 30 days. To give yourself time to archive them, set [`cleanupPeriodDays`](https://code.claude.com/docs/en/claude-directory#cleaned-up-automatically) well above 90. Transcripts of sessions you started in Claude Desktop or Cowork, or most recently continued there, are kept at any age by default.
+
+For `archive pack`, point each `--root` you want to pack at a directory or a link to one, and set `--archive` to a directory outside the session roots. Choose the directory containing Claude Code projects or GitHub Copilot CLI sessions. Sessidx does not follow links inside the root. A link can keep a whole session out of the pack. If `archive pack` reports the link in `left`, it exits with code 2 even if it saved a compressed log beside the link. Use directories you trust, since replacing a parent directory with a link during a run can redirect a read.
+
+After `sessidx archive pack`, check that the final `end` record has `"complete": true` and `"left": []`. If the record is missing or reports a problem, keep the originals, resolve any reported errors and retry when the sessions are idle.
+
+Back up every pack under its original name, even after an interrupted run. Files from one session can span several packs. For a custom archive, repeat `--archive DIR` with `archive verify` and `archive restore`. These commands do not remember the location. `sessidx archive verify` checks each pack present and cannot detect a missing pack or a valid replacement.
+
+To [restore a session](cli.md#pack-verify-restore), run `sessidx archive restore SESSION_ID --to DIR` with the main session ID and a new or empty directory outside the agents' session directories. If a manifest is unreadable, you can still restore an intact pack by giving its file name in place of the ID.
+
+**Packs and restored files are unredacted.** Keep both private. An agent cannot resume a session from files that omit signatures or encrypted reasoning.
 
 ## Build from source
 

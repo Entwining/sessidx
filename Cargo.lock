@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "sessidx"
-version = "0.0.29"
+version = "0.0.30"
 dependencies = [
  "anyhow",
  "brush-parser",

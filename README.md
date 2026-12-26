@@ -90,7 +90,7 @@ $ sessidx sql "SELECT agent, text FROM events WHERE kind = 'tool_call' AND ok = 
 
 ## Keep old sessions
 
-For now, keep your original logs and wait before making new packs. Claude Code normally deletes transcripts after 30 days. You can [raise that limit or restore an archived session](docs/install.md#keep-history-searchable).
+Keep your original logs. `sessidx archive pack` copies supported sessions after 90 days of inactivity. If the agent later deletes a log, you can still search and read the archived copy. Claude Code normally deletes transcripts after 30 days. You can [extend that period or restore an archived session](docs/install.md#keep-history-searchable).
 
 ## How it stays accurate
 
