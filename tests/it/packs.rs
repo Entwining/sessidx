@@ -1294,6 +1294,9 @@ fn a_log_packed_by_a_relative_path_is_the_one_an_absolute_path_finds() {
     assert_eq!(rows[0]["path"], json!(directory.join(CLAUDE_LOG)));
     assert_eq!(run(&relative, &query)[0], rows[0]);
     assert_eq!(run(&up, &query)[0], rows[0]);
+    let doubled = format!("/{}", absolute[0].path.display());
+    let doubled = run(&root(doubled.into()), &query);
+    assert_eq!((doubled.len(), &doubled[0]), (2, &rows[0]));
 
     // A link stays in the path, as in the indexes there are.
     std::os::unix::fs::symlink(directory.join(".claude"), directory.join("link")).unwrap();

@@ -66,7 +66,7 @@ fn read_store(adapter: &'static Adapter, made: &Path) {
         .collect();
     let database = build_database(adapter, &roots);
     build_directories(adapter, &roots);
-    let files = discovery::files(&roots).unwrap().files;
+    let files = discovery::files(&roots, &Default::default()).unwrap().files;
     assert!(!files.is_empty(), "{name}");
     let logs: Vec<(PathBuf, String)> = files
         .iter()

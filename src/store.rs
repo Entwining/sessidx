@@ -1,6 +1,7 @@
 mod derived;
 mod directories;
 mod files;
+mod listed;
 mod lock;
 mod packs;
 mod rollups;
@@ -22,6 +23,7 @@ use schema::schema_version;
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsStr,
     fs::{self, OpenOptions},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -29,7 +31,7 @@ use std::{
 };
 
 pub const MAX_RECORD: usize = 16 * 1024 * 1024;
-pub const SCHEMA_VERSION: i64 = 19;
+pub const SCHEMA_VERSION: i64 = 20;
 /// The version of what every parser shares in how records become rows:
 /// normalization, redaction, outcomes, denials, shell sites, and the rows of
 /// each item. Each adapter has its own beside it. A file indexed by another
@@ -234,10 +236,11 @@ impl Store {
         budget: Option<Duration>,
         deadline: Option<Instant>,
     ) -> Result<Refresh> {
+        let known = self.known_directories(reset)?;
         // The writer lock keeps the metadata snapshot stable while the roots
         // are walked. Neither read depends on the other.
         let (discovered, metadata) = std::thread::scope(|scope| {
-            let walk = scope.spawn(|| discovery::files(roots));
+            let walk = scope.spawn(|| discovery::files(roots, &known));
             let metadata = self.load_existing(reset);
             (walk.join().expect("discovery worker panicked"), metadata)
         });
@@ -245,6 +248,7 @@ impl Store {
             mut files,
             presence,
             signs,
+            listed,
         } = discovered?;
         let (existing, rebuild_paths) = metadata?;
         let held = |root: &Path| {
@@ -261,7 +265,7 @@ impl Store {
         // A missing session directory that never held indexed files is one this
         // user does not have; one that did (moved, unmounted) leaves its rows
         // unverified. A root that could not be checked may hold anything.
-        let observed = observe(&self.path, roots, presence, signs, held);
+        let mut observed = observe(&self.path, roots, presence, signs, held);
         let mut packs = self.list_packs()?;
         if reset {
             refuse_reset(&observed, packs.as_ref())?;
@@ -281,7 +285,9 @@ impl Store {
             deadline
         };
         let mut report = Refresh::default();
-        let discovered: HashSet<&Path> = files.iter().map(|f| f.path.as_path()).collect();
+        // Paths are compared as bytes, because hashing the parts of each is much
+        // slower.
+        let discovered: HashSet<&OsStr> = files.iter().map(|f| f.path.as_os_str()).collect();
         let roots_where = |wanted: fn(&Presence) -> bool| -> Vec<&Path> {
             observed
                 .iter()
@@ -300,8 +306,8 @@ impl Store {
             .filter(|(path, meta)| {
                 let path = Path::new(path);
                 let under = |roots: &[&Path]| roots.iter().any(|root| path.starts_with(root));
-                (under(&present) || meta.source == shell && !under(&unchecked))
-                    && !discovered.contains(path)
+                !discovered.contains(path.as_os_str())
+                    && (under(&present) || meta.source == shell && !under(&unchecked))
             })
             .map(|(path, meta)| (meta.id, path.clone()))
             .collect();
@@ -309,10 +315,17 @@ impl Store {
         // between two of its reads at neither place. Rule: docs/formats.md
         // `moved_log`.
         if !vanished.is_empty() {
-            let mut found = discovery::files(roots)?.files;
-            found.retain(|file| !discovered.contains(file.path.as_path()));
+            let again = discovery::files(roots, &known)?;
+            let mut found = again.files;
+            found.retain(|file| !discovered.contains(file.path.as_os_str()));
             vanished.retain(|(_, path)| found.iter().all(|file| file.path != Path::new(path)));
             files.extend(found);
+            for (seen, now) in observed.iter_mut().zip(again.presence) {
+                if matches!(seen.presence, Presence::Present) && !matches!(now, Presence::Present) {
+                    (seen.held, seen.presence) = (true, now);
+                    vanished.clear();
+                }
+            }
         }
         vanished.sort_by_key(|(id, _)| *id);
         let (stale_files, current) = partition_stale_parser(&files, &existing);
@@ -333,6 +346,7 @@ impl Store {
         self.delete_files(gone, &existing, deadline, &mut report)?;
         self.index_files(&stale_files, &existing, deadline, &mut report)?;
         self.settle_packs(&vanished, deadline, &mut report)?;
+        self.keep_directories(listed)?;
         self.fill_directories(roots, deadline)?;
         if budget.is_none() {
             self.maintenance(reconciled.changed_indexes)?;

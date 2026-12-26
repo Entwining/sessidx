@@ -145,7 +145,8 @@ impl Roots {
 /// up needs the file system for that, since what is above a link is above its
 /// target, so any other keeps its links. Rule: docs/formats.md `root_absolute`.
 fn absolute(path: &Path) -> Result<PathBuf> {
-    let path = std::path::absolute(path)?;
+    // POSIX lets `//` at the start mean something else, and macOS does not.
+    let path: PathBuf = std::path::absolute(path)?.components().collect();
     if path.components().any(|part| part == Component::ParentDir)
         && let Ok(real) = fs::canonicalize(&path)
     {

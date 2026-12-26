@@ -69,5 +69,4 @@ Change the owner, not a copy. A CLI contract change, which includes renaming or 
 Open, in the order real use suggests:
 
 - What a right answer costs in turns, tokens, and seconds, and which result left the agent without a next step. The repository has no measure for it.
-- A refresh that does not walk every session root when nothing changed. The walk grows with history. Change notifications can drop events, so they would keep the walk as a second path.
 - Waiting for a count or lookup that needs them: Codex rate-limit snapshots, a `count usage --by route` grouping, and Claude Code workflow run files.
