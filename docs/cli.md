@@ -172,7 +172,7 @@ A reference names a record as `SESSION:LINE` and several as `SESSION:A-B`, where
 
 For OpenCode 2, the path is `<database>#<session ID>` and the line is the message's `seq`, which can start at zero and have gaps. An undone turn or a deleted session can invalidate a reference.
 
-`--session`, `sql --bind-session`, and a `show` target take a whole ID, a path, or a `codex://threads/` link, never a prefix. The first two take a reference too and use its session.
+`--session`, `sql --bind-session`, and a `show` target take a whole ID, a path, or a `codex://threads/` link, never a prefix; the error for one names the session when only one ID begins so. The first two take a reference too and use its session.
 
 - A path names one transcript.
 - An ID or a link that names several transcripts with the same parent reads them all, in the order they began. With different parents they are different sessions, as when the ID of a Claude Code subagent repeats: the command fails and lists their paths.

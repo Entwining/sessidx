@@ -266,9 +266,25 @@ fn named(db: &Connection, selector: &str) -> Result<Vec<Named>> {
         })?
         .collect::<rusqlite::Result<_>>()?;
     if named.is_empty() {
+        if let Some(whole) = only_begun(db, id)? {
+            anyhow::bail!(
+                "session selector {selector} names no indexed transcript, because a selector is a whole session ID; the only indexed one that begins with it is {whole}"
+            );
+        }
         return Err(unmatched(selector));
     }
     Ok(named)
+}
+
+/// The session ID that begins with `start`, if only one does. Rule:
+/// docs/formats.md `unmatched_selector`.
+fn only_begun(db: &Connection, start: &str) -> Result<Option<String>> {
+    let mut begun: Vec<String> = db
+        .prepare("SELECT DISTINCT session_id FROM transcripts WHERE session_id>? ORDER BY session_id LIMIT 2")?
+        .query_map([start], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    begun.retain(|id| id.starts_with(start));
+    Ok(begun.pop().filter(|_| begun.is_empty()))
 }
 
 /// The one transcript that holds the record or range of a reference.
