@@ -526,7 +526,7 @@ fn excerpt(display: String, pattern: &Regex) -> Excerpt {
         display
     } else {
         let window = found.map_or(0..display.floor_char_boundary(EXCERPT_BYTES), |m| {
-            match_window(&display, m)
+            match_window(&display, m, EXCERPT_BYTES)
         });
         cut = vec![Cut {
             field: "/text".to_owned(),

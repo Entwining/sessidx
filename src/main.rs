@@ -578,6 +578,12 @@ fn search(
             }
         ));
     }
+    if let Some(first) = found.sessions.iter().find(|session| session.short) {
+        summary.notes.push(format!(
+            "from {}/{} on, one short excerpt each · `sessidx show REFERENCE`",
+            first.rank, first.of
+        ));
+    }
     if found.sessions.is_empty() {
         summary.hints = nothing(page.command, terms, found.nothing.as_ref());
         if let Some(nothing) = &found.nothing {

@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     normalize::stored_time,
-    output::{Print, Room, last_chars, one_line, push_block},
+    output::{Format, Print, Room, last_chars, one_line, push_block},
     redaction::spaced_cjk,
     store::{COMPACT, compaction_due},
 };
@@ -43,6 +43,12 @@ const ENDING_CHARS: usize = 80;
 /// How many texts of a session a page shows at most.
 const EXCERPTS: usize = 3;
 
+/// Only these ranks can show multiple excerpts in text.
+/// See `search_short_ranks` in docs/formats.md.
+const FULL_RANKS: usize = 4;
+const SHORT_EXCERPT_BYTES: usize = 160;
+const SHORT_ABOUT_BYTES: usize = 80;
+
 /// The highlight markers around a match. A text that holds one shows its
 /// prefix instead, since its matches cannot be told from it.
 const OPEN: char = '\u{1}';
@@ -61,6 +67,7 @@ pub struct Session {
     pub across: bool,
     pub hits: Vec<Hit>,
     pub transcript_id: i64,
+    pub short: bool,
 }
 
 /// Its hits stand without the agent, session ID, path, and line that the
@@ -132,23 +139,33 @@ impl Print for Session {
     fn text(&self, out: &mut String) {
         *out += &format!("{}/{} {}\n", self.rank, self.of, self.head.line());
         if let Some(about) = &self.head.about {
-            *out += &format!("  about: {about}\n");
+            let end = if self.short {
+                SHORT_ABOUT_BYTES
+            } else {
+                about.len()
+            };
+            let shown = &about[..about.floor_char_boundary(end)];
+            let mark = if shown == about { "" } else { "…" };
+            *out += &format!("  about: {shown}{mark}\n");
         }
-        *out += &format!("  session {}", self.head.reference);
-        if self.across {
-            *out += " · no message holds every term";
-            let shown: usize = self.hits.iter().map(|hit| hit.has.len()).sum();
-            if shown < self.matched_hits {
-                *out += &format!(", {shown} of {} terms shown", self.matched_hits);
+        // The excerpt's reference already includes the session ID or path.
+        if !self.short {
+            *out += &format!("  session {}", self.head.reference);
+            if self.across {
+                *out += " · no message holds every term";
+                let shown: usize = self.hits.iter().map(|hit| hit.has.len()).sum();
+                if shown < self.matched_hits {
+                    *out += &format!(", {shown} of {} terms shown", self.matched_hits);
+                }
+            } else if self.matched_hits > self.hits.len() {
+                *out += &format!(
+                    " · the best {} of {} matches",
+                    self.hits.len(),
+                    self.matched_hits
+                );
             }
-        } else if self.matched_hits > self.hits.len() {
-            *out += &format!(
-                " · the best {} of {} matches",
-                self.hits.len(),
-                self.matched_hits
-            );
+            out.push('\n');
         }
-        out.push('\n');
         let day = self.head.started_at.as_deref().and_then(|ts| ts.get(..10));
         for hit in &self.hits {
             *out += &format!("  {}\n", hit.heading(day));
@@ -698,6 +715,7 @@ pub fn newest(
                 across: false,
                 hits: Vec::new(),
                 transcript_id: transcript,
+                short: false,
             };
             used += room.len(&session);
             if used > room.bytes && !sessions.is_empty() {
@@ -743,12 +761,16 @@ fn page(
 ) -> Result<(Vec<Session>, bool)> {
     let mut body = db.prepare("SELECT text,truncated FROM events_text_base WHERE event_id=?")?;
     let mut highlighter = None;
-    let mut read = |hits: &mut [Hit]| -> Result<()> {
+    let mut read = |hits: &mut [Hit], width: usize| -> Result<()> {
         for hit in hits.iter_mut() {
             (hit.text, hit.truncated) =
                 body.query_row([hit.event_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         }
-        excerpt(db, &mut highlighter, terms, hits, deadline)
+        excerpt(db, &mut highlighter, terms, hits, width, deadline)
+    };
+    let (full_ranks, short_width) = match room.format {
+        Format::Text => (FULL_RANKS, SHORT_EXCERPT_BYTES),
+        Format::Json => (usize::MAX, EXCERPT_BYTES),
     };
     let mut used = 0;
     let mut sessions: Vec<Session> = Vec::new();
@@ -764,8 +786,14 @@ fn page(
             across: found.across,
             hits: found.hits,
             transcript_id: found.transcript,
+            short: i >= full_ranks,
         };
-        read(&mut session.hits)?;
+        let width = if session.short {
+            short_width
+        } else {
+            EXCERPT_BYTES
+        };
+        read(&mut session.hits, width)?;
         let size = room.len(&session);
         if used + size > room.bytes && !sessions.is_empty() {
             full = true;
@@ -780,8 +808,8 @@ fn page(
     for session in sessions.drain(limit.min(sessions.len())..) {
         used -= room.len(&session);
     }
-    for (session, mut rest) in sessions.iter_mut().zip(further) {
-        read(&mut rest)?;
+    for (session, mut rest) in sessions.iter_mut().zip(further).take(full_ranks) {
+        read(&mut rest, short_width)?;
         for hit in rest {
             let before = room.len(session);
             session.hits.push(hit);
@@ -814,21 +842,21 @@ fn highlight_db(db: &Connection, deadline: Instant) -> Result<Connection> {
     Ok(scratch)
 }
 
-/// Cuts each hit text longer than [`EXCERPT_BYTES`] to the window around the
-/// terms of the alternatives it holds, or around those it was chosen for. FTS5 finds each
-/// term's matches, so they are the ones the ranking counted. Rule:
-/// docs/formats.md `search_excerpt`.
+/// FTS5 locates the same matches used for ranking. Use terms from matching
+/// alternatives or, across messages, the terms assigned to this hit.
+/// See `search_excerpt` in docs/formats.md.
 fn excerpt(
     db: &Connection,
     highlighter: &mut Option<Connection>,
     terms: &Terms,
     hits: &mut [Hit],
+    width: usize,
     deadline: Instant,
 ) -> Result<()> {
     let each = terms.each();
     let mut long: Vec<&mut Hit> = hits
         .iter_mut()
-        .filter(|hit| hit.text.len() > EXCERPT_BYTES)
+        .filter(|hit| hit.text.len() > width)
         .collect();
     if long.is_empty() {
         return Ok(());
@@ -908,7 +936,8 @@ fn excerpt(
                 }
             }
         }
-        let window = window(&hit.text, spans.as_deref().unwrap_or_default(), deadline)?;
+        let spans = spans.as_deref().unwrap_or_default();
+        let window = window(&hit.text, spans, width, deadline)?;
         hit.cut = vec![Cut {
             field: "/text".into(),
             bytes: hit.text.len(),
@@ -1004,14 +1033,13 @@ fn align(text: &str, highlighted: &str) -> Option<Vec<Range<usize>>> {
     Some(spans)
 }
 
-/// The range of at most [`EXCERPT_BYTES`] of `text` holding the most query
-/// phrases, given each phrase's spans in order, placed as [`match_window`]
-/// places it for each match. The earliest wins a tie, and the prefix is the
-/// window when nothing matched. Fails as interrupted once `deadline` passes, as
-/// the statements before it do.
+/// Given ordered spans per phrase, pick the earliest [`match_window`] covering
+/// the most phrases. If no match fits, only a short excerpt starts at the
+/// first known match. The 512-byte window keeps offset zero for compatibility.
 fn window(
     text: &str,
     phrases: &[Vec<Range<usize>>],
+    width: usize,
     deadline: Instant,
 ) -> rusqlite::Result<Range<usize>> {
     // Each match start with the end of the longest match there.
@@ -1022,15 +1050,15 @@ fn window(
         .collect::<Vec<_>>();
     firsts.sort_unstable_by_key(|&(start, end)| (start, std::cmp::Reverse(end)));
     firsts.dedup_by_key(|first| first.0);
-    let mut best = (0, 0..text.floor_char_boundary(EXCERPT_BYTES));
-    for (first, last) in firsts {
+    let mut best = (0, 0..text.floor_char_boundary(width));
+    for (i, (first, last)) in firsts.into_iter().enumerate() {
         if Instant::now() >= deadline {
             return Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
                 None,
             ));
         }
-        let Range { start, end } = match_window(text, first..last);
+        let Range { start, end } = match_window(text, first..last, width);
         // A phrase's spans end in the order they start, so its first from `start` ends first.
         let covered = phrases
             .iter()
@@ -1040,28 +1068,26 @@ fn window(
                     .is_some_and(|s| s.end <= end)
             })
             .count();
-        if covered > best.0 {
+        if covered > best.0 || (width == SHORT_EXCERPT_BYTES && i == 0) {
             best = (covered, start..end);
         }
     }
     Ok(best.1)
 }
 
-/// The range of at most [`EXCERPT_BYTES`] of `text`, which is longer, shown for a
-/// match at `found`: from the line before the match when that line starts
-/// within an eighth of a window, and otherwise an eighth of a window before
-/// it, or less when the match would not fit after that.
-pub(super) fn match_window(text: &str, found: Range<usize>) -> Range<usize> {
-    let room = EXCERPT_BYTES.saturating_sub(found.len());
-    let lead = text.ceil_char_boundary(found.start.saturating_sub(room.min(EXCERPT_BYTES / 8)));
+/// Allow up to an eighth of the window before the match, less if it needs
+/// room. Start at the beginning of its line when that falls within reach.
+pub(super) fn match_window(text: &str, found: Range<usize>, width: usize) -> Range<usize> {
+    let room = width.saturating_sub(found.len());
+    let lead = text.ceil_char_boundary(found.start.saturating_sub(room.min(width / 8)));
     let start = text[lead..found.start]
         .rfind('\n')
         .map_or(lead, |i| lead + i + 1);
     // A window that would pass the end shows the end's full width instead.
-    if start + EXCERPT_BYTES >= text.len() {
-        text.ceil_char_boundary(text.len() - EXCERPT_BYTES)..text.len()
+    if start + width >= text.len() {
+        text.ceil_char_boundary(text.len() - width)..text.len()
     } else {
-        start..text.floor_char_boundary(start + EXCERPT_BYTES)
+        start..text.floor_char_boundary(start + width)
     }
 }
 
