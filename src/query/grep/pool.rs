@@ -27,7 +27,7 @@ impl<K: Ord + Send, J: Send, R: Send> Pool<K, J, R> {
     pub fn start<'scope>(
         scope: &'scope Scope<'scope, '_>,
         threads: usize,
-        work: impl Fn(J) -> R + Copy + Send + 'scope,
+        work: impl Fn(J, &mut Vec<u8>) -> R + Copy + Send + 'scope,
     ) -> Self
     where
         K: 'scope,
@@ -41,6 +41,7 @@ impl<K: Ord + Send, J: Send, R: Send> Pool<K, J, R> {
         for _ in 0..threads {
             let (jobs, queue, answer) = (Arc::clone(&jobs), Arc::clone(&queue), answer.clone());
             scope.spawn(move || {
+                let mut buf = Vec::new();
                 loop {
                     let more = held(&queue).recv();
                     if more.is_err() {
@@ -48,7 +49,7 @@ impl<K: Ord + Send, J: Send, R: Send> Pool<K, J, R> {
                     }
                     let first = held(&jobs).pop_first();
                     let Some((_, job)) = first else { continue };
-                    let result = catch_unwind(AssertUnwindSafe(|| work(job)));
+                    let result = catch_unwind(AssertUnwindSafe(|| work(job, &mut buf)));
                     let result = result.map_err(|_| anyhow!("a thread of grep panicked"));
                     if answer.send(result).is_err() {
                         return;

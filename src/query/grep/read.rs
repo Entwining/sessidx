@@ -1,33 +1,22 @@
 //! What the threads of a scan do: read records, check them, and match them.
 
-use super::{super::ranges::Packed, SelectedFile, excerpt, matches_bytes};
+use super::{SelectedFile, excerpt, matches_bytes};
 use crate::{
-    archive::Reader,
     output::clean,
     query::{
         page::Cut,
-        ranges::{
-            CachedSource, Checks, KnownPack, Log, Opened, Unreadable, display_range, held, intact,
-        },
+        ranges::{CachedSource, Checks, Files, IndexedPack, Log, Unreadable, display_range},
     },
 };
 use anyhow::{Context, Result};
 use regex::Regex;
 use std::{
-    mem,
-    ops::Range,
-    panic::resume_unwind,
-    path::Path,
     sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+        atomic::{AtomicBool, Ordering},
     },
-    thread,
     time::Instant,
 };
-
-/// How many threads check and match the records of one decoded frame.
-const FRAME_THREADS: usize = 2;
 
 /// What every thread of a scan knows.
 pub(super) struct Search {
@@ -76,115 +65,26 @@ pub(super) struct Piece {
     pub first: bool,
 }
 
-/// A record that goes on in other frames than the one it begins in. The job of
-/// each puts in what lies there, and the last to do so reads the record, so that
-/// no frame is decoded for it apart. Rule: docs/formats.md `packed_frames`.
-pub(super) struct Split {
-    /// Its one row.
-    pub piece: Piece,
-    /// Where it lies in the decoded pack.
-    range: Range<u64>,
-    joined: Mutex<Joined>,
-}
-
-struct Joined {
-    bytes: Vec<u8>,
-    /// How many frames are missing.
-    left: usize,
-    error: Option<anyhow::Error>,
-}
-
-impl Split {
-    pub fn new(piece: Piece, range: Range<u64>, frames: usize) -> Self {
-        let joined = Mutex::new(Joined {
-            bytes: vec![0; (range.end - range.start) as usize],
-            left: frames,
-            error: None,
-        });
-        Self {
-            piece,
-            range,
-            joined,
-        }
-    }
-
-    /// Puts in what the frame that `pack` holds, and that starts at `start`,
-    /// has of the record, and reads the record unless a frame is missing.
-    fn read(
-        &self,
-        path: &Path,
-        pack: &Result<Reader, String>,
-        start: u64,
-        search: &Search,
-    ) -> Option<(Key, Part)> {
-        let whole = {
-            let mut joined = self.joined.lock().unwrap_or_else(PoisonError::into_inner);
-            match held(path, pack, self.range.clone()) {
-                Ok(bytes) => {
-                    let from = start.saturating_sub(self.range.start) as usize;
-                    joined.bytes[from..from + bytes.len()].copy_from_slice(bytes);
-                }
-                Err(e) => {
-                    joined.error.get_or_insert(e);
-                }
-            }
-            joined.left -= 1;
-            if joined.left > 0 {
-                return None;
-            }
-            match joined.error.take() {
-                Some(e) => Err(e),
-                None => Ok(mem::take(&mut joined.bytes)),
-            }
-        };
-        let digest = self.piece.rows[0].digest;
-        let whole = whole.and_then(|bytes| intact(path, &bytes, digest).map(|()| bytes));
-        let mut bytes = Bytes::Held {
-            texts: vec![whole].into_iter(),
-            buf: &mut Vec::new(),
-        };
-        let part = Turn::new(search).read(&self.piece, &mut bytes);
-        Some((self.piece.key, part))
-    }
-}
-
-/// A pack to read a frame of, and a reader, which may be of another one.
-pub(super) struct Frame {
-    pub pack: i64,
-    pub known: KnownPack,
-    /// Where the frame starts in the decoded pack.
-    pub start: u64,
-    pub splits: Vec<Arc<Split>>,
-    pub slot: Slot,
-}
-
-/// Room for one decoded frame, which goes from job to job.
-pub(super) type Slot = Option<Opened>;
-
 pub(super) enum Source {
     Log(Option<CachedSource>),
-    Frame(Frame),
+    Pack(IndexedPack),
     Held(Texts),
 }
 
 /// Pieces in the order of the scan that one thread reads from one source.
 pub(super) struct Job {
-    pub key: JobKey,
+    pub key: Key,
     pub pieces: Vec<Piece>,
     pub source: Source,
 }
 
-/// The first part that a job reads, and its frame, since a record can be the
-/// first of several frames.
-pub(super) type JobKey = (Key, usize);
-
 pub(super) struct Done {
     pub parts: Vec<(Key, Part)>,
-    pub slot: Option<Slot>,
     /// The part of a log that was gone through whole, also when its records
     /// could not be read, and the log if it is open.
     pub log: Option<(Key, Option<CachedSource>)>,
-    pub decodes: usize,
+    /// A job can decode several frames for a record that spans them.
+    pub frames: usize,
 }
 
 /// What became of a piece.
@@ -278,8 +178,7 @@ pub(super) enum Bytes<'a, 'b> {
         buf: &'a mut Vec<u8>,
     },
     Pack {
-        path: &'a Path,
-        reader: &'a Result<Reader, String>,
+        files: &'a mut Files,
         start: u64,
     },
     Held {
@@ -299,16 +198,7 @@ impl Bytes<'_, '_> {
                 log.read(offset?, row.length, row.digest, buf)?;
                 Ok(buf)
             }
-            Self::Pack {
-                path,
-                reader,
-                start,
-            } => {
-                let at = *start + offset?;
-                let bytes = held(path, reader, at..at + row.length)?;
-                intact(path, bytes, row.digest)?;
-                Ok(bytes)
-            }
+            Self::Pack { files, start } => files.record(*start + offset?, row.length, row.digest),
             Self::Held { texts, buf } => {
                 **buf = texts.next().context("the record was not read")??;
                 Ok(buf)
@@ -390,94 +280,42 @@ impl<'a> Turn<'a> {
 }
 
 impl Job {
-    pub fn run(self, search: &Search) -> Done {
+    pub fn run(self, search: &Search, buf: &mut Vec<u8>) -> Done {
         let Self { pieces, source, .. } = self;
-        let mut buf = Vec::new();
         let mut done = Done {
             parts: Vec::with_capacity(pieces.len()),
-            slot: None,
             log: None,
-            decodes: 0,
+            frames: 0,
         };
         match source {
             Source::Log(mut source) => {
                 for piece in &pieces {
-                    let part = read_log(piece, &mut source, search, &mut buf);
+                    let part = read_log(piece, &mut source, search, buf);
                     done.parts.push((piece.key, part));
                 }
                 let last = done.parts.last().filter(|(_, part)| part.whole);
                 done.log = last.map(|(key, _)| (*key, source));
             }
             Source::Held(texts) => {
-                let mut bytes = Bytes::Held {
-                    texts,
-                    buf: &mut buf,
-                };
+                let mut bytes = Bytes::Held { texts, buf };
                 let mut turn = Turn::new(search);
                 let parts = pieces.iter();
                 (done.parts).extend(parts.map(|p| (p.key, turn.read(p, &mut bytes))));
             }
-            Source::Frame(mut frame) => {
-                // One of another pack goes before its successor takes memory.
-                let held = frame.slot.take().filter(|(pack, _)| *pack == frame.pack);
-                let (pack, mut reader) = held.unwrap_or_else(|| (frame.pack, frame.known.reader()));
-                let path = &frame.known.path;
-                let splits = frame.splits.iter();
-                let first = (pieces.iter())
-                    .chain(splits.clone().map(|split| &split.piece))
-                    .any(|piece| piece.first);
-                if first || !search.over() {
-                    if let Ok(reader) = &mut reader {
-                        let before = reader.decodes;
-                        reader.hold(frame.start);
-                        done.decodes = reader.decodes - before;
-                    }
-                    let read = splits.filter_map(|s| s.read(path, &reader, frame.start, search));
-                    done.parts.extend(read);
+            Source::Pack(pack) => {
+                let mut files = Files::open(pack);
+                let mut turn = Turn::new(search);
+                for piece in &pieces {
+                    let (_, start) = piece.file.pack.expect("a log in a pack");
+                    let files = &mut files;
+                    let part = turn.read(piece, &mut Bytes::Pack { files, start });
+                    done.parts.push((piece.key, part));
                 }
-                done.parts
-                    .extend(read_frame(path, &reader, &pieces, search));
-                done.slot = Some(Some((pack, reader)));
+                done.frames = files.decodes();
             }
         }
         done
     }
-}
-
-/// Reads the pieces that lie in the frame `reader` holds. Its threads take one
-/// after another, so each goes through the frame in the order of the scan.
-fn read_frame(
-    path: &Path,
-    reader: &Result<Reader, String>,
-    pieces: &[Piece],
-    search: &Search,
-) -> Vec<(Key, Part)> {
-    let next = AtomicUsize::new(0);
-    let work = || {
-        let mut parts = Vec::new();
-        let mut turn = Turn::new(search);
-        loop {
-            let index = next.fetch_add(1, Ordering::Relaxed);
-            let Some(piece) = pieces.get(index) else {
-                return parts;
-            };
-            let start = piece.file.pack.map_or(0, |(_, start): Packed| start);
-            let mut bytes = Bytes::Pack {
-                path,
-                reader,
-                start,
-            };
-            parts.push((piece.key, turn.read(piece, &mut bytes)));
-        }
-    };
-    thread::scope(|scope| {
-        let others: Vec<_> = (1..FRAME_THREADS).map(|_| scope.spawn(work)).collect();
-        let mut parts = work();
-        for other in others {
-            parts.extend(other.join().unwrap_or_else(|panic| resume_unwind(panic)));
-        }
-        parts
-    })
 }
 
 /// Reads a piece of an agent's own file. A second pass starts as the first

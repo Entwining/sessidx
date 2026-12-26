@@ -4,17 +4,18 @@ mod database;
 use super::{
     MAX_RECORD, Store,
     derived::{delete_file, delete_from, mark, settle},
+    packs::{Copy, key},
     rollups::add_counts,
     rows::{Place, Record},
 };
 use crate::{
     adapters::{self, Adapter, Transcript},
     archive::Reader,
-    discovery::RootKind,
+    discovery::{self, DiscoveredFile, Root, RootKind},
     model::{State, name},
     normalize::{Digest, sha256, stored_time},
     redaction::Label,
-    source::{self, Source},
+    source::Source,
 };
 use anyhow::Result;
 use rusqlite::{
@@ -124,8 +125,6 @@ pub(super) struct FileMeta {
     pub(super) id: i64,
     pub(super) source: String,
     pub(super) parser: i64,
-    /// The pack whose copy the rows describe; `None` for the agent's file.
-    pub(super) pack: Option<i64>,
     look: Look,
     status: FileCoverage,
     reason: Option<String>,
@@ -134,18 +133,18 @@ pub(super) struct FileMeta {
 impl FileMeta {
     /// Every file but those in packs, so that a refresh does not grow with
     /// them. Rule: docs/formats.md `packed_log`.
-    pub(super) const LIVE: &'static str = "SELECT path,id,source,parser,pack_id,status,reason,dev,inode,size,stamp FROM files WHERE pack_id IS NULL";
-    const NAMED: &'static str = "SELECT path,id,source,parser,pack_id,status,reason,dev,inode,size,stamp FROM files WHERE path=?";
+    pub(super) const LIVE: &'static str = "SELECT path,id,source,parser,status,reason,dev,inode,size,stamp FROM files WHERE pack_id IS NULL";
+    const NAMED: &'static str =
+        "SELECT path,id,source,parser,status,reason,dev,inode,size,stamp FROM files WHERE path=?";
 
     fn read(r: &rusqlite::Row) -> rusqlite::Result<(String, Self)> {
         let meta = Self {
             id: r.get(1)?,
             source: r.get(2)?,
             parser: r.get(3)?,
-            pack: r.get(4)?,
-            status: r.get(5)?,
-            reason: r.get(6)?,
-            look: Look::read(r, 7)?,
+            status: r.get(4)?,
+            reason: r.get(5)?,
+            look: Look::read(r, 6)?,
         };
         Ok((r.get(0)?, meta))
     }
@@ -175,27 +174,15 @@ impl FileMeta {
 
     /// The coverage of a file these rows still describe, or None when it must
     /// be read.
-    fn unchanged(
-        &self,
-        kind: RootKind,
-        path: &Path,
-        discovered: Option<&fs::Metadata>,
-    ) -> Option<FileCoverage> {
+    fn unchanged(&self, file: &DiscoveredFile) -> Option<FileCoverage> {
         // Another agent parses the same bytes differently, so neither the
         // cached rows nor an append to them can be reused. Only a refresh that
         // ran out of budget leaves an unchanged file's records unread. Most
         // files a refresh visits are unchanged, so a stat decides before opening.
-        if !self.reusable(kind) {
+        if !self.reusable(file.source) {
             return None;
         }
-        let fetched;
-        let meta = match discovered {
-            Some(meta) => meta,
-            None => {
-                fetched = source::metadata(path).ok()?;
-                &fetched
-            }
-        };
+        let meta = file.meta.as_ref()?;
         (self.look == Look::of(meta)).then_some(self.status)
     }
 
@@ -203,11 +190,6 @@ impl FileMeta {
         self.source == kind.name()
             && self.parser == kind.version()
             && self.status != FileCoverage::BudgetExhausted
-    }
-
-    /// Whether these rows still describe this copy in a pack.
-    pub(super) fn describes(&self, kind: RootKind, member: &Member) -> bool {
-        self.reusable(kind) && self.pack == Some(member.pack) && self.look == member.look
     }
 
     /// Whether reading goes on where it ended: `log` is the file that was
@@ -243,66 +225,37 @@ pub(super) enum Log<'a> {
     File(&'a Source),
     /// A copy in a pack, once that file is gone. Rule: docs/formats.md
     /// `packed_log`.
-    Member(&'a Member<'a>),
-}
-
-/// What the catalog says of a log in a pack.
-pub(super) struct Held {
-    pub(super) offset: u64,
-    pub(super) length: u64,
-    /// When the file it was made of had been written, as [`Look::modified`].
-    pub(super) modified: String,
-    /// The bytes of the values that the pack leaves empty.
-    pub(super) emptied: u64,
+    Member(Member<'a>),
 }
 
 pub(super) struct Member<'a> {
     pack: i64,
-    reader: &'a RefCell<Reader>,
-    held: Held,
-    look: Look,
-    /// Why its bytes could not be read, which tells a damaged pack from a
-    /// failure of the index.
-    failed: RefCell<Option<String>>,
+    reader: RefCell<&'a mut Reader>,
+    copy: &'a Copy,
 }
 
 impl<'a> Member<'a> {
-    /// The log that the decoded pack `pack` holds at `held`. A pack is written
-    /// once, so the time it was sealed and the place in it are the
-    /// look of a copy wherever the pack is kept.
-    pub(super) fn new(pack: i64, sealed_at: &str, reader: &'a RefCell<Reader>, held: Held) -> Self {
+    pub(super) fn new(pack: i64, reader: &'a mut Reader, copy: &'a Copy) -> Self {
         Self {
             pack,
-            reader,
-            look: Look {
-                dev: 0,
-                inode: 0,
-                size: held.length,
-                stamp: format!("{sealed_at}@{}", held.offset),
-            },
-            held,
-            failed: RefCell::new(None),
+            reader: RefCell::new(reader),
+            copy,
         }
     }
 }
 
-struct MemberBytes<'a> {
-    member: &'a Member<'a>,
-    position: u64,
+struct Rest<'a, 'r> {
+    reader: &'a RefCell<&'r mut Reader>,
+    offset: u64,
+    length: u64,
 }
 
-impl Read for MemberBytes<'_> {
+impl Read for Rest<'_, '_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let Held { offset, length, .. } = self.member.held;
-        let left = length - self.position;
-        let mut reader = self.member.reader.borrow_mut();
-        let read = reader
-            .range(offset + self.position, left)
-            .read(buf)
-            .inspect_err(|e| {
-                self.member.failed.replace(Some(e.to_string()));
-            })?;
-        self.position += read as u64;
+        let mut reader = self.reader.borrow_mut();
+        let read = reader.at(self.offset, self.length).read(buf)?;
+        self.offset += read as u64;
+        self.length -= read as u64;
         Ok(read)
     }
 }
@@ -311,7 +264,13 @@ impl Log<'_> {
     fn look(&self) -> Look {
         match self {
             Self::File(source) => Look::of(&source.meta),
-            Self::Member(member) => member.look.clone(),
+            // Sealed packs never change, so a pack ID and offset identify a copy.
+            Self::Member(member) => Look {
+                dev: 0,
+                inode: 0,
+                size: member.copy.length,
+                stamp: format!("{}@{}", member.pack, member.copy.offset),
+            },
         }
     }
 
@@ -326,8 +285,8 @@ impl Log<'_> {
     /// written at another time than the one it was made of.
     fn emptied(&self, old: &FileMeta) -> u64 {
         match self {
-            Self::Member(Member { held, .. }) if old.look.stamp.starts_with(&held.modified) => {
-                held.emptied
+            Self::Member(Member { copy, .. }) if old.look.stamp.starts_with(&copy.modified) => {
+                copy.emptied
             }
             _ => 0,
         }
@@ -341,7 +300,11 @@ impl Log<'_> {
     fn records_from(&self, position: u64) -> io::Result<Box<dyn BufRead + '_>> {
         match self {
             Self::File(source) => source.records_from(position),
-            Self::Member(member) => Ok(Box::new(BufReader::new(MemberBytes { member, position }))),
+            Self::Member(Member { reader, copy, .. }) => Ok(Box::new(BufReader::new(Rest {
+                reader,
+                offset: copy.offset + position,
+                length: copy.length - position,
+            }))),
         }
     }
 }
@@ -390,20 +353,20 @@ impl Store {
     /// written nothing, when it is no longer there.
     pub(super) fn index_file(
         &mut self,
-        kind: RootKind,
-        path: &Path,
-        discovered: Option<&fs::Metadata>,
+        file: &DiscoveredFile,
+        roots: &[Root],
         cached: Option<&FileMeta>,
         deadline: Option<Instant>,
     ) -> Result<Option<IndexedFile>> {
+        let (kind, path) = (file.source, file.path.as_path());
         if let Some((adapter, db)) = kind.database() {
             return self.index_database(adapter, db, path, cached, deadline);
         }
-        if let Some(coverage) = cached.and_then(|o| o.unchanged(kind, path, discovered)) {
+        if let Some(coverage) = cached.and_then(|o| o.unchanged(file)) {
             return Ok(Some(IndexedFile::unchanged(coverage)));
         }
-        let source = match source::open(path) {
-            Ok(Some(source)) => source,
+        let source = match discovery::open_log(path, roots) {
+            Ok(Some((source, _))) => source,
             Ok(None) => return Ok(None),
             Err(e) => {
                 return Ok(Some(IndexedFile {
@@ -421,19 +384,11 @@ impl Store {
         &mut self,
         kind: RootKind,
         path: &Path,
-        member: &Member,
+        member: Member,
         cached: Option<&FileMeta>,
         deadline: Option<Instant>,
     ) -> Result<IndexedFile> {
-        let indexed = self.index_bytes(kind, path, &Log::Member(member), cached, deadline);
-        match member.failed.take() {
-            // Its transaction was dropped, so the rows are what they were.
-            Some(reason) if indexed.is_err() => Ok(IndexedFile {
-                reason: Some(reason),
-                ..IndexedFile::unchanged(FileCoverage::Unreadable)
-            }),
-            _ => indexed,
-        }
+        self.index_bytes(kind, path, &Log::Member(member), cached, deadline)
     }
 
     fn index_bytes(
@@ -484,8 +439,9 @@ fn file_row<'a>(
         Some(old) => old.id,
         // What was read fills the row in below.
         None => {
-            tx.prepare_cached("INSERT INTO files(path,source,dev,inode,size,stamp,parser,status) VALUES (?,?,0,0,0,'',0,'budget_exhausted')")?
-                    .execute([&path.to_string_lossy(), kind.name()])?;
+            let path = path.to_string_lossy();
+            tx.prepare_cached("INSERT INTO files(path,key,source,dev,inode,size,stamp,parser,status) VALUES (?,?,?,0,0,0,'',0,'budget_exhausted')")?
+                .execute([&path, key(kind.name(), &path), kind.name()])?;
             tx.last_insert_rowid()
         }
     };

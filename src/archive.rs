@@ -9,34 +9,33 @@ mod tests;
 mod trees;
 
 use crate::{discovery::Root, source};
-use anyhow::{Context, Result, anyhow, bail, ensure};
-use container::{FRAME, Hashing, Writer, copy, threads};
-pub(crate) use container::{Newer, Pack, Reader, Table};
+use anyhow::{Context, Result, bail, ensure};
+pub use container::FRAME;
+use container::{Hashing, Writer};
+pub(crate) use container::{Newer, Pack, Reader, ends};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Display,
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{self, BufReader, Read},
+    io::{self, BufRead, Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
-    sync::Mutex,
     thread,
     time::{Duration, SystemTime},
 };
 pub(crate) use trees::AGENTS;
-use trees::{Original, Tree};
+use trees::Original;
 
 /// How long after its last activity a session tree is archived.
 const AGE: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 
+pub(crate) const REPLACED: &str = "another pack has its name or its frame table is damaged";
 const MANIFEST: &str = "sessidx-manifest.json";
 /// The version of the manifest and of what a member's bytes are.
 const VERSION: u32 = 1;
 const EXTENSION: &str = ".tar.zst";
-/// The pack being written. A run that was cut off leaves it, and the next one
-/// writes over it.
 const UNSEALED: &str = "unsealed";
 const NOTICE: &str = "reasoning that only the agent's vendor can read was left out of these files when they were archived, so the agent cannot continue the session from them as they are";
 
@@ -152,138 +151,154 @@ impl Summary {
     }
 }
 
-/// The sealed packs, the earliest first.
-pub(crate) fn sealed(archive: &Path) -> Result<Vec<PathBuf>> {
-    let mut packs = Vec::new();
-    match fs::read_dir(archive) {
-        Ok(entries) => {
-            for entry in entries {
-                let path = entry?.path();
-                if path.to_str().is_some_and(|p| p.ends_with(EXTENSION)) {
-                    packs.push(path);
-                }
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("cannot read {}", archive.display())),
-    }
+/// `pack` and session `restore` take the last copy in file name order.
+/// The index orders copies by the manifest's sealing time, then by path.
+pub(crate) fn sealed(archive: &Path) -> Result<Option<Vec<PathBuf>>> {
+    let entries = match fs::read_dir(archive) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        entries => entries.with_context(|| format!("cannot read {}", archive.display()))?,
+    };
+    let mut packs = entries
+        .map(|entry| Ok(entry?.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    packs.retain(|path| path.to_str().is_some_and(|p| p.ends_with(EXTENSION)));
     packs.sort();
-    Ok(packs)
+    Ok(Some(packs))
 }
 
-/// A file chosen for a pack, with its bytes as they were when it was chosen.
-struct Chosen {
-    file: Original,
-    tree: Tree,
-    /// The month its tree was last written in, and its main session's projects.
-    group: (String, BTreeSet<String>),
-    digest: Digest,
+/// Field order groups logs for searches by month or project (`archive_order`).
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Session {
+    agent: &'static str,
+    month: String,
+    /// None when only a subagent named the main session.
+    main_projects: Option<BTreeSet<String>>,
+    id: String,
+    files: Vec<Original>,
 }
 
-/// What a pack stores of a file that was read once.
-#[derive(PartialEq)]
-struct Stored {
-    original: Digest,
-    digest: Digest,
+/// The latest copy of each file, including a rollout at its former path.
+type Archived = HashMap<String, Member>;
+
+fn member_key(path: &str) -> &str {
+    let agent = path.split('/').next().unwrap_or_default();
+    crate::store::log_key(agent, path)
+}
+
+enum Taken {
+    Written(Member),
+    /// The latest manifest already accounts for this file.
+    Held,
+    /// Omit the whole session and retry the pack (`archive_left`).
+    Left(anyhow::Error),
+}
+
+impl Session {
+    /// A pack error aborts the run even if the input also failed.
+    fn write(
+        &self,
+        file: &Original,
+        source: &source::Source,
+        archived: &Archived,
+        before: &mut Vec<u8>,
+        pack: &mut Writer<File>,
+    ) -> Result<Taken> {
+        let previous = archived.get(member_key(&file.member));
+        let read = || {
+            if let Some(m) = previous
+                && m.path == file.member
+                && m.session == self.id
+                && m.transcript == file.transcript
+                && container::digest(source.records_from(0)?)? == *m.original()
+            {
+                return Ok(None);
+            }
+            source.records_from(0).map(Some)
+        };
+        let data = match read() {
+            Ok(Some(data)) => data,
+            Ok(None) => return Ok(Taken::Held),
+            Err(e) => return Ok(Taken::Left(e.into())),
+        };
+        let modified = Timestamp::try_from(file.modified)?;
+        let mut taking = Taking {
+            rules: if file.transcript {
+                opaque::rules(self.agent)
+            } else {
+                Vec::new()
+            },
+            data,
+            transcript: file.transcript,
+            before,
+            original: Hashing::default(),
+            stored: None,
+            values: 0,
+        };
+        let mut broken = None;
+        let (offset, length) = pack.append(&file.member, modified, |line| {
+            taking.next(line).unwrap_or_else(|e| {
+                broken = Some(e);
+                false
+            })
+        })?;
+        if let Some(e) = broken {
+            return Ok(Taken::Left(e));
+        }
+        let original = taking.original.digest();
+        let (digest, emptied) = match taking.stored {
+            None => (original, None),
+            Some(stored) => {
+                let count = Count {
+                    values: taking.values,
+                    bytes: original.length - length,
+                };
+                (stored.digest(), Some(Emptied { count, original }))
+            }
+        };
+        Ok(Taken::Written(Member {
+            path: file.member.clone(),
+            session: self.id.clone(),
+            transcript: file.transcript,
+            offset,
+            digest,
+            modified,
+            emptied,
+        }))
+    }
+}
+
+struct Taking<'a> {
+    data: Box<dyn BufRead + 'a>,
+    transcript: bool,
+    rules: Vec<&'static opaque::Rule>,
+    before: &'a mut Vec<u8>,
+    original: Hashing,
+    /// The two hashes share their prefix until the first omission.
+    stored: Option<Hashing>,
     values: u64,
 }
 
-impl Chosen {
-    /// What a pack is sorted by, so that the logs of a month or a project lie
-    /// in few frames. The files of a session can lie in several directories, so
-    /// its ID goes before the path. Rule: docs/formats.md `archive_order`.
-    fn place(&self) -> impl Ord {
-        let (agent, session) = &self.tree;
-        let kind = (*agent, !self.file.transcript);
-        (kind, &self.group, session, &self.file.member)
-    }
-
-    fn rules(&self) -> Vec<&'static opaque::Rule> {
-        if self.file.transcript {
-            opaque::rules(self.tree.0)
+impl Taking<'_> {
+    fn next(&mut self, line: &mut Vec<u8>) -> Result<bool> {
+        line.clear();
+        if self.transcript {
+            self.data.read_until(b'\n', line)?;
         } else {
-            Vec::new()
+            (&mut self.data).take(1 << 20).read_to_end(line)?;
         }
-    }
-
-    /// Gives `to` the bytes that a pack stores of the file.
-    fn store<T>(&self, to: impl FnOnce(&mut dyn Read) -> io::Result<T>) -> io::Result<(T, Stored)> {
-        let source = self.file.open()?;
-        let original = BufReader::new(Hashing::new(source.records_from(0)?));
-        let mut data = Hashing::new(opaque::Emptying::new(original, self.rules()));
-        let done = to(&mut data)?;
-        let (data, digest) = data.finish();
-        let values = data.values;
-        let (_, original) = data.into_inner().into_inner().finish();
-        let stored = Stored {
-            original,
-            digest,
-            values,
-        };
-        Ok((done, stored))
-    }
-
-    /// Whether the original still is what was chosen, and an error if what the
-    /// pack has of it is anything but the original with values emptied.
-    fn check(&self, member: &Member, stored: impl Read) -> Result<bool> {
-        let Some(emptied) = &member.emptied else {
-            return Ok(self.file.digest().is_ok_and(|now| now == self.digest));
-        };
-        let read = || {
-            let source = self.file.open()?;
-            let mut original = BufReader::new(Hashing::new(source.records_from(0)?));
-            let values = opaque::prove(&mut original, BufReader::new(stored), &self.rules())?;
-            io::Result::Ok((values, original.into_inner().finish().1))
-        };
-        // The pack was read whole before, so it is the original that fails.
-        let Ok((values, now)) = read() else {
-            return Ok(false);
-        };
-        let same = now == self.digest;
-        ensure!(
-            !same || values == Some(emptied.count.values),
-            "{} differs from its original by more than the values left out",
-            member.path
-        );
-        Ok(same)
-    }
-}
-
-/// What `run` makes of each of `items`, in their order, on several threads.
-/// They take one item after another, since files differ in size by orders of
-/// magnitude.
-fn each<T, R: Send>(
-    items: impl IntoIterator<Item = T, IntoIter: Send>,
-    run: impl Fn(T) -> R + Sync,
-) -> Result<Vec<R>> {
-    let items = Mutex::new(items.into_iter().enumerate());
-    let work = || {
-        let mut done = Vec::new();
-        loop {
-            let next = items.lock().expect("no panic while it is held").next();
-            let Some((at, item)) = next else {
-                return done;
-            };
-            done.push((at, run(item)));
+        let so_far = self.original.clone();
+        self.original.write_all(line)?;
+        let values = opaque::emptied(line, self.before, &self.rules)
+            .context("what it would lack is more than the values left out")?;
+        if values > 0 {
+            self.values += values;
+            self.stored.get_or_insert(so_far);
         }
-    };
-    let ended: Vec<_> = thread::scope(|scope| {
-        let running: Vec<_> = (0..threads()).map(|_| scope.spawn(work)).collect();
-        running.into_iter().map(|thread| thread.join()).collect()
-    });
-    let mut done = Vec::new();
-    for thread in ended {
-        done.extend(thread.map_err(|_| anyhow!("reading the logs panicked"))?);
+        if let Some(stored) = &mut self.stored {
+            stored.write_all(line)?;
+        }
+        Ok(!line.is_empty())
     }
-    done.sort_by_key(|(at, _)| *at);
-    Ok(done.into_iter().map(|(_, made)| made).collect())
-}
-
-struct Batch {
-    chosen: Vec<Chosen>,
-    roots: BTreeMap<String, PathBuf>,
-    links: Vec<(Tree, String, String)>,
-    report: Report,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -294,309 +309,256 @@ pub struct Report {
     pub not_covered: BTreeSet<&'static str>,
 }
 
-/// Seals the session trees idle for [`AGE`] that the archive does not hold as
-/// one new pack, if there are any.
-pub fn pack(archive: &Path, roots: &[Root], given: bool) -> Result<(Option<Summary>, Report)> {
-    let now = SystemTime::now();
-    let writing = Writing::begin(archive)?;
-    let mut batch = writing.choose(roots, given, now)?;
-    let pack = writing.seal(&mut batch, now.try_into()?)?;
-    Ok((pack, batch.report))
+pub fn pack(
+    archive: &Path,
+    roots: &[Root],
+    given: bool,
+    frame: usize,
+) -> Result<(Option<Summary>, Report)> {
+    pack_at(archive, roots, given, frame, SystemTime::now())
 }
 
-struct Writing {
-    archive: PathBuf,
-    /// The archive directory, locked until this is dropped.
-    lock: File,
+fn pack_at(
+    archive: &Path,
+    roots: &[Root],
+    given: bool,
+    frame: usize,
+    now: SystemTime,
+) -> Result<(Option<Summary>, Report)> {
+    outside(archive, roots)?;
+    let lock = lock(archive)?;
+    for entry in fs::read_dir(archive)? {
+        let entry = entry?;
+        if entry.file_name() == UNSEALED && entry.file_type()?.is_file() {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    let mut found = trees::find(roots, given, archive)?;
+    let sessions = idle(&mut found, now)?;
+    let pack = write_pack(
+        archive,
+        &lock,
+        &mut found,
+        &sessions,
+        now.try_into()?,
+        frame,
+    )?;
+    Ok((pack, found.report))
 }
 
-impl Writing {
-    fn begin(archive: &Path) -> Result<Self> {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(archive)
-            .with_context(|| format!("cannot create {}", archive.display()))?;
-        let lock = File::open(archive)?;
-        match lock.try_lock() {
-            Ok(()) => Ok(Self {
-                archive: archive.to_path_buf(),
-                lock,
-            }),
-            Err(fs::TryLockError::WouldBlock) => {
-                bail!("another sessidx archive pack is running; run this again when it has ended")
-            }
-            Err(e) => Err(e.into()),
+fn idle(found: &mut trees::Found, now: SystemTime) -> Result<Vec<Session>> {
+    let mut idle = Vec::new();
+    for ((agent, id), mut files) in std::mem::take(&mut found.trees) {
+        let tree = (agent, id);
+        let broken = found.broken.remove(&tree);
+        let written = files.iter().map(|file| file.modified).max();
+        let written = written.expect("a tree has a file");
+        if !now.duration_since(written).is_ok_and(|age| age >= AGE) {
+            found.report.recent_sessions += 1;
+        } else if let Some(left) = broken {
+            found.report.left.extend(left);
+        } else {
+            files.sort_by(|a, b| a.member.cmp(&b.member));
+            idle.push(Session {
+                agent,
+                month: Timestamp::try_from(written)?.strftime("%Y-%m").to_string(),
+                main_projects: found.projects.remove(&tree),
+                id: tree.1,
+                files,
+            });
         }
     }
-
-    /// The files of the trees last active [`AGE`] before `now` or earlier that
-    /// the archive does not hold with the same bytes.
-    fn choose(&self, roots: &[Root], given: bool, now: SystemTime) -> Result<Batch> {
-        self.take(trees::find(roots, given)?, now)
-    }
-
-    fn take(&self, found: trees::Found, now: SystemTime) -> Result<Batch> {
-        let archived = self.archived()?;
-        let trees::Found {
-            roots,
-            trees,
-            mut projects,
-            mut broken,
-            links,
-            report,
-        } = found;
-        let mut batch = Batch {
-            chosen: Vec::new(),
-            roots,
-            links,
-            report,
-        };
-        let mut idle = Vec::new();
-        for (tree, files) in trees {
-            let broken = broken.remove(&tree);
-            let written = files.iter().map(|file| file.modified).max();
-            let written = written.expect("a tree has a file");
-            if !now.duration_since(written).is_ok_and(|age| age >= AGE) {
-                batch.report.recent_sessions += 1;
-                continue;
-            }
-            let month = Timestamp::try_from(written)?.strftime("%Y-%m").to_string();
-            let projects = projects.remove(&tree).unwrap_or_default();
-            idle.push((tree, (month, projects), broken.map_or(Ok(files), Err)));
-        }
-        let read = each(idle, |(tree, group, files)| -> Result<_, Vec<Left>> {
-            let mut chosen = Vec::new();
-            let mut held = 0;
-            for file in files? {
-                let digest = match file.digest() {
-                    Err(e) if trees::gone(&e) => continue,
-                    digest => digest.map_err(|e| vec![Left::new(&file.path, e)])?,
-                };
-                if archived.get(&file.member) == Some(&digest) {
-                    held += 1;
-                } else {
-                    chosen.push(Chosen {
-                        file,
-                        tree: tree.clone(),
-                        group: group.clone(),
-                        digest,
-                    });
-                }
-            }
-            Ok((held, chosen))
-        })?;
-        for tree in read {
-            match tree {
-                Ok((held, chosen)) => {
-                    batch.report.archived_files += held;
-                    batch.chosen.extend(chosen);
-                }
-                Err(left) => batch.report.left.extend(left),
-            }
-        }
-        // Nothing says how old these are.
-        (batch.report.left).extend(broken.into_values().flatten());
-        // Like beside like compresses better, and hardly any frame holds both
-        // transcripts and side files.
-        batch.chosen.sort_by(|a, b| a.place().cmp(&b.place()));
-        Ok(batch)
-    }
-
-    /// The digest of the latest copy of each file.
-    fn archived(&self) -> Result<HashMap<String, Digest>> {
-        let mut archived = HashMap::new();
-        for path in sealed(&self.archive)? {
-            let pack = Pack::open(&path).context(
-                "move the pack out of the archive and run this again, which archives what is still in the agents' directories",
-            )?;
-            archived.extend(pack.manifest.members.into_iter().map(|m| {
-                let original = m.original().clone();
-                (m.path, original)
-            }));
-        }
-        Ok(archived)
-    }
-
-    /// Writes the batch as one pack and seals it, unless nothing is left of
-    /// it. A tree whose original changes meanwhile is left out.
-    fn seal(&self, batch: &mut Batch, now: Timestamp) -> Result<Option<Summary>> {
-        let unsealed = self.archive.join(UNSEALED);
-        let sealed = loop {
-            if batch.chosen.is_empty() {
-                break None;
-            }
-            let changed = match measure(batch)? {
-                Ok(stored) => match write(&unsealed, batch, stored, now)? {
-                    Ok(manifest) => {
-                        let changed = compare(&unsealed, batch)?;
-                        if changed.is_empty() {
-                            break Some(manifest);
-                        }
-                        changed
-                    }
-                    Err(changed) => vec![changed],
-                },
-                Err(changed) => changed,
-            };
-            for (tree, left) in changed {
-                batch.chosen.retain(|c| c.tree != tree);
-                batch.report.left.push(left);
-            }
-        };
-        let Some(manifest) = sealed else {
-            // An earlier run that was cut off can have left it, too.
-            if unsealed.try_exists()? {
-                fs::remove_file(&unsealed)?;
-            }
-            return Ok(None);
-        };
-        // Never the name of a pack that was moved out, whose sessions would then
-        // pass for these. Rule: docs/formats.md `archive_name`.
-        let name = now.strftime("%Y-%m-%dT%H%M%S%.3fZ");
-        let path = self.archive.join(format!("{name}{EXTENSION}"));
-        ensure!(
-            !path.try_exists()?,
-            "{} exists already; run this again",
-            path.display()
-        );
-        fs::rename(&unsealed, &path)?;
-        self.lock.sync_all()?;
-        let mut summary = Summary::new(&path, &manifest.members);
-        summary.pack_bytes = Some(fs::metadata(&path)?.len());
-        Ok(Some(summary))
-    }
+    // A broken tree with no readable files has no known age.
+    let broken = std::mem::take(&mut found.broken);
+    found.report.left.extend(broken.into_values().flatten());
+    idle.sort();
+    Ok(idle)
 }
 
-type Changed = (Tree, Left);
-
-fn changed(chosen: &Chosen) -> Changed {
-    let left = Left::new(&chosen.file.path, "it changed while it was archived");
-    (chosen.tree.clone(), left)
-}
-
-/// What the pack will store of each file, since the length stands before the
-/// data in a `tar`. The inner error has one file of each tree with an original
-/// that is no longer what was chosen.
-fn measure(batch: &Batch) -> Result<std::result::Result<Vec<Stored>, Vec<Changed>>> {
-    let measured = each(&batch.chosen, |chosen| {
-        match chosen.store(|data| io::copy(data, &mut io::sink())) {
-            Ok((_, stored)) if stored.original == chosen.digest => Ok(stored),
-            _ => Err(changed(chosen)),
-        }
-    })?;
-    let mut stored = Vec::new();
-    let mut different = BTreeMap::new();
-    for file in measured {
-        match file {
-            Ok(file) => stored.push(file),
-            Err((tree, left)) => {
-                different.entry(tree).or_insert(left);
-            }
-        }
-    }
-    Ok(if different.is_empty() {
-        Ok(stored)
-    } else {
-        Err(different.into_iter().collect())
-    })
-}
-
-/// Writes the batch to `path` and syncs it. The inner error is an original
-/// that is no longer what was measured.
-fn write(
-    path: &Path,
-    batch: &Batch,
-    stored: Vec<Stored>,
+fn write_pack(
+    archive: &Path,
+    lock: &File,
+    found: &mut trees::Found,
+    sessions: &[Session],
     now: Timestamp,
-) -> Result<std::result::Result<Manifest, Changed>> {
-    let out = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    let mut pack = Writer::new(out, FRAME);
-    let mut members = Vec::new();
-    for (chosen, stored) in batch.chosen.iter().zip(stored) {
-        let file = &chosen.file;
-        let modified = Timestamp::try_from(file.modified)?;
-        let length = stored.digest.length;
-        let appended = chosen.store(|data| pack.append(&file.member, length, modified, data));
-        let (offset, written) = match appended {
-            // All were measured before the first was written, which is time
-            // enough for an agent to move one.
-            Err(e) if trees::gone(&e) => return Ok(Err(changed(chosen))),
-            appended => appended?,
-        };
-        if written != stored {
-            return Ok(Err(changed(chosen)));
+    frame: usize,
+) -> Result<Option<Summary>> {
+    let unsealed = archive.join(UNSEALED);
+    let mut sessions = Vec::from_iter(sessions);
+    let mut before = Vec::new();
+    // Leave CPU for other work and bound the number of frame buffers.
+    let processors = thread::available_parallelism().map_or(1, usize::from);
+    let width = (processors / 2).clamp(1, 4);
+    'pack: loop {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&unsealed)
+            .with_context(|| {
+                format!(
+                    "cannot create {}. Choose another --archive",
+                    unsealed.display()
+                )
+            })?;
+        let mut pack = Writer::new(file, frame, width)?;
+        let mut members = Vec::new();
+        let mut read = Vec::new();
+        let mut originals = Vec::new();
+        // Keep side files last so searches can skip their frames.
+        for transcripts in [true, false] {
+            for (at, &session) in sessions.iter().enumerate() {
+                for file in session.files.iter().filter(|f| f.transcript == transcripts) {
+                    let taken = match file.open() {
+                        Ok(source) => {
+                            read.push((session, file, source.meta.len()));
+                            session.write(file, &source, &found.archived, &mut before, &mut pack)?
+                        }
+                        Err(e) if trees::gone(&e) => continue,
+                        Err(e) => Taken::Left(e.into()),
+                    };
+                    match taken {
+                        Taken::Written(member) => {
+                            originals.push((session, file));
+                            members.push(member);
+                        }
+                        Taken::Held => {}
+                        Taken::Left(e) => {
+                            let left = Left::new(&file.path, format!("{e:#}"));
+                            found.report.left.push(left);
+                            sessions.remove(at);
+                            fs::remove_file(&unsealed)?;
+                            continue 'pack;
+                        }
+                    }
+                }
+                pack.end_session()?;
+            }
         }
-        let emptied = (stored.values > 0).then(|| Emptied {
-            count: Count {
-                values: stored.values,
-                bytes: stored.original.length - length,
-            },
-            original: stored.original,
-        });
-        members.push(Member {
-            path: file.member.clone(),
-            session: chosen.tree.1.clone(),
-            transcript: file.transcript,
-            offset,
-            digest: stored.digest,
-            modified,
-            emptied,
-        });
+        found.report.archived_files = read.len() - members.len();
+        let sealed = if members.is_empty() {
+            fs::remove_file(&unsealed)?;
+            None
+        } else {
+            let manifest = finish(&unsealed, pack, found, members, now)?;
+            // A log can be rewritten without changing its length or mtime.
+            let mut changed = BTreeSet::new();
+            let mut exclude = |session, file: &Original, error: Option<io::Error>| {
+                if changed.insert(session) {
+                    let reason = error.map_or_else(
+                        || "it changed while it was archived".to_owned(),
+                        |e| e.to_string(),
+                    );
+                    found.report.left.push(Left::new(&file.path, reason));
+                }
+            };
+            for ((session, file), member) in originals.into_iter().zip(&manifest.members) {
+                let digest = || container::digest(file.open()?.records_from(0)?);
+                match digest() {
+                    Ok(now) if now == *member.original() => {}
+                    other => exclude(session, file, other.err()),
+                }
+            }
+            for &(session, file, length) in &read {
+                if !file.is_still(length) {
+                    exclude(session, file, None);
+                }
+            }
+            if changed.is_empty() {
+                Some(seal(&unsealed, &manifest)?)
+            } else {
+                sessions.retain(|s| !changed.contains(s));
+                fs::remove_file(&unsealed)?;
+                continue 'pack;
+            }
+        };
+        lock.sync_all()?;
+        for (_, file, length) in read {
+            if !file.is_still(length) {
+                let left = Left::new(&file.path, "it changed meanwhile");
+                found.report.left.push(left);
+            }
+        }
+        return Ok(sealed);
     }
+}
+
+fn finish(
+    unsealed: &Path,
+    pack: Writer<File>,
+    found: &trees::Found,
+    members: Vec<Member>,
+    now: Timestamp,
+) -> Result<Manifest> {
+    let links = found
+        .links
+        .iter()
+        .filter(|((_, id), ..)| members.iter().any(|m| m.session == *id));
     let manifest = Manifest {
         version: VERSION,
         sealed_at: now,
         rules: opaque::NAME.into(),
-        roots: batch.roots.clone(),
-        members,
-        links: (batch.links.iter())
-            .filter(|(tree, ..)| batch.chosen.iter().any(|c| c.tree == *tree))
+        roots: found.roots.clone(),
+        links: links
             .map(|(_, link, target)| (link.clone(), target.clone()))
             .collect(),
+        members,
     };
     pack.finish(&manifest)?.sync_all()?;
-    Ok(Ok(manifest))
+    Pack::open(unsealed)?.check()?;
+    Ok(manifest)
 }
 
-/// Reads the pack back, and then every original again beside it. Returns those
-/// that changed since they were chosen; a pack that holds anything else than
-/// what was chosen, with values emptied, is an error.
-fn compare(path: &Path, batch: &Batch) -> Result<Vec<Changed>> {
-    let pack = Pack::open(path)?;
-    pack.check()?;
-    let members = &pack.manifest.members;
+fn seal(unsealed: &Path, manifest: &Manifest) -> Result<Summary> {
+    let time = manifest.sealed_at.strftime("%Y-%m-%dT%H%M%S%.3fZ");
+    let path = unsealed.with_file_name(format!("{time}{EXTENSION}"));
     ensure!(
-        members.len() == batch.chosen.len()
-            && (members.iter().zip(&batch.chosen))
-                .all(|(m, c)| m.path == c.file.member && *m.original() == c.digest),
-        "{} does not hold what was written to it",
+        !path.try_exists()?,
+        "{} exists already; run this again",
         path.display()
     );
-    // By frame, so that few are decoded by more than one thread.
-    let both: Vec<_> = members.iter().zip(&batch.chosen).collect();
-    let frame = |member: &Member| member.offset / FRAME as u64;
-    let by_frame = both.chunk_by(|a, b| frame(a.0) == frame(b.0));
-    let checked = each(by_frame, |both| -> Result<_> {
-        let mut reader = pack.reader();
-        let mut different = Vec::new();
-        for (member, chosen) in both {
-            if !chosen.check(member, reader.member(member))? {
-                different.push(changed(chosen));
-            }
-        }
-        Ok(different)
-    })?;
-    let mut different = Vec::new();
-    for frame in checked {
-        different.extend(frame?);
+    let size = fs::metadata(unsealed)?.len();
+    fs::rename(unsealed, &path)?;
+    let mut summary = Summary::new(&path, &manifest.members);
+    summary.pack_bytes = Some(size);
+    Ok(summary)
+}
+
+fn open_pack(path: &Path, recovery: &'static str) -> Result<Pack> {
+    match Pack::open(path) {
+        Err(e) if !e.is::<Newer>() => Err(e.context(recovery)),
+        result => result,
     }
-    Ok(different)
+}
+
+fn archived(archive: &Path) -> Result<Archived> {
+    let mut archived = HashMap::new();
+    for path in sealed(archive)?.into_iter().flatten() {
+        let pack = open_pack(
+            &path,
+            "move the pack out of the archive and run this again, which archives what is still in the agents' directories",
+        )?;
+        for member in pack.manifest.members {
+            archived.insert(member_key(&member.path).to_owned(), member);
+        }
+    }
+    Ok(archived)
+}
+
+fn lock(archive: &Path) -> Result<File> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(archive)
+        .with_context(|| format!("cannot create {}", archive.display()))?;
+    let lock = File::open(archive)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(fs::TryLockError::WouldBlock) => {
+            bail!("another sessidx archive pack is running; run this again when it has ended")
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 pub fn verify(archive: &Path) -> Result<Vec<Summary>> {
@@ -611,106 +573,127 @@ pub fn verify(archive: &Path) -> Result<Vec<Summary>> {
         summary.error = error.map(|e| format!("{e:#}"));
         summary
     };
-    Ok(sealed(archive)?.into_iter().map(verify).collect())
+    Ok(sealed(archive)?.into_iter().flatten().map(verify).collect())
 }
 
 /// Of a file archived more than once, a session gets the latest copy.
 pub fn restore(archive: &Path, target: &str, to: &Path, roots: &[Root]) -> Result<Vec<Summary>> {
-    let mut paths = sealed(archive)?;
-    let whole = target.ends_with(EXTENSION);
+    let mut paths = sealed(archive)?.unwrap_or_default();
+    let whole = target.ends_with(EXTENSION) && paths.iter().any(|path| path.ends_with(target));
     if whole {
-        paths.retain(|path| path.file_name() == Path::new(target).file_name());
+        paths.retain(|path| path.ends_with(target));
     }
-    let packs = (paths.iter())
+    let manifests = (paths.iter())
         .map(|path| {
-            Pack::open(path).context(
+            open_pack(
+                path,
                 "nothing was restored; restore a whole pack by its file name, or move the damaged one out of the archive",
             )
+            .map(|pack| pack.manifest)
         })
         .collect::<Result<Vec<_>>>()?;
     let wanted = if whole {
-        packs
+        manifests
             .iter()
-            .map(|p| p.manifest.members.iter().collect())
+            .map(|manifest| manifest.members.iter().collect())
             .collect()
     } else {
-        of_session(&packs, target)
+        of_session(&manifests, target)
     };
+    let mut selected = paths
+        .iter()
+        .zip(wanted)
+        .filter(|(_, members)| !members.is_empty())
+        .peekable();
     ensure!(
-        wanted.iter().any(|members| !members.is_empty()),
+        selected.peek().is_some(),
         "the archive {} holds no {target}; name a pack by its file name, or a session by its main session's ID or the path of one of its files",
         archive.display()
     );
     prepare(to, roots)?;
     let mut restored = Vec::new();
-    for ((path, pack), members) in paths.iter().zip(&packs).zip(wanted) {
-        let mut reader = pack.reader();
+    for (path, members) in selected {
+        let mut pack = Reader::open(path)?;
         for member in &members {
-            extract(reader.member(member), member, to)
+            extract(pack.at(member.offset, member.digest.length), member, to)
                 .with_context(|| format!("{} from {}", member.path, path.display()))?;
         }
-        if !members.is_empty() {
-            let mut summary = Summary::new(path, members);
-            summary.notice = summary.emptied.map(|_| NOTICE);
-            restored.push(summary);
-        }
+        let mut summary = Summary::new(path, members);
+        summary.notice = summary.emptied.map(|_| NOTICE);
+        restored.push(summary);
     }
     Ok(restored)
 }
 
-fn of_session<'a>(packs: &'a [Pack], target: &str) -> Vec<Vec<&'a Member>> {
+fn of_session<'a>(manifests: &'a [Manifest], target: &str) -> Vec<Vec<&'a Member>> {
     // Codex's compressed rollouts are archived under their plain path.
-    let plain = source::plain_path(Path::new(target)).unwrap_or_else(|| target.into());
+    let plain = source::plain_path(Path::new(target));
     // A log whose first record was cut off may be of another session later.
-    let named = packs.iter().rev().find_map(|Pack { manifest, .. }| {
-        manifest
-            .members
-            .iter()
-            .find(|member| manifest.original(member).as_deref() == Some(&*plain))
-    });
-    let session = named.map_or(target, |member| &member.session);
-    let mut taken = BTreeSet::new();
-    let mut wanted: Vec<Vec<&Member>> = (packs.iter().rev())
-        .map(|pack| {
-            (pack.manifest.members.iter())
-                .filter(|m| m.session == session && taken.insert(&m.path))
-                .collect()
+    let named = manifests.iter().rev().find_map(|manifest| {
+        manifest.members.iter().find(|member| {
+            manifest.place(member).is_some_and(|(_, path)| {
+                path == Path::new(target)
+                    || Some(&path) == plain.as_ref() && manifest.transcript(member).is_some()
+            })
         })
-        .collect();
-    wanted.reverse();
+    });
+    // Its old path identifies the file. Only its latest copy names its session.
+    let named = named.map(|m| member_key(&m.path));
+    let mut session = target;
+    let mut taken = std::collections::HashSet::new();
+    let mut wanted = vec![Vec::new(); manifests.len()];
+    for (manifest, members) in manifests.iter().zip(&mut wanted).rev() {
+        for member in &manifest.members {
+            let key = member_key(&member.path);
+            if taken.insert(key) {
+                if named == Some(key) {
+                    session = &member.session;
+                }
+                members.push(member);
+            }
+        }
+    }
+    for members in &mut wanted {
+        members.retain(|m| m.session == session);
+    }
     wanted
 }
 
 impl Manifest {
-    fn original(&self, member: &Member) -> Option<PathBuf> {
-        Some(self.place(member)?.1)
-    }
-
     /// The name of the agent that wrote a member, and where it kept it.
     pub fn place(&self, member: &Member) -> Option<(&str, PathBuf)> {
+        let (agent, root, below) = self.location(member)?;
+        Some((agent, root.join(below)))
+    }
+
+    /// Earlier packs also marked some side files as transcripts.
+    pub(crate) fn transcript(&self, member: &Member) -> Option<(&str, PathBuf)> {
+        if !member.transcript {
+            return None;
+        }
+        let (agent, root, below) = self.location(member)?;
+        let plain = crate::discovery::transcript(crate::adapters::named(agent)?, below, below)?;
+        Some((agent, root.join(plain)))
+    }
+
+    pub(crate) fn location<'a>(&self, member: &'a Member) -> Option<(&str, &Path, &'a Path)> {
         let (label, root) = (self.roots.iter()).find(|(label, _)| {
             let below = member.path.strip_prefix(label.as_str());
             below.is_some_and(|below| below.starts_with('/'))
         })?;
         let agent = label.split('/').next()?;
-        Some((agent, root.join(&member.path[label.len() + 1..])))
+        Some((agent, root, Path::new(&member.path[label.len() + 1..])))
     }
 }
 
-/// Refuses to write to a directory of `roots`, which are the agents'. Rules:
-/// docs/formats.md `archive_restore`, `archive_outside`.
+/// Rule: docs/formats.md `archive_outside`.
 pub fn outside(path: &Path, roots: &[Root]) -> Result<()> {
-    ensure!(
-        !trees::inside(path, roots)?,
-        "{} is inside an agent's session directory; name a directory elsewhere",
-        path.display()
-    );
-    Ok(())
+    trees::check_destination(path, roots, true)
 }
 
 /// Rule: docs/formats.md `archive_restore`.
 fn prepare(to: &Path, roots: &[Root]) -> Result<()> {
-    outside(to, roots)?;
+    trees::check_destination(to, roots, false)?;
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -724,7 +707,7 @@ fn prepare(to: &Path, roots: &[Root]) -> Result<()> {
     Ok(())
 }
 
-fn extract(data: impl Read, member: &Member, to: &Path) -> Result<()> {
+fn extract(mut data: impl BufRead, member: &Member, to: &Path) -> Result<()> {
     let below = Path::new(&member.path);
     ensure!(
         (below.components()).all(|part| matches!(part, Component::Normal(_))),
@@ -737,16 +720,27 @@ fn extract(data: impl Read, member: &Member, to: &Path) -> Result<()> {
             .mode(0o700)
             .create(parent)?;
     }
-    let file = OpenOptions::new()
+    let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&path)?;
-    let written = copy(data, &file)?;
+    let mut hash = Hashing::default();
+    let damaged = "the pack is damaged; run sessidx archive verify";
+    loop {
+        let bytes = data.fill_buf().context(damaged)?;
+        if bytes.is_empty() {
+            break;
+        }
+        file.write_all(bytes)?;
+        hash.write_all(bytes)?;
+        let read = bytes.len();
+        data.consume(read);
+    }
+    if hash.digest() != member.digest {
+        fs::remove_file(&path)?;
+        bail!(damaged);
+    }
     file.set_modified(member.modified.try_into()?)?;
-    ensure!(
-        written == member.digest,
-        "the pack is damaged; run sessidx archive verify"
-    );
     Ok(())
 }

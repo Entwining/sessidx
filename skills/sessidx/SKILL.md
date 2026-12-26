@@ -44,6 +44,8 @@ Your own conversation is indexed too. Leave it out only by a session ID you know
 
 The first and last line say `complete`, `more:` with the way to the rest, or `INCOMPLETE:` with the cause and what to do. Nothing found under `INCOMPLETE` does not show that nothing exists. Report absence only for what a complete result covered, and name it: the words, the filters, this machine. When a line says to run `sessidx index`, run it once with a timeout of ten minutes, then repeat the command.
 
+For `archive pack`, point each custom agent `--root` at a directory. Use the directory containing projects for Claude Code and the one containing sessions for Copilot CLI. Report success only if the final `end` record has `complete: true` and an empty `left`. When making a backup, include every pack in the archive directory even if the command printed nothing.
+
 ## Report
 
 Give the agent, the session ID and each `SESSION:LINE` you read, and say when the answer rests on an incomplete result.

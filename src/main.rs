@@ -455,10 +455,13 @@ fn run(cli: Cli, command: &Invocation) -> Result<i32> {
         }
         Command::Grep {
             pattern,
-            filters,
+            mut filters,
             limit,
             cursor,
-        } => grep(&call, &pattern, &filters, limit, cursor.as_deref()),
+        } => {
+            filters.roots = roots.list.clone().into();
+            grep(&call, &pattern, &filters, limit, cursor.as_deref())
+        }
         Command::Show(asked) => show(&call, asked),
         Command::Count {
             metric,
@@ -732,11 +735,9 @@ fn source_errors(refresh: &mut Refresh, coverage: &mut Coverage, asked: &Asked) 
         return;
     }
     let known: Vec<String> = refresh.sources.iter().map(|s| s.path.clone()).collect();
-    for (file, reason) in std::mem::take(&mut coverage.unreadable) {
+    for (file, (status, reason)) in std::mem::take(&mut coverage.unreadable) {
         if !refresh.problems.iter().any(|(path, ..)| path == &file) {
-            refresh
-                .problems
-                .push((file, sources::Status::Unreadable, reason));
+            refresh.problems.push((file, status, reason));
         }
     }
     refresh.answer(asked);
@@ -818,6 +819,7 @@ fn show(call: &Call, asked: Show) -> Result<i32> {
     let db = &store.db;
     let place = |target: &str| json!(["show", call.path, target, asked.around, asked.raw]);
     let ask = Ask {
+        roots: call.roots.list.clone(),
         place: resume(db, asked.cursor.as_deref(), &place(&asked.targets[0]))?,
         targets: asked.targets.clone(),
         from: asked.from,
@@ -1037,8 +1039,6 @@ fn index(path: &Path, roots: &Roots, full: bool) -> Result<i32> {
 /// Rule: docs/formats.md `archive_status`.
 fn run_archive(home: &Path, roots: &Roots, command: ArchiveCommand) -> Result<i32> {
     let archive = &roots.archive;
-    // The real session directories stay closed when `--root` names others.
-    let closed = [discovery::defaults(home), roots.to_vec()].concat();
     let mut report = None;
     let packs = match command {
         ArchiveCommand::Pack => {
@@ -1047,13 +1047,18 @@ fn run_archive(home: &Path, roots: &Roots, command: ArchiveCommand) -> Result<i3
                 !roots.given || roots.archive_given,
                 "pack with --root would mix the logs of other directories into the archive that every query reads; add --archive with a directory for them"
             );
-            archive::outside(archive, &closed)?;
-            let (pack, left) = archive::pack(archive, roots, roots.given)?;
+            if roots.given {
+                archive::outside(archive, &discovery::defaults(home))?;
+            }
+            let (pack, left) = archive::pack(archive, roots, roots.given, archive::FRAME)?;
             report = Some(left);
             Vec::from_iter(pack)
         }
         ArchiveCommand::Verify => archive::verify(archive)?,
-        ArchiveCommand::Restore { target, to } => archive::restore(archive, &target, &to, &closed)?,
+        ArchiveCommand::Restore { target, to } => {
+            let closed = [discovery::defaults(home), roots.to_vec()].concat();
+            archive::restore(archive, &target, &to, &closed)?
+        }
     };
     let coverage = Coverage {
         incomplete: packs.iter().any(|pack| pack.error.is_some())

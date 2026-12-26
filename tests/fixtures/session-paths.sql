@@ -1,8 +1,8 @@
-INSERT INTO files(id,path,source,dev,inode,size,stamp,parser,status)
+INSERT INTO files(id,path,key,source,dev,inode,size,stamp,parser,status)
 VALUES
- (1,'/synthetic/transcript-1.jsonl','codex',0,1,0,'',1,'ready'),
- (2,'/synthetic/transcript-2.jsonl','codex',0,2,0,'',1,'ready'),
- (3,'/synthetic/transcript-3.jsonl','codex',0,3,0,'',1,'ready');
+ (1,'/synthetic/transcript-1.jsonl','transcript-1.jsonl','codex',0,1,0,'',1,'ready'),
+ (2,'/synthetic/transcript-2.jsonl','transcript-2.jsonl','codex',0,2,0,'',1,'ready'),
+ (3,'/synthetic/transcript-3.jsonl','transcript-3.jsonl','codex',0,3,0,'',1,'ready');
 INSERT INTO transcripts(id,file_id,path,agent,session_id,session_kind,cwd,started_at)
 SELECT id,id,path,source,CASE WHEN id<=2 THEN 'shared-thread' ELSE 'other-thread' END,
  'main','/synthetic','2026-10-01' FROM files;

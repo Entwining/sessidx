@@ -19,7 +19,7 @@ Every answer says which of these it is; it can be the last two at once:
 | --- | --- |
 | 0 | Data, or maintenance that succeeded, such as an `archive pack` with nothing to add. Also when the reader closed stdout early, as `head` does |
 | 1 | No data. Whether that shows absence is in the status, not in the code |
-| 2 | An error, which says what to do next. Also `sessidx` without arguments, which prints the help; an `index` that leaves the index stale, with its normal records and no `error`; `archive pack` that left a session out; and `archive verify` that found damage |
+| 2 | An error with recovery instructions, or `sessidx` without arguments, which prints the help. Also an `index` that leaves the index stale (normal records and no `error`), `archive pack` with a nonempty `left`, or `archive verify` that found damage |
 
 Nothing stands only on stderr.
 
@@ -116,7 +116,7 @@ Without `--root`, Sessidx reads these places below the home directory:
 
 A root that is a symbolic link is followed; links inside a root are not.
 
-`--root SOURCE=PATH` replaces all defaults, so pass both Codex directories to keep archived threads, and `shell=PATH` to keep a shell log. Give later commands the same `--root` and `--db`. Rows from a root that a call does not name stay in the index and in its answers and are not checked for changes, so use a database of its own (`--db`) for an answer about one root alone. An `--agent` for which no `--root` was given, and a `sql` statement that reads `typed_commands` without a shell root, are errors.
+`--root SOURCE=PATH` replaces all defaults, so pass both Codex directories to keep archived threads, and `shell=PATH` to keep a shell log. Give later commands the same `--root` and `--db`. On an ordinary refresh, rows from a root that a call does not name stay in the index and in its answers and are not checked for changes, so use a database of its own (`--db`) for an answer about one root alone. An `--agent` for which no `--root` was given, and a `sql` statement that reads `typed_commands` without a shell root, are errors.
 
 The default database is `~/.cache/sessidx/index.db`.
 
@@ -155,9 +155,11 @@ After an upgrade, what an earlier version indexed can need more work:
 
 - **Logs are read differently**: queries reindex the older transcripts within their two seconds, and until all are done, answer from the earlier rows and say `stale`.
 - **An index of the database differs**: until `sessidx index` builds it, queries add no new records and say `stale`.
-- **The tables differ**: every command that reads the index fails and says to run `sessidx index`, which rebuilds it from the logs. That takes minutes for a long history. A run that was cut off goes on when it is started again, and until it finishes, answers have `complete` false.
+- **The tables differ.** Queries refuse to answer until `sessidx index` updates the schema. When upgrading from schema 19 to 20, it can reuse rows for unchanged logs, even if only archived copies remain. Older schemas require a rebuild. So does using `--root` to exclude indexed live paths or `--archive` to drop a known pack. An upgrade can take minutes. If interrupted, repeat the same `index` command. Answers remain incomplete while the refresh catches up.
 
-`index --full` rebuilds the index on purpose. Either rebuild refuses while a directory or a [pack](#archive) that gave rows is gone, damaged, or unreadable, until it is back or `--root` or `--archive` names only what remains. A database that a newer Sessidx or another program wrote is left as it is, and every command that opens it fails with the way out.
+`index --full` starts over every time. Both schema upgrades and rebuilds check the session roots and verify known [packs](#archive) in full. Restore missing sources or explicitly select what remains. Use `--root` for each remaining root. **Only during a schema upgrade or rebuild does `--archive` accept replacements under known names and drop missing packs from the index.** The directory must exist and any known packs in it must pass verification.
+
+Every command that opens a database written by a newer Sessidx or another program leaves it untouched and reports how to proceed.
 
 `index` also compacts the database when most of it is new, which needs free disk space of up to twice its size. When that fails, the index still answers, and the error says so. Queries never compact, so an index that only queries refresh gets slower to read until `index` runs.
 
@@ -493,15 +495,19 @@ Records come in the order of `kind`, then newest file first:
 
 #### Reading archived sessions
 
-When an original is gone, every command reads the session from the archive, under the same path, line numbers, and references. While the agent's file is there, that one is read. The refresh before each query takes new packs over as its time allows and says `stale` until that is done; `sessidx index` does it in one run.
+Queries use the agent's file while it exists, then the latest archived copy with the same path, line numbers and references. `sessidx index` can build a fresh index from a mix of packs from 0.0.28, 0.0.29 and this release, even if the originals are gone. Queries report `stale` while the refresh catches up.
 
 No other tool can open the path of such a session, so `show` says beside it that the session is archived, the records of `show` and `search` have `"archived": true`, and `sessions.archived` is 1.
 
-With `--root`, the archive is read only when `--archive` names it or the index has read its packs before. The archive has an entry of its own in `refresh.sources` and `doctor`, with `source` `archive`. It is `missing` when the archive or a pack that was read is gone, or when another pack has taken its name, and `unreadable` when a pack is damaged, cannot be read, or was written by a newer Sessidx. What was indexed stays, and the answer is incomplete and stale, unless it is only about agents whose logs are not archived. Damage is found when a record in it is read; that record is then unavailable.
+With default roots, queries and `index` use the default archive unless you pass `--archive`. With `--root` they use only an explicit archive or one the index already knows. The `archive` commands work without an index, so repeat `--archive` for a custom location.
+
+A missing default archive that the index has never used is harmless (`not_found` in `doctor`). Otherwise, `end.refresh.sources` and `doctor` report `archive` as `missing` for an absent archive or known pack, or a detected replacement. Read errors and unsupported packs give `unreadable`. If the reason names a newer format or agent, update Sessidx. Queries that include agents covered by the archive report incomplete, stale answers.
+
+If a pack is missing or unreadable, an ordinary refresh keeps its indexed rows unless a live log or a newer archived copy supersedes them. `search` can still find those rows, but `show` and `grep` need the pack to read the full records. Damage can go unnoticed until a query reads the affected frame, an upgrade or rebuild verifies the pack, or you run `archive verify`.
 
 #### What a pack holds
 
-A session is archived whole, once the newest of its files was last written 90 days ago: its subagents' transcripts and the files beside them, such as `tool-results`, and for Copilot CLI everything in the session's directory. A Claude Code project's `memory` directory stays out. A `.jsonl.zst` rollout is stored decoded, under its `.jsonl` name.
+A session becomes eligible once all its files have been idle for 90 days. This includes subagent transcripts and side files such as `tool-results`, and the whole session directory for Copilot CLI. A Claude Code project's `memory` directory stays out. Sessidx decodes a `.jsonl.zst` transcript and stores it under its `.jsonl` name. Side files keep their names and bytes, even when both `.jsonl` and `.jsonl.zst` exist.
 
 A transcript in a pack is **not a byte-for-byte copy**. The encrypted or signed reasoning that only its vendor's API can read is replaced by an empty string, so an agent cannot continue a restored session, and a `grep` for a pattern in it finds nothing:
 
@@ -512,28 +518,32 @@ A transcript in a pack is **not a byte-for-byte copy**. The encrypted or signed 
 
 Every other byte is the original's, so a record keeps its line number and readable reasoning stays.
 
-A pack is a pax `tar` in zstd frames: `zstd -dc PACK | tar -x` restores it without Sessidx. Its files are named by agent, the root's last directory, and the path below it, such as `codex/sessions/2026/09/01/rollout-….jsonl`. The last one, `sessidx-manifest.json`, has:
+To extract a pack without Sessidx, run `zstd -dc PACK | tar -x` in an empty private directory outside the session roots. Use a separate directory for each pack to keep all copies. Member paths start with the agent and the root's last directory, as in `codex/sessions/2026/09/01/rollout-….jsonl`. The last member, `sessidx-manifest.json`, contains the following fields.
 
-- the directory that each root was
-- `rules`, the name of the list of values left out: `reasoning-2` for those above, `reasoning-1` for those without Copilot CLI's
-- for each file, `path`, main `session`, whether it is a `transcript`, `offset` in the decoded pack, `length` and `sha256` as stored, and `modified`
-- for a file with values left out, `emptied`: their number (`values`), their `bytes`, and the `length` and `sha256` of the `original`, decoded
-- `links`: each link between two sessions, with its path and that of what it led to
+- `version` (1), `sealed_at` and the original directory of each entry in `roots`
+- `rules`, the omissions applied to transcripts (`reasoning-2` for the list above, `reasoning-1` before Copilot CLI)
+- `members` in archive order, each with its `path`, main `session`, `transcript` flag, `offset` in the decoded pack, stored `length` and `sha256`, and `modified` time
+  - Members with omissions also have `emptied` with the number of `values`, their `bytes`, and the decoded `original` file's `length` and `sha256`.
+- `links`, the paths and targets of links between sessions
 
 #### pack, verify, restore
 
-`archive pack` writes the files that the archive does not hold yet, or that changed since, as one new pack, named by the time it was begun in UTC, such as `2026-12-24T061203.123Z.tar.zst`. A pack gets its name only after it was read back and compared with the originals, so a run that is cut off leaves none. An earlier copy of a changed file stays. Only one `pack` runs at a time. With `--root` it needs `--archive`.
+`archive pack` writes one pack of new or changed files, or none if there is nothing to add. A file that switches between transcript and side file gets a fresh copy. Only one run can write to an archive at a time. With `--root` it needs `--archive`. Each agent root to pack must be a directory or a link to one. For Claude Code and Copilot CLI, use the directory containing projects or sessions respectively. A transcript directly under either of those roots stops the run.
 
-Its `pack` record has `pack`, `sessions`, `members` (files), `bytes` (decoded), `pack_bytes`, and, when values were left out, `emptied` with their number (`values`) and `bytes`. Its `end` adds:
+Sessidx reads the pack back and checks the originals before sealing it under the UTC start time of the run, as in `2026-12-24T061203.123Z.tar.zst`. If the run stops before sealing, the next run starts over. An interruption after sealing can leave a pack even if the command printed nothing. Back up every pack under its original name. Earlier packs can hold unchanged files from the same session.
+
+A new pack gets one `pack` record with `pack`, `sessions`, `members` (files), `bytes` (decoded), `pack_bytes` and, for omissions, `emptied` with their number (`values`) and `bytes`. The `end` record adds the following fields.
 
 - `recent_sessions`: sessions that are not old enough.
 - `archived_files`: files of older sessions that the archive already holds.
-- `left`: what kept an old enough session out, a file that could not be read or that changed meanwhile, as `{"path","reason"}`. The answer is then incomplete, the exit code 2, and the next run tries again. The whole session stays out, except where a Codex or Pi transcript cannot be read far enough to tell its session.
+- `left` lists problems as `{"path","reason"}`. An unreadable file keeps the session out if Sessidx can identify it. A failed check before sealing also keeps the session out. If the final check finds a missing file or a change in length or modification time, the sealed pack stays in place. A nonempty list means an incomplete run and exit code 2.
 - `not_covered`: the other agents that have a directory here.
 
-`archive verify` reads every pack whole and compares it with its manifest, without the originals. A damaged pack has `error` in its record. An archive without a pack exits 1.
+Require a final `end` record with `"complete": true` and `"left": []`, even when there was nothing to add. Otherwise keep the originals and retry when the sessions are idle.
 
-`archive restore TARGET --to DIR` writes the files of one session or pack below `DIR`, which must be empty or not exist, and must not be inside an agent's session directory. `TARGET` is a main session's ID, the original path of any of its files, or a pack's file name. A session gets the latest copy of each file. A damaged pack stops the restoring of sessions, since it may hold a later copy; a whole pack can still be restored by name. Where values were left out, the `pack` record has `emptied` and a `notice` that says what this means.
+`archive verify` checks each pack present against its own manifest. It needs neither the originals nor the index, so it cannot detect a missing pack or a valid replacement. A pack that fails has `error` in its record. With no packs the command exits 1.
+
+`archive restore TARGET --to DIR` requires an empty or new directory outside the session roots. Give the main session ID or the original path of one of its files to restore the latest copy of each file across packs. This requires every manifest to be readable. If an older pack stored a `.jsonl.zst` attachment as `.jsonl`, use the main session ID. Attachment paths must match the stored name exactly. Give a pack's file name to restore just that pack, even if another is unreadable. Where values were left out, the `pack` record has `emptied` and a `notice` that says what this means.
 
 ### skill
 

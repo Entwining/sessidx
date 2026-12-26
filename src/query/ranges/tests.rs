@@ -20,17 +20,17 @@ fn packed(dir: &Path) -> (PathBuf, u64, Shared) {
     fs::File::open(&log).unwrap().set_modified(old).unwrap();
     let source = RootKind::Agent(&adapters::CLAUDE);
     let roots = [Root { source, path: root }];
-    let (packed, _) = archive::pack(&dir.join("archive"), &roots, true).unwrap();
+    let (packed, _) = archive::pack(&dir.join("archive"), &roots, true, archive::FRAME).unwrap();
     let path = packed.unwrap().pack;
-    let start = Pack::open(&path).unwrap().manifest.members[0].offset;
-    let look = Look::of(&fs::metadata(&path).unwrap());
+    let pack = Pack::open(&path).unwrap();
+    let start = pack.manifest.members[0].offset;
+    let hash = pack.reader.manifest_hash().unwrap();
     let shared = Shared {
         index: String::new(),
         deadline: Instant::now(),
         opened: HashMap::new(),
-        packs: HashMap::from([(1, (path.clone(), look))]),
-        known: HashMap::new(),
-        reader: None,
+        packs: HashMap::from([(1, (path.clone(), hash))]),
+        held: None,
     };
     (path, start, shared)
 }
@@ -51,39 +51,33 @@ fn records_of_a_pack_are_read_from_the_frame_decoded_last() {
     read(3, b"two");
 }
 
-/// Reading a frame opens the pack again.
-// Rules: packed_frames
+// Rules: grep_source_check, source_links
 #[test]
-fn a_pack_whose_frame_table_was_read_is_not_kept_open() {
-    type Change = fn(&Path);
-    let changes: [(Change, &str); 2] = [
-        (|path| fs::remove_file(path).unwrap(), "it is gone"),
-        (
-            |path| {
-                fs::copy(path, path.with_extension("new")).unwrap();
-                fs::rename(path.with_extension("new"), path).unwrap();
-            },
-            "it is not the file that was read",
-        ),
-    ];
-    for (change, reason) in changes {
-        let dir = tempfile::tempdir().unwrap();
-        let (path, start, mut shared) = packed(dir.path());
-        shared.known(1).unwrap();
-        change(&path);
-        for (offset, text) in [(0, b"one"), (3, b"two")] {
-            let error = shared.read_packed((1, start), offset, 3, sha256(text));
-            let error = error.unwrap_err().downcast::<Unreadable>().unwrap();
-            assert_eq!((error.file, &*error.reason), (path.clone(), reason));
-        }
-    }
+fn an_open_log_cannot_vouch_for_another_name_of_the_same_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("a.jsonl");
+    let second = dir.path().join("b.jsonl");
+    fs::write(&first, b"one").unwrap();
+    fs::hard_link(&first, &second).unwrap();
+    let meta = second.metadata().unwrap();
+    let mut log = Log {
+        roots: &[],
+        path: first.to_str().unwrap(),
+        expected: (meta.dev(), meta.ino()),
+        source: &mut None,
+    };
+    log.check().unwrap();
+    fs::remove_file(&second).unwrap();
+    std::os::unix::fs::symlink(&first, &second).unwrap();
+    log.path = second.to_str().unwrap();
+    assert!(log.check().is_err());
 }
 
-// Rules: grep_source_check
+// Rules: grep_source_check, source_links
 #[test]
 fn records_read_while_their_file_changed_are_read_again_one_by_one() {
     type Change = fn(&Path);
-    let changes: [(&str, Change, [bool; 2]); 5] = [
+    let changes: [(&str, Change, [bool; 2]); 6] = [
         ("nothing", |_| {}, [true, true]),
         (
             "appended",
@@ -114,6 +108,15 @@ fn records_read_while_their_file_changed_are_read_again_one_by_one() {
             },
             [false, false],
         ),
+        (
+            "link to the same inode",
+            |path| {
+                let moved = path.with_extension("moved");
+                fs::rename(path, &moved).unwrap();
+                std::os::unix::fs::symlink(moved, path).unwrap();
+            },
+            [false, false],
+        ),
     ];
     for (what, change, left) in changes {
         let dir = tempfile::tempdir().unwrap();
@@ -121,6 +124,10 @@ fn records_read_while_their_file_changed_are_read_again_one_by_one() {
         fs::write(&path, b"onetwo").unwrap();
         let meta = fs::metadata(&path).unwrap();
         let mut log = Log {
+            roots: &[Root {
+                source: RootKind::Agent(&adapters::CODEX),
+                path: dir.path().to_owned(),
+            }],
             path: path.to_str().unwrap(),
             expected: (meta.dev(), meta.ino()),
             source: &mut None,

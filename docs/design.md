@@ -18,11 +18,11 @@ A log is the evidence, and the index is derived from it. The archive is a second
 
 - **How a record becomes rows**: a version for each file, the sum of the shared `PARSER_VERSION` and the adapter's `VERSION`. Queries read the files with another number again, a part at a time, and answer as `stale` until that is done (`parser_version`).
 - **Views and indexes**: no version. Every refresh compares them with `src/schema.sql`. It recreates views that differ, but only `sessidx index` builds an index, and until then queries index nothing new (`schema_definitions`).
-- **Tables and triggers**: the schema version. Every query of the index refuses the older one until `sessidx index` has replaced it, which reads all logs again (`schema_replacement`).
+- **Tables and triggers** change the schema version. Queries refuse an older schema until `sessidx index` updates it. When the [upgrade](cli.md#refresh) from 19 to 20 can reuse rows, replacing the archive tables and adding a file key preserves the index identity and the IDs of unchanged records (`schema_replacement`).
 
 For this reason the tables are private and `sql` reads views: a public name or a join changes without a schema version. What belongs to the archive but not to a row, such as which files form a session, stays out of the adapters, since a change there would read that agent's logs again for the same rows.
 
-A replacement, like `index --full`, drops the only trace of a root or a pack that is gone. So both refuse while a root or a pack that gave rows is missing or cannot be read; restore it, or pass `--root` or `--archive` for what remains. The new index knows the packs of the old one from its first transaction on (`pack_trouble`), but not its roots: one that goes missing before the next run leaves answers that pass for complete, as during a first index.
+Schema upgrades and `index --full` check the selected sources before replacing tables. The first transaction records the verified packs (`pack_trouble`). A full rebuild loses the old roots, so a root that goes missing before its first file is indexed can leave answers that pass for complete, as during a first index.
 
 ## Agents and their logs
 
@@ -78,13 +78,15 @@ A query refreshes the index first, with a budget; `sessidx index` has none. New 
 
 A record keeps its name, the path the agent wrote it to and its line, wherever its bytes are. A transcript therefore keeps its one row when its original is gone. The agent's own file wins while it is there, then the copy in the pack that was sealed last (`packed_log`).
 
-**A pack is written once and never changed**, and what it holds may be the only copy. So a run reads each pack back and compares it with the originals before it gives it its name, by code that shares only the list of values with the code that left them out (`archive_proof`). A session whose files changed meanwhile stays out. This reading can be answered from the system's cache, so `archive verify` in a later run is the check of what the disk kept.
+**A v1 pack is a pax `tar` in independent, checksummed zstd frames.** The last data frame holds [`sessidx-manifest.json`](cli.md#what-a-pack-holds) on its own. A zstd seek table follows with compressed and decoded lengths and no optional checksum column. The reader accepts windows up to 128 MiB and decoded frames up to 1 GiB. It locates members by their 64-bit offsets in the decoded stream, independent of the writer's choice of frame boundaries (`archive_earlier`).
+
+**A sealed pack is never changed.** The writer checks each transcript line against the original as it goes (`archive_proof`), then reads the new pack back. Before sealing it, the writer compares each new member's original digest with the file at its path and checks the length and modification time of every file read for the pack. It rebuilds the pack without sessions that fail either check. A final check of lengths and times covers even files already held in earlier packs (`archive_changed_original`). It can miss a rewrite that preserves both after the digest check.
 
 **The reasoning that a pack leaves out moves the records behind it.** When the original is gone and the pack's copy was made of the very file that was indexed, only places and digests change in the index, and events keep their rows and IDs (`packed_places`). Any other copy is compared as a changed log.
 
-**Decoding a frame is what reading a pack costs.** Packs are sorted so that the logs of a month or a project lie in few frames (`archive_order`), and `grep` reads all it wants of a frame at once, so that no page decodes one twice (`packed_frames`).
+**Reading a record requires decoding every frame it spans.** The current writer keeps each transcript line in one frame. In earlier packs a line can cross a boundary, so `grep` may decode a frame again and need another page to finish the scan (`packed_frames`).
 
-An archive that did not change costs a refresh nothing for each transcript in it, but the work for the packs grows with the square of their number: each refresh looks the name of every pack up in the catalog and the other way round. Each `archive pack` that finds new logs adds one.
+An ordinary refresh lists pack names without opening settled packs. Before indexing logs at saved offsets, it checks the digest of the manifest frame and its decoded offset on the file it will read (`pack_replaced`).
 
 ## Privacy and limits
 

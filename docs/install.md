@@ -36,7 +36,9 @@ brew upgrade sessidx
 
 This updates the program and the linked skill together. Sessidx never updates itself.
 
-Nothing runs in the background: each query first indexes new and changed logs, with a budget of two seconds. After an upgrade that reads logs differently, results stay incomplete until the older logs are indexed again; run `sessidx index` to finish at once. When an upgrade changes the index's tables, every query says to run `sessidx index`, which then takes as long as the first time. [Refresh](cli.md#refresh) has the details.
+When the index tables change, queries ask you to run `sessidx index`. Use your usual options and leave [existing packs](cli.md#reading-archived-sessions) in place. You can upgrade directly from 0.0.28 or 0.0.29 and Sessidx may [reuse rows for unchanged logs](cli.md#refresh). A rebuild can take as long as the first index.
+
+Nothing runs in the background. Each query refreshes the index with a two-second budget. After a change to how Sessidx reads logs, answers stay incomplete until it catches up. `sessidx index` finishes the work without that time limit.
 
 ## Where it looks
 
@@ -48,7 +50,7 @@ Keep your original logs and hold off on `sessidx archive pack` while we evaluate
 
 To keep Claude Code transcripts longer, raise [`cleanupPeriodDays`](https://code.claude.com/docs/en/claude-directory#cleaned-up-automatically) from its default of 30 days. Transcripts of sessions you started in Claude Desktop or Cowork, or most recently continued there, are kept at any age by default.
 
-Keep any packs you already have. Use the current release to [restore a session](cli.md#pack-verify-restore) with `sessidx archive restore SESSION_ID --to DIR`. Choose an empty directory outside the agents' session directories. Packs and restored files are unredacted, so keep both private. The agent cannot resume a session from files that omit signatures or encrypted reasoning.
+Keep all existing packs under their original names. A session can have files in several packs. Use the current release to [restore a session](cli.md#pack-verify-restore) with `sessidx archive restore SESSION_ID --to DIR`. Choose an empty directory outside the agents' session directories. Packs and restored files are unredacted, so keep both private. The agent cannot resume a session from files that omit signatures or encrypted reasoning.
 
 ## Build from source
 

@@ -35,6 +35,7 @@ pub enum Speaker {
 /// What `show` was asked.
 #[derive(Clone, Debug, Default)]
 pub struct Ask {
+    pub roots: Vec<crate::discovery::Root>,
     pub targets: Vec<String>,
     /// Where the conversation of the first target starts.
     pub from: Option<i64>,
@@ -497,6 +498,7 @@ fn resolve(db: &Connection, target: &str) -> Result<(Vec<Source>, Scope)> {
 /// Reads records from their logs, each checked against the index.
 struct Logs<'db> {
     db: &'db Connection,
+    roots: &'db [crate::discovery::Root],
     shared: Shared,
     open: Option<super::ranges::CachedSource>,
 }
@@ -526,6 +528,7 @@ impl Logs<'_> {
         }
         let mut bytes = Vec::new();
         let mut log = Log {
+            roots: self.roots,
             path: &source.path,
             expected: (dev, inode),
             source: &mut self.open,
@@ -732,6 +735,7 @@ pub fn show(db: &Connection, ask: &Ask, room: Room) -> Result<Reading> {
         db,
         logs: Logs {
             db,
+            roots: &ask.roots,
             shared: Shared::new(db, std::time::Instant::now() + crate::BUDGET)?,
             open: None,
         },

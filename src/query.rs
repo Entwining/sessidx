@@ -42,6 +42,9 @@ pub enum Role {
 
 #[derive(Args, Clone, Debug, Default, Serialize)]
 pub struct Filters {
+    #[arg(skip)]
+    #[serde(skip)]
+    pub roots: std::sync::Arc<[crate::discovery::Root]>,
     #[arg(long, value_parser = adapters::agent(), help = format!("Only this agent ({}); repeat for a union", adapters::names()))]
     pub agent: Vec<&'static Adapter>,
     /// Only events from this speaker

@@ -4,7 +4,7 @@ use crate::{
     discovery::RootKind,
 };
 use serde_json::json;
-use std::{io::Write, os::unix::fs::PermissionsExt, sync::Barrier};
+use std::os::unix::fs::PermissionsExt;
 
 const MAIN: &str = "00000000-0000-4000-8000-000000000001";
 const OTHER: &str = "00000000-0000-4000-8000-000000000002";
@@ -57,23 +57,26 @@ impl Home {
         self.dir.path().join("archive")
     }
 
-    fn choose(&self) -> (Writing, Batch) {
-        let writing = Writing::begin(&self.archive()).unwrap();
-        let batch = writing.choose(&self.roots, true, self.now).unwrap();
-        (writing, batch)
-    }
-
     fn pack(&self) -> (Option<Summary>, Report) {
-        let (writing, mut batch) = self.choose();
-        let pack = self.seal(&writing, &mut batch);
-        (pack, batch.report)
+        // Give successive packs distinct timestamps for chronological sorting.
+        let runs = sealed(&self.archive())
+            .unwrap()
+            .map_or(0, |packs| packs.len());
+        let now = self.now + Duration::from_secs(runs as u64);
+        pack_at(&self.archive(), &self.roots, true, FRAME, now).unwrap()
     }
 
-    fn seal(&self, writing: &Writing, batch: &mut Batch) -> Option<Summary> {
-        // One second for each run before, as a pack is named by its time.
-        let runs = sealed(&writing.archive).unwrap().len();
-        let now = SEALED_AT.parse::<Timestamp>().unwrap() + Duration::from_secs(runs as u64);
-        writing.seal(batch, now).unwrap()
+    fn write_pack(&self, found: &mut trees::Found, sessions: &[Session]) -> Option<Summary> {
+        let archive = self.archive();
+        write_pack(
+            &archive,
+            &lock(&archive).unwrap(),
+            found,
+            sessions,
+            self.now.try_into().unwrap(),
+            FRAME,
+        )
+        .unwrap()
     }
 
     fn members(&self, pack: &Summary) -> Vec<(String, String)> {
@@ -116,7 +119,7 @@ fn a_session_tree_is_archived_whole_once_all_of_it_is_old() {
         // Not session history.
         (format!("{project}/memory/MEMORY.md"), 200),
         (format!("{project}/sessions-index.json"), 200),
-        (format!("{project}/cafe/notes.md"), 200),
+        (format!("{project}/cafe/notes.jsonl"), 200),
     ] {
         home.write(&path, &path, days);
     }
@@ -165,10 +168,6 @@ fn a_session_tree_is_archived_whole_once_all_of_it_is_old() {
             format!("claude/projects/-work/{MAIN}/subagents/agent-a1.jsonl"),
             MAIN,
         ),
-        (
-            format!("claude/projects/-work/{MAIN}/tool-results/b.txt"),
-            MAIN,
-        ),
         (archived.into(), "c1"),
         (format!("{dir}-c1.jsonl"), "c1"),
         (format!("{dir}-c2.jsonl"), "c1"),
@@ -177,10 +176,14 @@ fn a_session_tree_is_archived_whole_once_all_of_it_is_old() {
             "c5",
         ),
         ("copilot/session-state/g1/events.jsonl".into(), "g1"),
-        ("copilot/session-state/g1/files/a.jsonl".into(), "g1"),
-        ("copilot/session-state/g1/session.db".into(), "g1"),
         ("pi/sessions/--work--/t_p2.jsonl".into(), "t_p2"),
         ("pi/sessions/--work--/t_p1.jsonl".into(), "p1"),
+        (
+            format!("claude/projects/-work/{MAIN}/tool-results/b.txt"),
+            MAIN,
+        ),
+        ("copilot/session-state/g1/files/a.jsonl".into(), "g1"),
+        ("copilot/session-state/g1/session.db".into(), "g1"),
     ]
     .map(|(path, session)| (path, session.to_owned()));
     assert_eq!(home.members(&pack), expected);
@@ -196,6 +199,68 @@ fn a_session_tree_is_archived_whole_once_all_of_it_is_old() {
     assert_eq!(restored, rollout("c2", Some("c1")));
     assert!(to.join(archived).exists());
     assert!(!to.join(PI.name).exists());
+}
+
+// Rules: archive_side_files, archive_restore, archive_changed_original
+#[test]
+fn side_files_keep_their_names_and_bytes_even_beside_a_jsonl_file() {
+    let home = Home::new();
+    let files = "copilot/session-state/one/files";
+    let tools = format!("claude/projects/-work/{MAIN}/tool-results");
+    let compressed = zstd::encode_all(&b"other"[..], 3).unwrap();
+    let event = br#"{"type":"assistant.message","data":{"reasoningOpaque":"a"}}"#;
+    let plain = home.write(&format!(".{files}/notes.jsonl"), "plain", 100);
+    home.write(&format!(".{files}/notes.jsonl.zst"), &compressed, 100);
+    home.write(&format!(".{files}/events.jsonl"), event, 100);
+    let tar = home.write(&format!(".{files}/data.tar.zst"), &compressed, 100);
+    let solo = home.write(&format!(".{tools}/solo.jsonl.zst"), &compressed, 100);
+
+    let pack = home.pack().0.unwrap();
+    assert_eq!(pack.members, 5);
+    let out = home.restore(solo.to_str().unwrap(), CLAUDE.name).unwrap();
+    assert_eq!(
+        fs::read(out.join(format!("{tools}/solo.jsonl.zst"))).unwrap(),
+        compressed
+    );
+    let out = home
+        .restore(tar.to_str().unwrap(), COPILOT.name)
+        .unwrap()
+        .join(files);
+    assert_eq!(fs::read(out.join("notes.jsonl")).unwrap(), b"plain");
+    assert_eq!(fs::read(out.join("notes.jsonl.zst")).unwrap(), compressed);
+    assert_eq!(fs::read(out.join("events.jsonl")).unwrap(), event);
+    assert_eq!(home.pack().1.archived_files, 5);
+
+    // The compressed sibling cannot stand in for the file that disappeared.
+    let missing = plain.with_file_name("events.jsonl.zst");
+    assert!(home.restore(missing.to_str().unwrap(), "missing").is_err());
+    let found = trees::find(&home.roots, true, &home.archive()).unwrap();
+    let files = &found.trees[&(COPILOT.name, "one".into())];
+    let file = files.iter().find(|f| f.path == plain).unwrap();
+    fs::remove_file(plain).unwrap();
+    assert!(file.open().is_err());
+    assert!(!file.is_still(compressed.len() as u64));
+}
+
+// Rules: archive_increment, archive_side_files
+#[test]
+fn an_earlier_pack_could_have_emptied_a_side_file_as_a_transcript() {
+    let home = Home::new();
+    let member = format!("claude/projects/-work/{MAIN}/tool-results/b.jsonl");
+    let original = thinking("Zm9v");
+    let path = home.write(&format!(".{member}"), &original, 100);
+    let mut found = trees::find(&home.roots, true, &home.archive()).unwrap();
+    let mut sessions = idle(&mut found, home.now).unwrap();
+    sessions[0].files[0].transcript = true;
+    let earlier = home.write_pack(&mut found, &sessions).unwrap();
+    assert!(earlier.emptied.is_some());
+    let alias = path.with_extension("jsonl.zst");
+    assert!(home.restore(alias.to_str().unwrap(), "missing").is_err());
+    let out = home.restore(MAIN, "earlier").unwrap();
+    assert!(out.join(&member).exists());
+    home.pack();
+    let out = home.restore(MAIN, "out").unwrap();
+    assert_eq!(fs::read_to_string(out.join(member)).unwrap(), original);
 }
 
 /// So that a search narrowed by either decodes few frames.
@@ -226,11 +291,6 @@ fn a_pack_is_sorted_by_the_month_and_the_project_of_whole_trees() {
         ),
         (".claude/projects/-b/s1.jsonl", "s1".into(), september),
         (
-            &format!(".claude/projects/-a/{MAIN}/tool-results/b.txt"),
-            "side".into(),
-            august,
-        ),
-        (
             ".codex/sessions/r-c9.jsonl",
             codex("c9", None, "/ab"),
             september,
@@ -256,6 +316,11 @@ fn a_pack_is_sorted_by_the_month_and_the_project_of_whole_trees() {
             copilot("/b"),
             august,
         ),
+        (
+            &format!(".claude/projects/-a/{MAIN}/tool-results/b.txt"),
+            "side".into(),
+            august,
+        ),
         (".copilot/session-state/g1/plan.md", "plan".into(), august),
     ];
     for (path, data, days) in &files {
@@ -266,7 +331,7 @@ fn a_pack_is_sorted_by_the_month_and_the_project_of_whole_trees() {
     assert_eq!(Vec::from_iter(paths), files.map(|(path, ..)| path));
 }
 
-// Rules: archive_increment
+// Rules: archive_increment, archive_name
 #[test]
 fn a_run_takes_only_files_whose_bytes_the_archive_lacks() {
     let home = Home::new();
@@ -276,6 +341,7 @@ fn a_run_takes_only_files_whose_bytes_the_archive_lacks() {
     home.write(&side, "side", 100);
     let first = home.pack().0.unwrap();
     assert_eq!(first.members, 2);
+    assert!(first.pack.ends_with("2026-12-24T000000.000Z.tar.zst"));
 
     // A new time with the same bytes is no change.
     home.write(&path, "one\n", 95);
@@ -284,21 +350,15 @@ fn a_run_takes_only_files_whose_bytes_the_archive_lacks() {
     assert_eq!(report.archived_files, 2);
 
     home.write(&path, "one\ntwo\n", 91);
-    // Rule: docs/formats.md `archive_name`.
-    let written = fs::read(&first.pack).unwrap();
-    let (writing, mut batch) = home.choose();
-    let error = writing.seal(&mut batch, SEALED_AT.parse().unwrap());
-    assert!(error.unwrap_err().to_string().contains("exists already"));
-    assert_eq!(fs::read(&first.pack).unwrap(), written);
-    drop(writing);
+    assert!(pack_at(&home.archive(), &home.roots, true, FRAME, home.now).is_err());
     let second = home.pack().0.unwrap();
     assert!(second.pack > first.pack);
     assert_eq!(second.members, 1);
 
     // Few people use every agent: only a directory that was named must exist.
     fs::remove_dir(&home.roots[3].path).unwrap();
-    assert!(trees::find(&home.roots, false).is_ok());
-    assert!(trees::find(&home.roots, true).is_err());
+    assert!(trees::find(&home.roots, false, &home.archive()).is_ok());
+    assert!(trees::find(&home.roots, true, &home.archive()).is_err());
 
     // A session has the latest copy of each file, a pack its own.
     let member = format!("claude/projects/-work/{MAIN}.jsonl");
@@ -310,6 +370,189 @@ fn a_run_takes_only_files_whose_bytes_the_archive_lacks() {
         read(home.restore(first.pack.to_str().unwrap(), "first").unwrap()),
         "one\n"
     );
+}
+
+// Rules: archive_increment, archive_tree, archive_left, packed_moved
+#[test]
+fn a_parent_found_later_joins_an_unchanged_subagent_to_the_main_session() {
+    let home = Home::new();
+    home.write(".codex/sessions/c1.jsonl", rollout("c1", None), 100);
+    let leaf = "codex/sessions/c3.jsonl";
+    let original = home.write(&format!(".{leaf}"), rollout("c3", Some("c2")), 100);
+    assert_eq!(home.pack().0.unwrap().sessions, 2);
+
+    let parent = home.write(
+        ".codex/archived_sessions/c2.jsonl",
+        rollout("c2", Some("c1")),
+        100,
+    );
+    // The old assignment to c2 now leads to c1 even without a readable header.
+    let saved = home.dir.path().join("saved");
+    fs::rename(&original, &saved).unwrap();
+    let damaged = |days| home.write(&format!(".{leaf}.zst"), "not zstd", days);
+    damaged(1);
+    let (pack, report) = home.pack();
+    assert!(pack.is_none() && report.left.is_empty());
+    assert_eq!(report.recent_sessions, 1);
+    let path = damaged(100);
+    let (pack, report) = home.pack();
+    assert!(pack.is_none());
+    assert_eq!(report.left[0].path, path);
+    fs::remove_file(path).unwrap();
+    fs::rename(saved, &original).unwrap();
+
+    assert_eq!(home.pack().0.unwrap().members, 2);
+    assert!(home.restore("c1", "out").unwrap().join(leaf).exists());
+
+    fs::remove_file(parent).unwrap();
+    assert!(home.pack().0.is_none());
+
+    let moved = "codex/archived_sessions/c3.jsonl";
+    let path = home.dir.path().join(format!(".{moved}"));
+    fs::rename(original, &path).unwrap();
+    assert_eq!(home.pack().0.unwrap().members, 1);
+    let out = home.restore(path.to_str().unwrap(), "moved").unwrap();
+    assert!(out.join("codex/sessions/c1.jsonl").exists());
+    assert!(out.join("codex/archived_sessions/c2.jsonl").exists());
+    assert!(out.join(moved).exists());
+
+    let latest = rollout("c3", Some("c2")) + "{}\n";
+    home.write(&format!(".{moved}"), &latest, 95);
+    home.pack();
+    let out = home.restore("c1", "latest").unwrap();
+    assert_eq!(fs::read_to_string(out.join(moved)).unwrap(), latest);
+    assert!(!out.join(leaf).exists());
+}
+
+// Rules: archive_increment, archive_restore, packed_moved
+#[test]
+fn an_old_path_names_the_session_of_the_latest_copy() {
+    let home = Home::new();
+    let old = home.write(".codex/sessions/c3.jsonl", rollout("c3", Some("c2")), 100);
+    home.pack();
+    fs::remove_file(&old).unwrap();
+    let moved = "codex/archived_sessions/c3.jsonl";
+    let latest = rollout("c3", Some("c2")) + "{}\n";
+    home.write(&format!(".{moved}"), &latest, 100);
+    home.write(".codex/sessions/c2.jsonl", rollout("c2", Some("c1")), 100);
+    home.write(".codex/sessions/c1.jsonl", rollout("c1", None), 100);
+    home.pack();
+
+    for (path, dest) in [
+        (&old, "plain"),
+        (&old.with_extension("jsonl.zst"), "compressed"),
+    ] {
+        let out = home.restore(path.to_str().unwrap(), dest).unwrap();
+        assert!(out.join("codex/sessions/c1.jsonl").exists());
+        assert_eq!(fs::read_to_string(out.join(moved)).unwrap(), latest);
+        assert!(!out.join("codex/sessions/c3.jsonl").exists());
+    }
+    assert!(home.restore("c2", "obsolete").is_err());
+    let unseen = old.with_file_name("other/c3.jsonl");
+    assert!(home.restore(unseen.to_str().unwrap(), "unseen").is_err());
+}
+
+// Rules: archive_tree, archive_left, archive_increment
+#[test]
+fn a_missing_parent_does_not_split_a_known_tree() {
+    let mut home = Home::new();
+    let main = ".codex/sessions/c1.jsonl";
+    let child = ".codex/archived_sessions/c3.jsonl";
+    home.write(main, rollout("c1", None), 100);
+    let parent = home.write(".codex/sessions/c2.jsonl", rollout("c2", Some("c1")), 100);
+    let old = home.write(".codex/sessions/c3.jsonl", rollout("c3", Some("c2")), 100);
+    home.pack();
+    fs::remove_file(parent).unwrap();
+    fs::remove_file(old).unwrap();
+
+    // This child was first seen while c3 was absent. Its provisional
+    // assignment must not override c3's own after c3 returns.
+    home.write(".codex/sessions/c5.jsonl", rollout("c5", Some("c3")), 100);
+    assert_eq!(home.pack().0.unwrap().members, 1);
+    home.roots.swap(1, 2);
+    for (main_age, child_age) in [(1, 100), (100, 1)] {
+        home.write(main, rollout("c1", None) + "{}\n", main_age);
+        home.write(child, rollout("c3", Some("c2")), child_age);
+        let (pack, report) = home.pack();
+        assert!(pack.is_none());
+        assert_eq!(report.recent_sessions, 1);
+    }
+    let descendant = ".codex/sessions/c4.jsonl";
+    home.write(child, rollout("c3", Some("c2")), 100);
+    home.write(descendant, rollout("c4", Some("c3")), 1);
+    assert!(home.pack().0.is_none());
+    home.write(descendant, rollout("c4", Some("c3")), 100);
+    let pack = home.pack().0.unwrap();
+    assert_eq!((pack.sessions, pack.members), (1, 4));
+
+    home.write(main, rollout("c1", None), 100);
+    fs::remove_file(home.dir.path().join(child)).unwrap();
+    let damaged = home.write(&format!("{child}.zst"), "not zstd", 100);
+    let (pack, report) = home.pack();
+    assert!(pack.is_none());
+    assert_eq!(report.left[0].path, damaged);
+}
+
+// Rules: pack_replaced
+#[test]
+fn a_replacement_pack_cannot_supply_the_missing_packs_rows() {
+    use crate::store::{ArchiveDir, Store};
+
+    let home = Home::new();
+    let write = |id: &str, word: &str| {
+        let path = format!(".claude/projects/-work/{id}.jsonl");
+        let row = json!({"type":"user","sessionId":id,"message":{"role":"user","content":word}});
+        home.write(&path, format!("{row}\n"), 100)
+    };
+    let original = write(MAIN, "firstword");
+    let first = &home.pack().0.unwrap().pack;
+    write(OTHER, "otherword");
+    let second = &home.pack().0.unwrap().pack;
+    let mut store = Store::open(&home.dir.path().join("index.db")).unwrap();
+    store.archive = Some(ArchiveDir {
+        path: home.archive(),
+        given: false,
+    });
+    let refresh = |store: &mut Store| store.refresh(&home.roots, false, None).unwrap();
+    let message = |store: &Store| {
+        let sql = "SELECT text,archived FROM events JOIN sessions USING(transcript_id) WHERE events.session_id=?";
+        store
+            .db
+            .query_row(sql, [MAIN], |row| <(String, bool)>::try_from(row))
+            .unwrap()
+    };
+    assert!(!refresh(&mut store).stale);
+    fs::remove_file(original).unwrap();
+    let aside = home.dir.path().join("aside");
+    fs::rename(first, &aside).unwrap();
+    fs::copy(second, first).unwrap();
+    let report = refresh(&mut store);
+    assert!(report.stale);
+    let reason = &report.sources[0].reason;
+    assert!(reason.contains("another pack has its name"), "{reason}");
+    assert_eq!(message(&store), ("firstword".into(), false));
+    let refused = store.refresh(&home.roots, true, None).unwrap_err();
+    assert!(refused.to_string().contains("another pack has its name"));
+
+    fs::copy(&aside, first).unwrap();
+    assert!(!refresh(&mut store).stale);
+    assert_eq!(message(&store), ("firstword".into(), true));
+
+    store
+        .refresh(&home.roots, true, Some(Duration::ZERO))
+        .unwrap();
+    fs::copy(second, first).unwrap();
+    assert!(refresh(&mut store).stale);
+    fs::copy(aside, first).unwrap();
+    assert!(!refresh(&mut store).stale);
+    assert_eq!(message(&store), ("firstword".into(), true));
+
+    fs::rename(second, first).unwrap();
+    store.archive.as_mut().unwrap().given = true;
+    assert!(!store.refresh(&home.roots, true, None).unwrap().stale);
+    let sql = "SELECT count(*) FROM sessions WHERE session_id=?";
+    let left: i64 = store.db.query_row(sql, [MAIN], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0);
 }
 
 fn thinking(signature: &str) -> String {
@@ -365,119 +608,71 @@ fn a_pack_states_what_was_emptied_and_is_compared_by_the_original() {
     );
 }
 
-// Rules: archive_proof
+// Rules: archive_changed_original
 #[test]
-fn a_pack_that_differs_from_the_originals_is_not_sealed() {
+fn changes_before_sealing_leave_out_the_whole_session() {
     let home = Home::new();
-    let path = format!(".claude/projects/-work/{MAIN}.jsonl");
-    home.write(&path, thinking("Zm9v"), 100);
-    let (_writing, batch) = home.choose();
-    let chosen = &batch.chosen[0];
-    let ((), stored) = chosen
-        .store(|data| io::copy(data, &mut io::sink()).map(drop))
-        .unwrap();
-    let mut member = Member {
-        path: chosen.file.member.clone(),
-        session: MAIN.into(),
-        transcript: true,
-        offset: 0,
-        digest: stored.digest,
-        modified: Timestamp::UNIX_EPOCH,
-        emptied: Some(Emptied {
-            count: Count {
-                values: 1,
-                bytes: 4,
-            },
-            original: stored.original,
-        }),
-    };
-    let check = |member: &Member, stored: &str| chosen.check(member, stored.as_bytes());
-    assert!(check(&member, &thinking("")).unwrap());
-    assert!(check(&member, &thinking("").replace("plan", "plot")).is_err());
-    // Not emptied, though the manifest says so.
-    assert!(check(&member, &thinking("Zm9v")).is_err());
-    member.emptied.as_mut().unwrap().count.values = 2;
-    assert!(check(&member, &thinking("")).is_err());
-
-    // One that the agent changed or removed meanwhile is no error.
-    home.write(&path, thinking("YmFy"), 0);
-    assert!(!check(&member, &thinking("")).unwrap());
-    fs::remove_file(home.dir.path().join(&path)).unwrap();
-    assert!(!check(&member, &thinking("")).unwrap());
-}
-
-fn measured(batch: &Batch) -> Vec<Stored> {
-    measure(batch).unwrap().expect("nothing changed")
+    let project = ".claude/projects/-a";
+    let old = home.now - Duration::from_secs(100 * 24 * 60 * 60);
+    let path = home.write(&format!("{project}/{MAIN}.jsonl"), "one\n", 100);
+    home.write(&format!("{project}/{MAIN}/tool-results/b.txt"), "side", 100);
+    let held = home.write(&format!("{project}/held.jsonl"), "old\n", 100);
+    home.pack();
+    home.write(&format!("{project}/{MAIN}.jsonl"), "two\n", 100);
+    home.write(&format!("{project}/{MAIN}/tool-results/b.txt"), "new", 100);
+    let large = home.write(&format!(".claude/projects/-b/{OTHER}/large"), "", 100);
+    let large = OpenOptions::new().write(true).open(large).unwrap();
+    large.set_len(32 << 20).unwrap();
+    large.set_modified(old).unwrap();
+    let (pack, report) = thread::scope(|scope| {
+        let run = scope.spawn(|| {
+            pack_at(
+                &home.archive(),
+                &home.roots,
+                true,
+                8192,
+                home.now + Duration::from_secs(1),
+            )
+        });
+        // The transcripts are read before the large side file starts to flush.
+        let slot = home.archive().join(UNSEALED);
+        while !fs::metadata(&slot).is_ok_and(|m| m.len() > 0) && !run.is_finished() {
+            thread::yield_now();
+        }
+        // Only a digest can see this rewrite. The held file has no new digest to compare.
+        fs::write(&path, "new\n").unwrap();
+        File::open(&path).unwrap().set_modified(old).unwrap();
+        fs::write(&held, "old\nmore\n").unwrap();
+        File::open(&held).unwrap().set_modified(old).unwrap();
+        assert!(!run.is_finished());
+        run.join().unwrap().unwrap()
+    });
+    let members = home.members(&pack.unwrap());
+    assert_eq!(
+        members,
+        [(format!("claude/projects/-b/{OTHER}/large"), OTHER.into())]
+    );
+    let left: BTreeSet<_> = report.left.into_iter().map(|l| l.path).collect();
+    assert_eq!(left, BTreeSet::from([path, held]));
+    let (pack, report) = home.pack();
+    assert_eq!((pack.unwrap().members, report.left.len()), (3, 0));
 }
 
 // Rules: archive_changed_original
 #[test]
-fn an_original_that_changes_leaves_its_tree_for_the_next_run() {
+fn a_run_with_no_additions_still_reports_a_changed_file() {
     let home = Home::new();
-    let changing = format!(".claude/projects/-work/{MAIN}.jsonl");
-    home.write(&changing, "one\n", 100);
-    let side = format!(".claude/projects/-work/{MAIN}/tool-results/b.txt");
-    home.write(&side, "side", 100);
-    let other = format!(".claude/projects/-work/{OTHER}.jsonl");
-    home.write(&other, "kept\n", 100);
-    for later in ["one\ntwo\n", "eno\n"] {
-        let (writing, mut batch) = home.choose();
-        // Seen by the comparison after the pack is written, and by the writing.
-        let now = Timestamp::UNIX_EPOCH;
-        let unsealed = home.archive().join(UNSEALED);
-        assert!(
-            write(&unsealed, &batch, measured(&batch), now)
-                .unwrap()
-                .is_ok()
-        );
-        home.write(&changing, later, 0);
-        assert_eq!(compare(&unsealed, &batch).unwrap().len(), 1);
-
-        let pack = home.seal(&writing, &mut batch).unwrap();
-        let kept = format!("claude/projects/-work/{OTHER}.jsonl");
-        assert_eq!(home.members(&pack), [(kept, OTHER.to_owned())]);
-        let [left] = &batch.report.left[..] else {
-            panic!("one file is left");
-        };
-        assert!(left.path.ends_with(format!("{MAIN}.jsonl")));
-        fs::remove_file(pack.pack).unwrap();
-        home.write(&changing, "one\n", 100);
-    }
-
-    // Codex moves a log between its length being taken and its data. Any other
-    // error ends the run, since it can be one of the output.
-    let (writing, mut batch) = home.choose();
-    let unsealed = home.archive().join(UNSEALED);
-    let original = home.dir.path().join(&changing);
-    let [first, second] = [measured(&batch), measured(&batch)];
-    let write = |stored| write(&unsealed, &batch, stored, Timestamp::UNIX_EPOCH);
-    fs::set_permissions(&original, fs::Permissions::from_mode(0o000)).unwrap();
-    assert!(write(first).is_err());
-    fs::remove_file(original).unwrap();
-    assert_eq!(write(second).unwrap().err().unwrap().0.1, MAIN);
-    // Every session with a change is named at once, and once.
-    home.write(&side, "edis", 0);
-    home.write(&other, "tpek\n", 0);
-    let changed = measure(&batch).unwrap().err().unwrap();
-    let sessions = changed.iter().map(|(tree, _)| &*tree.1);
-    assert_eq!(Vec::from_iter(sessions), [MAIN, OTHER]);
-
-    // With nothing else to archive, no pack is sealed.
-    batch.chosen.retain(|c| c.tree.1 == MAIN);
-    assert!(home.seal(&writing, &mut batch).is_none());
-    assert_eq!(fs::read_dir(home.archive()).unwrap().count(), 0);
-}
-
-/// Two items at a time, so that no thread makes all that follow one another.
-#[test]
-fn each_keeps_the_order_and_turns_a_panic_into_an_error() {
-    let together = Barrier::new(threads().min(2));
-    let same = |n: u32| {
-        together.wait();
-        n
-    };
-    assert_eq!(each(0..40, same).unwrap(), Vec::from_iter(0..40));
-    assert!(each(0..40, |_| panic!("in every thread")).is_err());
+    let path = home.write(
+        &format!(".claude/projects/-work/{MAIN}.jsonl"),
+        "one\n",
+        100,
+    );
+    home.pack();
+    let mut found = trees::find(&home.roots, true, &home.archive()).unwrap();
+    let sessions = idle(&mut found, home.now).unwrap();
+    File::open(&path).unwrap().set_modified(home.now).unwrap();
+    assert!(home.write_pack(&mut found, &sessions).is_none());
+    assert_eq!(found.report.left[0].path, path);
 }
 
 // Rules: archive_left
@@ -567,6 +762,77 @@ fn a_link_to_another_sessions_files_is_noted_and_keeps_nothing_out() {
     assert!(pack.manifest.links.is_empty());
 }
 
+// Rules: archive_gone, archive_increment, archive_changed_original
+#[test]
+fn a_moved_log_is_written_from_the_file_opened_for_its_digest() {
+    let home = Home::new();
+    let path = format!(".claude/projects/-work/{MAIN}.jsonl");
+    home.write(&path, "one\n", 100);
+    home.pack();
+    let archived = archived(&home.archive()).unwrap();
+    let latest = "one\ntwo\n";
+    let path = home.write(&path, latest, 95);
+    let mut found = trees::find(&home.roots, true, &home.archive()).unwrap();
+    let sessions = idle(&mut found, home.now).unwrap();
+    let session = &sessions[0];
+    let file = &session.files[0];
+    assert!(archived.contains_key(&file.member));
+    let source = file.open().unwrap();
+    fs::rename(path, home.dir.path().join("moved")).unwrap();
+
+    let mut pack = Writer::new(tempfile::tempfile().unwrap(), FRAME, 1).unwrap();
+    let taken = session
+        .write(file, &source, &archived, &mut Vec::new(), &mut pack)
+        .unwrap();
+    let Taken::Written(member) = taken else {
+        panic!("the open file still holds the new records");
+    };
+    assert_eq!(member.digest, container::digest(latest.as_bytes()).unwrap());
+    assert!(!file.is_still(source.meta.len()));
+}
+
+// Rules: source_links
+#[test]
+fn a_link_beside_a_compressed_rollout_cannot_supply_pack_bytes() {
+    let home = Home::new();
+    let member = "codex/sessions/rollout.jsonl";
+    let outside = home.write("outside", rollout("other", None), 100);
+    std::os::unix::fs::symlink(outside, home.dir.path().join(format!(".{member}"))).unwrap();
+    let log = rollout("local", None);
+    home.write(
+        &format!(".{member}.zst"),
+        zstd::encode_all(log.as_bytes(), 3).unwrap(),
+        100,
+    );
+    let (pack, report) = home.pack();
+    assert_eq!(report.left.len(), 1);
+    assert_eq!(
+        home.members(&pack.unwrap()),
+        [(member.into(), "local".into())]
+    );
+    let out = home.restore("local", "out").unwrap();
+    assert_eq!(fs::read_to_string(out.join(member)).unwrap(), log);
+}
+
+// Rules: archive_gone, codex_compressed_rollout
+#[test]
+fn a_rollout_compressed_after_discovery_is_archived_under_its_plain_path() {
+    let home = Home::new();
+    let member = "codex/sessions/rollout-2026-09-01T00-00-00-c1.jsonl";
+    let log = rollout("c1", None);
+    let plain = home.write(&format!(".{member}"), &log, 100);
+    let mut found = trees::find(&home.roots, true, &home.archive()).unwrap();
+    let sessions = idle(&mut found, home.now).unwrap();
+
+    let compressed = zstd::encode_all(log.as_bytes(), 3).unwrap();
+    home.write(&format!(".{member}.zst"), compressed, 100);
+    fs::remove_file(plain).unwrap();
+    home.write_pack(&mut found, &sessions).unwrap();
+    assert!(found.report.left.is_empty());
+    let out = home.restore("c1", "out").unwrap();
+    assert_eq!(fs::read_to_string(out.join(member)).unwrap(), log);
+}
+
 // Rules: archive_gone
 #[test]
 fn a_file_that_vanished_since_it_was_listed_is_not_left() {
@@ -585,7 +851,7 @@ fn a_file_that_vanished_since_it_was_listed_is_not_left() {
     let name = ".codex/sessions/rollout-2026-09-01T00-00-00-c1.jsonl";
     let plain = home.write(name, rollout("c1", None), 100);
     let compressed = plain.with_extension("jsonl.zst");
-    let found = trees::find_with(&home.roots, true, |root| {
+    let found = trees::find_with(&home.roots, true, &home.archive(), |root| {
         let listed: Vec<_> = walkdir::WalkDir::new(root).into_iter().collect();
         if plain.exists() && listed.iter().flatten().any(|e| e.path() == plain) {
             fs::rename(&plain, &compressed).unwrap();
@@ -593,13 +859,14 @@ fn a_file_that_vanished_since_it_was_listed_is_not_left() {
         listed
     });
     fs::remove_file(main).unwrap();
-    let writing = Writing::begin(&home.archive()).unwrap();
-    let batch = writing.take(found.unwrap(), home.now).unwrap();
-    assert!(batch.report.left.is_empty());
-    let [chosen] = &batch.chosen[..] else {
+    let mut found = found.unwrap();
+    let sessions = idle(&mut found, home.now).unwrap();
+    let pack = home.write_pack(&mut found, &sessions).unwrap();
+    assert!(found.report.left.is_empty() && found.report.archived_files == 0);
+    let [(_, session)] = &home.members(&pack)[..] else {
         panic!("one file is there");
     };
-    assert_eq!(chosen.tree.1, OTHER);
+    assert_eq!(session, OTHER);
 }
 
 // Rules: archive_seal
@@ -611,22 +878,64 @@ fn an_interrupted_run_leaves_no_pack_and_the_next_one_starts_clean() {
         "one\n",
         100,
     );
-    let (writing, batch) = home.choose();
-    let unsealed = home.archive().join(UNSEALED);
-    let _ = write(&unsealed, &batch, measured(&batch), Timestamp::UNIX_EPOCH).unwrap();
     // A longer file than the next run writes: none of it may stay.
-    let mut cut_off = OpenOptions::new().append(true).open(&unsealed).unwrap();
-    cut_off.write_all(&[7; 100_000]).unwrap();
-    assert!(
-        Writing::begin(&home.archive()).is_err(),
-        "one run at a time"
-    );
-    drop(writing);
+    let unsealed = home.archive().join(UNSEALED);
+    fs::create_dir(home.archive()).unwrap();
+    fs::write(&unsealed, [7; 100_000]).unwrap();
+    let other = home.archive().join("other.unsealed");
+    fs::write(&other, "").unwrap();
+    let running = lock(&home.archive()).unwrap();
+    assert!(lock(&home.archive()).is_err(), "one run at a time");
+    drop(running);
     assert!(verify(&home.archive()).unwrap().is_empty());
 
     let pack = home.pack().0.unwrap();
-    assert!(!unsealed.exists());
+    assert!(!unsealed.exists() && other.exists());
     assert_eq!(home.members(&pack).len(), 1);
+}
+
+// Rules: archive_outside, archive_seal
+#[test]
+fn a_temporary_pack_never_replaces_a_source_or_follows_a_link_to_it() {
+    let mut home = Home::new();
+    let original = home.write(
+        &format!(".claude/projects/-work/{MAIN}.jsonl"),
+        "one\n",
+        100,
+    );
+    let archive = home.archive();
+    let slot = archive.join(UNSEALED);
+    let run = |roots: &[Root]| pack(&archive, roots, true, FRAME);
+    fs::create_dir(&archive).unwrap();
+    std::os::unix::fs::symlink(&original, &slot).unwrap();
+    assert!(run(&home.roots).is_err());
+    assert!(slot.is_symlink());
+    assert_eq!(fs::read(&original).unwrap(), b"one\n");
+    fs::remove_file(&slot).unwrap();
+
+    home.roots.push(Root {
+        source: RootKind::Shell,
+        path: archive.join("UNSEALED"),
+    });
+    assert!(outside(&archive, &home.roots).is_err());
+    home.roots.last_mut().unwrap().path = slot.clone();
+    assert!(run(&home.roots).is_err());
+    assert!(!slot.exists());
+    fs::write(&slot, "typed\n").unwrap();
+    assert!(run(&home.roots).is_err());
+    assert_eq!(fs::read(&slot).unwrap(), b"typed\n");
+
+    let log = archive.join("commands.tsv");
+    fs::rename(&slot, &log).unwrap();
+    home.roots.last_mut().unwrap().path = log.clone();
+    run(&home.roots).unwrap();
+    assert_eq!(fs::read(log).unwrap(), b"typed\n");
+
+    let other = archive.join("UNSEALED");
+    fs::write(&other, "keep").unwrap();
+    let conflict = slot.exists();
+    assert_eq!(run(&home.roots).is_err(), conflict);
+    assert_eq!(fs::read(other).unwrap(), b"keep");
 }
 
 /// A log whose first record was cut off is named by its file until it is whole.
@@ -674,8 +983,30 @@ fn verify_names_a_damaged_pack() {
     assert!(format!("{error:#}").contains("by its file name"));
     home.restore("2026-12-002.tar.zst", "whole").unwrap();
     // Nothing is added beside a pack whose members are unknown.
-    let writing = Writing::begin(&home.archive()).unwrap();
-    assert!(writing.choose(&home.roots, true, home.now).is_err());
+    assert!(pack(&home.archive(), &home.roots, true, FRAME).is_err());
+}
+
+// Rules: archive_restore, archive_outside
+#[test]
+fn restore_cannot_create_a_source_through_its_members() {
+    let mut home = Home::new();
+    let to = home.dir.path().join("out");
+    home.roots[0].path = to.join("claude/projects");
+    assert!(prepare(&to, &home.roots).is_err());
+    let upper = home.dir.path().join("OUT");
+    assert!(prepare(&upper, &home.roots).is_err());
+    assert!(outside(&upper.join("Claude/Projects/packs"), &home.roots).is_err());
+    outside(&upper.join("Claude/Projects-old"), &home.roots).unwrap();
+    let link = home.dir.path().join("link");
+    std::os::unix::fs::symlink("out/claude", &link).unwrap();
+    home.roots[0].path = link.join("projects");
+    assert!(prepare(&to, &home.roots).is_err());
+    assert!(!to.exists());
+    prepare(&home.dir.path().join("other"), &home.roots).unwrap();
+
+    home.roots[0].path = home.dir.path().join("cycle");
+    std::os::unix::fs::symlink("cycle", &home.roots[0].path).unwrap();
+    assert!(outside(&to, &home.roots).is_err());
 }
 
 // Rules: archive_restore
@@ -715,10 +1046,10 @@ fn restore_writes_only_into_an_empty_directory_outside_the_agents_roots() {
             session: MAIN.into(),
             transcript: true,
             offset: 0,
-            digest: container::digest(io::empty()).unwrap(),
+            digest: container::digest(&b""[..]).unwrap(),
             modified: Timestamp::UNIX_EPOCH,
             emptied: None,
         };
-        assert!(extract(io::empty(), &member, &to).is_err(), "{path}");
+        assert!(extract(&b""[..], &member, &to).is_err(), "{path}");
     }
 }

@@ -16,10 +16,7 @@ use crate::{model::name, output::Room, store::MAX_RECORD};
 use anyhow::{Context, Result};
 use plan::Planner;
 use pool::Pool;
-use read::{
-    Bytes, Done, Excerpt, Job, JobKey, Key, Part, Passed, Piece, Row, Search, Slot, Source, Step,
-    Turn,
-};
+use read::{Bytes, Done, Excerpt, Job, Key, Part, Passed, Piece, Row, Search, Source, Step, Turn};
 use regex::Regex;
 use rusqlite::{Connection, params_from_iter, types::Value};
 use std::{
@@ -40,26 +37,24 @@ use std::{
 const SERIAL_ROWS: usize = 64;
 
 const THREADS: usize = 4;
+/// Concurrent pack jobs dominate scan memory. See `docs/decisions.md`.
+const FRAMES: usize = 3;
 /// Jobs sent ahead, so that no thread waits for the statement that reads the
 /// next records of the index.
 const JOBS: usize = 2 * THREADS;
-/// How many frames of a pack are decoded at once, each of which takes its
-/// decoded and its compressed size. `docs/decisions.md` has the figures.
-const FRAMES: usize = 2;
 
 /// How long a scan that ran out of time may count what it left.
 const COUNT_BUDGET: Duration = Duration::from_millis(250);
 
 /// The file of a selected transcript, and the last line to read of it.
 struct SelectedFile {
+    roots: Arc<[crate::discovery::Root]>,
     transcript_id: i64,
     path: String,
     agent: String,
     dev: u64,
     inode: u64,
     pack: Option<Packed>,
-    /// How many bytes the pack holds of it.
-    length: u64,
     last: i64,
 }
 
@@ -75,7 +70,10 @@ impl SelectedFile {
     /// Whether its jobs follow one another, because it decodes only from its
     /// start.
     fn compressed(&self) -> bool {
-        !self.shared() && !Path::new(&self.path).exists()
+        !self.shared()
+            && !Path::new(&self.path)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
     }
 
     fn load(&self, row: &Row, shared: &mut Shared) -> Result<Vec<u8>> {
@@ -87,6 +85,7 @@ impl SelectedFile {
 
     fn log<'a>(&'a self, source: &'a mut Option<CachedSource>) -> Log<'a> {
         Log {
+            roots: &self.roots,
             path: &self.path,
             expected: (self.dev, self.inode),
             source,
@@ -165,7 +164,10 @@ pub fn scan(
             room: room.bytes,
             over: AtomicBool::new(false),
         };
-        let files = selected_files(db, filters, session.as_deref(), state.next.0, &reach)?;
+        let mut files = selected_files(db, filters, session.as_deref(), state.next.0, &reach)?;
+        // Revisiting a finished log can spend the whole page on later logs
+        // in its frame. Rule: docs/formats.md `grep_progress`.
+        files.retain(|file| state.next != (file.transcript_id, i64::MAX));
         let (records, record_args) = record_sql(filters);
         let mut stmt = db.prepare(&format!(
             "SELECT e.line_no,e.byte_off,e.byte_len,e.digest FROM records e
@@ -191,7 +193,7 @@ pub fn scan(
         plan.first = state.coverage.records == 0;
         thread::scope(|scope| {
             let search = &search;
-            let mut threads = Pool::start(scope, THREADS, |job: Job| job.run(search));
+            let mut threads = Pool::start(scope, THREADS, |job: Job, buf| job.run(search, buf));
             let stopped = scan_rest(&mut plan, &mut threads, &mut display, &mut state);
             search.over.store(true, Ordering::Relaxed);
             stopped
@@ -355,16 +357,14 @@ impl Ready {
 /// end.
 fn scan_rest(
     plan: &mut Planner<'_, '_>,
-    threads: &mut Pool<JobKey, Job, Done>,
+    threads: &mut Pool<Key, Job, Done>,
     display: &mut rusqlite::Statement<'_>,
     state: &mut ScanState,
 ) -> Result<bool> {
     let mut ready = Ready::default();
     let mut head = plan.at;
-    // Only one until the first frame was read, whose hits often fill the page.
-    // Rule: docs/formats.md `packed_frames`.
-    let mut slots = vec![None];
-    let mut later = FRAMES - 1;
+    // The first pack job alone may fill the page.
+    let mut ahead = 1;
     // The part of a log that was read last, and the log.
     let mut read = None;
     loop {
@@ -394,17 +394,16 @@ fn scan_rest(
         let done = match threads.ended()? {
             Some(done) => done,
             None if threads.running < JOBS
-                && read_ahead(plan, threads, &mut slots, &mut ready, state)? =>
+                && read_ahead(plan, threads, ahead, &mut ready, state)? =>
             {
                 continue;
             }
             None if threads.running == 0 => return Ok(true),
             None => threads.wait()?,
         };
-        state.coverage.decoded_frames += done.decodes;
-        if let Some(slot) = done.slot {
-            slots.push(slot);
-            slots.extend((0..std::mem::take(&mut later)).map(|_| None));
+        if done.frames > 0 {
+            state.coverage.decoded_frames += done.frames;
+            ahead = FRAMES;
         }
         for (key, part) in done.parts {
             ready.insert(key, part);
@@ -417,8 +416,8 @@ fn scan_rest(
 /// the job if there is one and room for its frame. Returns whether to go on.
 fn read_ahead(
     plan: &mut Planner<'_, '_>,
-    threads: &mut Pool<JobKey, Job, Done>,
-    slots: &mut Vec<Slot>,
+    threads: &mut Pool<Key, Job, Done>,
+    ahead: usize,
     ready: &mut Ready,
     state: &ScanState,
 ) -> Result<bool> {
@@ -432,13 +431,10 @@ fn read_ahead(
             return Ok(went);
         }
     }
-    let room = |job: &mut Job| !matches!(job.source, Source::Frame(_)) || !slots.is_empty();
-    let Some(mut job) = plan.planned.take_if(room) else {
+    let room = |job: &mut Job| !matches!(job.source, Source::Pack(_)) || threads.running < ahead;
+    let Some(job) = plan.planned.take_if(room) else {
         return Ok(false);
     };
-    if let Source::Frame(frame) = &mut job.source {
-        frame.slot = slots.pop().flatten();
-    }
     threads.send(job.key, job)?;
     Ok(true)
 }
@@ -596,19 +592,19 @@ fn selected_files(
     }
     let mut files = db
         .prepare(&format!(
-            "SELECT s.id,s.path,s.agent,f.dev,f.inode,m.pack_id,m.byte_off,coalesce(m.byte_len,0) FROM transcripts s JOIN files f ON f.id=s.file_id LEFT JOIN pack_members m ON m.path=s.path AND m.pack_id=f.pack_id WHERE {} ORDER BY s.id",
+            "SELECT s.id,s.path,s.agent,f.dev,f.inode,m.pack_id,m.byte_off FROM transcripts s JOIN files f ON f.id=s.file_id LEFT JOIN pack_members m ON m.path=s.path AND m.pack_id=f.pack_id WHERE {} ORDER BY s.id",
             conditions.join(" AND ")
         ))?
         .query_map(params_from_iter(args), |r| {
             let transcript_id = r.get(0)?;
             Ok(SelectedFile {
+                roots: filters.roots.clone(),
                 transcript_id,
                 path: r.get(1)?,
                 agent: r.get(2)?,
                 dev: r.get(3)?,
                 inode: r.get(4)?,
                 pack: r.get::<_, Option<i64>>(5)?.zip(r.get(6)?),
-                length: r.get(7)?,
                 last: reach.of(transcript_id),
             })
         })?

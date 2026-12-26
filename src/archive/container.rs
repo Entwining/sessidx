@@ -1,45 +1,78 @@
-//! The container of a pack: a pax `tar` cut into independent zstd frames, with
-//! the frame table of zstd's seekable format behind them, so that `zstd -dc
-//! PACK | tar -x` restores it and one member can be read without the rest.
-//! Rule: docs/formats.md `archive_pack`.
+//! A seekable zstd stream of a pax archive, recoverable with `zstd -dc PACK | tar -x`.
+//! New packs keep transcript lines together. A v1 reader must also handle
+//! records split across frames (`archive_earlier`).
 #[cfg(test)]
 mod tests;
 
-use super::{Digest, MANIFEST, Manifest, Member};
+use super::{Digest, MANIFEST, Manifest};
 use anyhow::{Context, Result, ensure};
 use jiff::Timestamp;
 use serde::Deserialize;
+use sha2::Digest as _;
 use std::{
-    collections::VecDeque,
     fs::File,
-    io::{self, Read, Write},
+    io::{self, BufRead, Read, Seek, SeekFrom, Take, Write},
     mem,
     ops::Range,
-    os::unix::fs::FileExt,
+    os::unix::fs::{FileExt, OpenOptionsExt},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
-    sync::Arc,
-    thread::{self, JoinHandle},
+    sync::Mutex,
 };
 use tar::{EntryType, Header};
-use zstd::bulk::Compressor;
+use zstd::{
+    bulk::Compressor,
+    zstd_safe::{DCtx, DParameter, InBuffer, OutBuffer},
+};
 
-/// The decoded size of a frame, which is what reading one record of an
-/// archived session costs. `docs/decisions.md` has the sizes measured.
+/// Writer target in decoded bytes. A single line can exceed it.
 pub const FRAME: usize = 128 << 20;
-const _: () = assert!(FRAME <= 1 << 27, "`zstd -d` refuses a wider window");
 const LEVEL: i32 = 12;
-/// A match may lie anywhere in the frame before it. `zstd -d` decodes up to 27
-/// without being told to use more memory.
-const WINDOW_LOG: u32 = FRAME.ilog2();
-
-/// The most a reader decodes at once. A writer may cut larger frames than
-/// [`FRAME`], but not larger than this.
-const LARGEST: u32 = 256 << 20;
+/// Largest window that stock `zstd -d` accepts without a memory override.
+const WINDOW_LOG: u32 = 27;
+/// Reader limit independent of the writer's target.
+const LARGEST: u32 = 1 << 30;
 
 /// The magic numbers and sizes of zstd's `contrib/seekable_format`.
 const SKIPPABLE: u32 = 0x184D_2A5E;
 const SEEKABLE: u32 = 0x8F92_EAB1;
 const FOOTER: usize = 9;
+
+/// Reuse large allocations because macOS can keep freed buffers resident.
+#[derive(Default)]
+struct Buffers {
+    packed: Vec<u8>,
+    data: Vec<u8>,
+    line: Vec<u8>,
+}
+
+static BUFFERS: Mutex<Vec<Buffers>> = Mutex::new(Vec::new());
+
+impl Buffers {
+    fn take() -> Self {
+        let kept = BUFFERS.lock().expect("no panic while it is held").pop();
+        let mut buffers = kept.unwrap_or_default();
+        buffers.packed.clear();
+        buffers.data.clear();
+        buffers
+    }
+
+    fn for_frame(frame: usize) -> Self {
+        let mut buffers = Self::take();
+        // Leave room for the header and final block of a file.
+        buffers.data.reserve_exact(frame + (1 << 16));
+        buffers
+    }
+
+    fn give(self) {
+        let mut kept = BUFFERS.lock().expect("no panic while it is held");
+        kept.push(self);
+    }
+}
+
+/// Reserve a compressed header until the length is known. A skippable
+/// frame fills the unused space.
+const HEAD: usize = 32 << 10;
 
 fn compressor() -> io::Result<Compressor<'static>> {
     let mut compressor = Compressor::new(LEVEL)?;
@@ -49,231 +82,218 @@ fn compressor() -> io::Result<Compressor<'static>> {
     Ok(compressor)
 }
 
-/// How many threads compress frames, and how many read logs before and after
-/// that: half of the processors, since a pack is written beside other work, and
-/// at most four, since each can hold a frame and one thread, which builds the
-/// `tar`, fills no more.
-pub fn threads() -> usize {
-    let processors = thread::available_parallelism().map_or(1, usize::from);
-    (processors / 2).clamp(1, 4)
-}
-
-/// A compressed frame, with the compressor and the data it was made from,
-/// whose memory the next frame uses.
-struct Done {
-    frame: Vec<u8>,
-    compressor: Compressor<'static>,
-    data: Vec<u8>,
-}
-
-fn compress(mut compressor: Compressor<'static>, data: Vec<u8>) -> io::Result<Done> {
-    let frame = compressor.compress(&data)?;
-    Ok(Done {
-        frame,
-        compressor,
-        data,
-    })
-}
-
-/// A thread for each frame that is not written yet, in the order of the pack.
-#[derive(Default)]
-struct Running(VecDeque<JoinHandle<io::Result<Done>>>);
-
-/// A run that failed may write the next pack at once, and the threads of both
-/// would hold twice the memory.
-impl Drop for Running {
-    fn drop(&mut self) {
-        for thread in self.0.drain(..) {
-            let _ = thread.join();
-        }
-    }
-}
-
-struct Frames<W> {
+pub struct Writer<W> {
     out: W,
-    size: usize,
-    open: Vec<u8>,
-    running: Running,
-    threads: usize,
-    /// The compressed and decoded size of each frame written.
-    table: Vec<(u32, u32)>,
-    /// Decoded bytes taken so far.
+    frame: usize,
+    compressor: Compressor<'static>,
+    buffers: Buffers,
+    width: usize,
+    helpers: Vec<Compressor<'static>>,
+    pending: Vec<Buffers>,
+    /// Header offset in the decoded buffer until the file spans frames.
+    file: usize,
+    /// Reserved header offset in the compressed pack once it spans frames.
+    head: Option<u64>,
+    table: Vec<u8>,
+    /// Decoded bytes in the frames written.
     position: u64,
 }
 
-impl<W: Write> Frames<W> {
-    fn new(out: W, size: usize) -> Self {
-        Self {
+impl<W: Write + Seek> Writer<W> {
+    pub fn new(out: W, frame: usize, width: usize) -> io::Result<Self> {
+        Ok(Self {
             out,
-            size,
-            open: Vec::new(),
-            running: Running::default(),
-            threads: threads(),
+            frame,
+            compressor: compressor()?,
+            buffers: Buffers::for_frame(frame),
+            width,
+            helpers: Vec::new(),
+            pending: Vec::new(),
+            file: 0,
+            head: None,
             table: Vec::new(),
             position: 0,
-        }
+        })
     }
 
-    fn cut(&mut self) -> io::Result<()> {
-        if self.open.is_empty() {
-            return Ok(());
+    /// Return the member's offset and length in the decoded pack.
+    pub fn append(
+        &mut self,
+        path: &str,
+        modified: Timestamp,
+        mut next: impl FnMut(&mut Vec<u8>) -> bool,
+    ) -> Result<(u64, u64)> {
+        self.file = self.buffers.data.len();
+        let head = header(path, modified, 0)?;
+        self.buffers.data.extend_from_slice(&head);
+        // Cutting frames only moves bytes from the buffer to the pack.
+        let waiting: u64 = self.pending.iter().map(|b| b.data.len() as u64).sum();
+        let start = self.position + waiting + self.buffers.data.len() as u64;
+        let mut length = 0u64;
+        let mut line = mem::take(&mut self.buffers.line);
+        while next(&mut line) {
+            length += line.len() as u64;
+            self.make_room(line.len(), head.len())?;
+            self.buffers.data.extend_from_slice(&line);
         }
-        let used = if self.running.0.len() >= self.threads {
-            self.put_first()?
+        self.buffers.line = line;
+        let padding = [0; 512];
+        let padding = &padding[..length.next_multiple_of(512) as usize - length as usize];
+        self.buffers.data.extend_from_slice(padding);
+        let head = header(path, modified, length)?;
+        if let Some(at) = self.head.take() {
+            self.flush(self.buffers.data.len())?;
+            let mut head = self.compressor.compress(&head)?;
+            let left = HEAD
+                .checked_sub(head.len() + 8)
+                .context("the path is too long")?;
+            head.extend(SKIPPABLE.to_le_bytes());
+            head.extend((left as u32).to_le_bytes());
+            self.out.seek(SeekFrom::Start(at))?;
+            self.out.write_all(&head)?;
+            self.out.seek(SeekFrom::End(0))?;
         } else {
-            None
-        };
-        let (compressor, next) = match used {
-            Some(used) => used,
-            None => (compressor()?, Vec::new()),
-        };
-        let data = mem::replace(&mut self.open, next);
-        let thread = thread::Builder::new().spawn(|| compress(compressor, data))?;
-        self.running.0.push_back(thread);
+            self.buffers.data[self.file..][..head.len()].copy_from_slice(&head);
+        }
+        Ok((start, length))
+    }
+
+    /// Related logs compress better together, so prefer session boundaries.
+    pub fn end_session(&mut self) -> io::Result<()> {
+        if self.buffers.data.len() >= self.frame / 2 {
+            self.cut(self.buffers.data.len())?;
+        }
         Ok(())
     }
 
-    /// Waits for the first of the running threads and writes its frame.
-    /// Returns its compressor and its buffer, emptied.
-    fn put_first(&mut self) -> io::Result<Option<(Compressor<'static>, Vec<u8>)>> {
-        let Some(thread) = self.running.0.pop_front() else {
-            return Ok(None);
+    /// Try a fresh frame for the whole file before splitting it between lines.
+    fn make_room(&mut self, more: usize, head: usize) -> io::Result<()> {
+        let full = |writer: &Self| writer.buffers.data.len() + more > writer.frame;
+        if full(self) && self.head.is_none() {
+            let before = mem::take(&mut self.file);
+            self.cut(before)?;
+            if full(self) {
+                self.buffers.data.drain(..head);
+                self.flush(0)?;
+                self.head = Some(self.out.stream_position()?);
+                self.put(&[0; HEAD], head)?;
+            }
+        }
+        if full(self) {
+            self.cut(self.buffers.data.len())?;
+        }
+        Ok(())
+    }
+
+    fn cut(&mut self, length: usize) -> io::Result<()> {
+        if length == 0 {
+            return Ok(());
+        }
+        if self.pending.len() + 1 == self.width {
+            return self.flush(length);
+        }
+        if self.helpers.len() == self.pending.len() {
+            self.helpers.push(compressor()?);
+        }
+        let mut next = Buffers::for_frame(self.frame);
+        next.data.extend(self.buffers.data.drain(length..));
+        self.pending.push(mem::replace(&mut self.buffers, next));
+        Ok(())
+    }
+
+    /// Compress ready frames together, in order on disk before any seek.
+    fn flush(&mut self, length: usize) -> io::Result<()> {
+        let mut pending = mem::take(&mut self.pending);
+        let has_current = length > 0;
+        let frame = self.frame;
+        let compress = |b: &mut Buffers, size: usize, compressor: &mut Compressor<'_>| {
+            b.packed.clear();
+            b.packed
+                .reserve(zstd::zstd_safe::compress_bound(size.max(frame)));
+            compressor.compress_to_buffer(&b.data[..size], &mut b.packed)
         };
-        let panicked = |_| Err(io::Error::other("compressing a frame panicked"));
-        let Done {
-            frame,
-            compressor,
-            mut data,
-        } = thread.join().unwrap_or_else(panicked)?;
-        self.put(&frame, data.len())?;
-        data.clear();
-        Ok(Some((compressor, data)))
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for (b, compressor) in pending.iter_mut().zip(&mut self.helpers) {
+                let size = b.data.len();
+                workers.push(scope.spawn(move || compress(b, size, compressor)));
+            }
+            let current = has_current.then(|| {
+                catch_unwind(AssertUnwindSafe(|| {
+                    compress(&mut self.buffers, length, &mut self.compressor)
+                }))
+            });
+            let others: Vec<_> = workers.into_iter().map(|w| w.join()).collect();
+            for result in others.into_iter().chain(current) {
+                result.map_err(|_| io::Error::other("compressing a frame panicked"))??;
+            }
+            Ok::<_, io::Error>(())
+        })?;
+        for buffers in pending {
+            self.put(&buffers.packed, buffers.data.len())?;
+            buffers.give();
+        }
+        if has_current {
+            let frame = mem::take(&mut self.buffers.packed);
+            self.buffers.data.drain(..length);
+            self.put(&frame, length)?;
+            self.buffers.packed = frame;
+        }
+        Ok(())
     }
 
     fn put(&mut self, frame: &[u8], decoded: usize) -> io::Result<()> {
-        let size = |n: usize| u32::try_from(n).map_err(io::Error::other);
-        self.table.push((size(frame.len())?, size(decoded)?));
+        for size in [frame.len(), decoded] {
+            let size = u32::try_from(size).map_err(io::Error::other)?;
+            self.table.extend(size.to_le_bytes());
+        }
+        self.position += decoded as u64;
         self.out.write_all(frame)
     }
 
-    /// Writes what is left and the frame table.
-    fn finish(mut self) -> io::Result<W> {
-        self.cut()?;
-        for _ in 0..self.running.0.len() {
-            self.put_first()?;
-        }
-        let mut table = Vec::new();
-        for (compressed, decoded) in &self.table {
-            table.extend(compressed.to_le_bytes());
-            table.extend(decoded.to_le_bytes());
-        }
-        table.extend((self.table.len() as u32).to_le_bytes());
-        table.push(0); // No checksums here: each frame ends in its own.
-        table.extend(SEEKABLE.to_le_bytes());
+    /// Readers locate the manifest by decoding the last frame alone.
+    pub fn finish(mut self, manifest: &Manifest) -> Result<W> {
+        self.flush(self.buffers.data.len())?;
+        let text = serde_json::to_vec(manifest)?;
+        let mut last = header(MANIFEST, manifest.sealed_at, text.len() as u64)?;
+        last.extend(&text);
+        // A tar archive ends with two empty blocks.
+        last.resize(last.len().next_multiple_of(512) + 1024, 0);
+        let frame = self.compressor.compress(&last)?;
+        self.put(&frame, last.len())?;
+        let entries = self.table.len() as u32 / 8;
+        self.table.extend(entries.to_le_bytes());
+        self.table.push(0); // No checksums here: each frame ends in its own.
+        self.table.extend(SEEKABLE.to_le_bytes());
         self.out.write_all(&SKIPPABLE.to_le_bytes())?;
-        self.out.write_all(&(table.len() as u32).to_le_bytes())?;
-        self.out.write_all(&table)?;
+        let length = self.table.len() as u32;
+        self.out.write_all(&length.to_le_bytes())?;
+        self.out.write_all(&self.table)?;
+        self.buffers.give();
         Ok(self.out)
     }
 }
 
-impl<W: Write> Write for Frames<W> {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if self.open.is_empty() {
-            // At once, as a frame is decoded: macOS keeps freed memory of this
-            // size and gives it out again only for the same size.
-            self.open.reserve_exact(self.size.min(FRAME));
-        }
-        let taken = data.len().min(self.size - self.open.len());
-        self.open.extend_from_slice(&data[..taken]);
-        self.position += taken as u64;
-        if self.open.len() == self.size {
-            self.cut()?;
-        }
-        Ok(taken)
+/// The final header must occupy the same space as the zero-length placeholder.
+fn header(path: &str, modified: Timestamp, length: u64) -> io::Result<Vec<u8>> {
+    let mut header = Header::new_ustar();
+    // The pax record carries paths too long for the ustar header.
+    if header.set_path(path).is_err() {
+        header.set_path("path-in-pax-header")?;
     }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-pub struct Writer<W: Write> {
-    tar: tar::Builder<Frames<W>>,
-}
-
-impl<W: Write> Writer<W> {
-    pub fn new(out: W, frame: usize) -> Self {
-        Self {
-            tar: tar::Builder::new(Frames::new(out, frame)),
-        }
-    }
-
-    /// Appends the `length` bytes of `data` and returns the offset where they
-    /// start in the decoded pack.
-    pub fn append(
-        &mut self,
-        path: &str,
-        length: u64,
-        modified: Timestamp,
-        data: impl Read,
-    ) -> io::Result<u64> {
-        let mut header = Header::new_ustar();
-        // A reader takes the path from the pax record; the header holds one
-        // only where it fits.
-        if header.set_path(path).is_err() {
-            header.set_path("path-in-pax-header")?;
-        }
-        header.set_entry_type(EntryType::Regular);
-        header.set_mode(0o600);
-        header.set_size(length);
-        let modified = modified.max(Timestamp::UNIX_EPOCH);
-        header.set_mtime(modified.as_second() as u64);
-        header.set_cksum();
-        let mtime = format!(
-            "{}.{:09}",
-            modified.as_second(),
-            modified.subsec_nanosecond()
-        );
-        let size = length.to_string();
-        self.tar.append_pax_extensions([
-            ("path", path.as_bytes()),
-            ("mtime", mtime.as_bytes()),
-            ("size", size.as_bytes()),
-        ])?;
-        let offset = self.tar.get_ref().position + header.as_bytes().len() as u64;
-        self.tar.append(&header, data)?;
-        Ok(offset)
-    }
-
-    /// Appends the manifest in a frame of its own, the last one, which is how a
-    /// reader finds it.
-    pub fn finish(mut self, manifest: &Manifest) -> Result<W> {
-        let text = serde_json::to_vec(manifest)?;
-        let frames = self.tar.get_mut();
-        frames.cut()?;
-        frames.size = usize::MAX;
-        self.append(
-            MANIFEST,
-            text.len() as u64,
-            manifest.sealed_at,
-            text.as_slice(),
-        )?;
-        Ok(self.tar.into_inner()?.finish()?)
-    }
-}
-
-struct Frame {
-    at: u64,
-    compressed: u32,
-    start: u64,
-    decoded: u32,
-}
-
-impl Frame {
-    fn end(&self) -> u64 {
-        self.start + u64::from(self.decoded)
-    }
+    header.set_entry_type(EntryType::Regular);
+    header.set_mode(0o600);
+    header.set_size(length);
+    let modified = modified.max(Timestamp::UNIX_EPOCH);
+    header.set_mtime(modified.as_second() as u64);
+    header.set_cksum();
+    let (seconds, nanoseconds) = (modified.as_second(), modified.subsec_nanosecond());
+    let mtime = format!("{seconds}.{nanoseconds:09}");
+    let mut tar = tar::Builder::new(Vec::new());
+    tar.append_pax_extensions([("path", path.as_bytes()), ("mtime", mtime.as_bytes())])?;
+    let mut bytes = mem::take(tar.get_mut());
+    bytes.extend(header.as_bytes());
+    Ok(bytes)
 }
 
 /// What this Sessidx cannot read of a pack because a newer one wrote it, which
@@ -294,8 +314,7 @@ impl std::fmt::Display for Newer {
 impl std::error::Error for Newer {}
 
 pub struct Pack {
-    file: Arc<File>,
-    frames: Arc<[Frame]>,
+    pub reader: Reader,
     pub manifest: Manifest,
 }
 
@@ -317,12 +336,9 @@ impl Pack {
     }
 
     fn read(path: &Path) -> Result<Self> {
-        let file = Arc::new(File::open(path)?);
-        let frames = frames(&file)?;
-        let last = frames.last().context("it holds no frame")?;
-        let mut decoder = Decoder::new(std::slice::from_ref(last));
-        decoder.decode(&file, last)?;
-        let mut tar = tar::Archive::new(decoder.data.as_slice());
+        let mut reader = Reader::open(path)?;
+        let (start, bytes) = reader.manifest_frame()?;
+        let mut tar = tar::Archive::new(bytes);
         let mut entry = tar.entries()?.next().context("its last frame is empty")??;
         ensure!(
             entry.path_bytes() == MANIFEST.as_bytes(),
@@ -336,25 +352,27 @@ impl Pack {
             version == super::VERSION,
             Newer(format!("version {version} of the manifest"))
         );
-        let manifest = serde_json::from_slice(&text)?;
-        Ok(Self {
-            file,
-            frames,
-            manifest,
-        })
-    }
-
-    pub fn reader(&self) -> Reader {
-        Reader::new(self.file.clone(), self.frames.clone())
+        let manifest: Manifest = serde_json::from_slice(&text)?;
+        let end = manifest.members.last().map_or(Some(0), |last| {
+            last.offset
+                .checked_add(last.digest.length)?
+                .checked_next_multiple_of(512)
+        });
+        ensure!(
+            end == Some(start),
+            "its frame table and manifest disagree on the length of the members"
+        );
+        drop(entry);
+        Ok(Self { reader, manifest })
     }
 
     /// Reads the whole pack as `tar` does and compares it with its manifest.
-    pub fn check(&self) -> Result<()> {
-        let mut tar = tar::Archive::new(self.reader());
+    pub fn check(mut self) -> Result<()> {
+        let mut tar = tar::Archive::new(self.reader.at(0, u64::MAX));
         let mut entries = tar.entries()?;
         for member in &self.manifest.members {
             let path = &member.path;
-            let mut entry = entries
+            let entry = entries
                 .next()
                 .with_context(|| format!("{path} is missing"))??;
             ensure!(
@@ -363,7 +381,7 @@ impl Pack {
                 "{path} is not where the manifest says"
             );
             ensure!(
-                digest(&mut entry)? == member.digest,
+                digest(entry)? == member.digest,
                 "{path} differs from the manifest"
             );
         }
@@ -376,8 +394,27 @@ impl Pack {
     }
 }
 
-fn frames(file: &File) -> Result<Arc<[Frame]>> {
-    let length = file.metadata()?.len();
+struct Frame {
+    at: u64,
+    compressed: u32,
+    start: u64,
+    decoded: u32,
+}
+
+impl Frame {
+    fn end(&self) -> u64 {
+        self.start + u64::from(self.decoded)
+    }
+}
+
+fn open_frames(path: &Path) -> Result<(File, Vec<Frame>)> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    ensure!(meta.is_file(), "not a regular file");
+    let length = meta.len();
     let tail = |size: usize| -> Result<Vec<u8>> {
         let at = length.checked_sub(size as u64).context("it is cut short")?;
         let mut bytes = vec![0; size];
@@ -397,10 +434,7 @@ fn frames(file: &File) -> Result<Arc<[Frame]>> {
         "its frame table is damaged"
     );
     let (mut at, mut start) = (0, 0);
-    let frames: Arc<[Frame]> = table[8..8 + entries]
-        .as_chunks::<8>()
-        .0
-        .iter()
+    let frames: Vec<Frame> = (table[8..8 + entries].as_chunks::<8>().0.iter())
         .map(|entry| {
             let frame = Frame {
                 at,
@@ -421,194 +455,207 @@ fn frames(file: &File) -> Result<Arc<[Frame]>> {
         frames.iter().all(|frame| frame.decoded <= LARGEST),
         Newer("larger frames".into())
     );
-    Ok(frames)
+    Ok((file, frames))
 }
 
-/// Decodes one frame after another into the same memory, allocated once for the
-/// largest. A new buffer for each would add up: macOS keeps a freed one of this
-/// size and hands it out again only for the same size.
-struct Decoder {
-    zstd: zstd::bulk::Decompressor<'static>,
-    compressed: Vec<u8>,
-    data: Vec<u8>,
+/// Read only the seek table so planning a scan needs no frame buffer.
+pub fn ends(path: &Path) -> Result<Vec<u64>> {
+    let (_, frames) = open_frames(path)?;
+    Ok(frames.iter().map(Frame::end).collect())
 }
 
-impl Decoder {
-    fn new(frames: &[Frame]) -> Self {
-        let largest = |size: fn(&Frame) -> u32| {
-            Vec::with_capacity(frames.iter().map(size).max().unwrap_or(0) as usize)
+pub struct Reader {
+    file: File,
+    frames: Vec<Frame>,
+    buffers: Buffers,
+    /// Cache failures too, or every record retries the same damaged frame.
+    held: Option<(usize, Result<(), String>)>,
+    position: u64,
+    pub decodes: usize,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        mem::take(&mut self.buffers).give();
+    }
+}
+
+impl Reader {
+    pub fn open(path: &Path) -> Result<Self> {
+        let (file, frames) = open_frames(path)?;
+        Ok(Self {
+            frames,
+            file,
+            buffers: Buffers::take(),
+            held: None,
+            position: 0,
+            decodes: 0,
+        })
+    }
+
+    fn manifest_frame(&mut self) -> Result<(u64, &[u8])> {
+        self.position = self.frames.last().context("it holds no frame")?.start;
+        Ok((self.position, self.fill_buf()?))
+    }
+
+    /// The same open file must supply both the manifest and the logs.
+    pub fn manifest_hash(&self) -> Result<[u8; 32]> {
+        let frame = self.frames.last().context("it holds no frame")?;
+        let mut manifest;
+        let bytes = match self.held {
+            Some((index, Ok(()))) if index + 1 == self.frames.len() => &self.buffers.data,
+            _ => {
+                // A suspect record must not evict its frame from the scan.
+                manifest = Vec::with_capacity(frame.decoded as usize + (1 << 16));
+                Self::decode(&self.file, frame, &mut manifest)
+                    .map_err(|e| io::Error::other(format!("it is damaged ({e})")))?;
+                &manifest
+            }
         };
-        Self {
-            zstd: Default::default(),
-            compressed: largest(|frame| frame.compressed),
-            data: largest(|frame| frame.decoded),
+        Ok(sha2::Sha256::new_with_prefix(frame.start.to_le_bytes())
+            .chain_update(bytes)
+            .finalize()
+            .into())
+    }
+
+    fn hold(&mut self, offset: u64) -> io::Result<Range<u64>> {
+        let index = self.frames.partition_point(|frame| frame.end() <= offset);
+        if index == self.frames.len() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if self.held.as_ref().is_none_or(|(i, _)| *i != index) {
+            self.decodes += 1;
+            let frame = &self.frames[index];
+            let data = &mut self.buffers.data;
+            data.clear();
+            data.reserve_exact(FRAME.max(frame.decoded as usize) + (1 << 16));
+            let decoded = Self::decode(&self.file, frame, data);
+            let decoded = decoded.map_err(|e| format!("it is damaged ({e})"));
+            self.held = Some((index, decoded));
+        }
+        match &self.held {
+            Some((_, Err(e))) => Err(io::Error::other(e.clone())),
+            _ => Ok(self.frames[index].start..self.frames[index].end()),
         }
     }
 
-    /// Replaces `data` with what `frame` holds.
-    fn decode(&mut self, file: &File, frame: &Frame) -> io::Result<()> {
-        self.compressed.resize(frame.compressed as usize, 0);
-        file.read_exact_at(&mut self.compressed, frame.at)?;
-        self.data.clear();
-        self.zstd
-            .decompress_to_buffer(&self.compressed, &mut self.data)?;
-        if self.data.len() != frame.decoded as usize {
+    fn decode(file: &File, frame: &Frame, data: &mut Vec<u8>) -> io::Result<()> {
+        let mut context = DCtx::create();
+        let failed = |code| io::Error::other(zstd::zstd_safe::get_error_name(code));
+        context
+            .set_parameter(DParameter::WindowLogMax(WINDOW_LOG))
+            .map_err(failed)?;
+        // So it decodes in place, without a window of its own.
+        context
+            .set_parameter(DParameter::StableOutBuffer(true))
+            .map_err(failed)?;
+        let mut out = OutBuffer::around(data);
+        let mut part = vec![0; DCtx::in_size()];
+        let (mut at, end) = (frame.at, frame.at + u64::from(frame.compressed));
+        let mut more = 1;
+        while at < end {
+            let length = part.len().min((end - at) as usize);
+            file.read_exact_at(&mut part[..length], at)?;
+            at += length as u64;
+            let mut read = InBuffer::around(&part[..length]);
+            while read.pos() < length {
+                more = context
+                    .decompress_stream(&mut out, &mut read)
+                    .map_err(failed)?;
+            }
+        }
+        if more != 0 || data.len() != frame.decoded as usize {
             return Err(io::Error::other("a frame is not as long as its table says"));
         }
         Ok(())
     }
-}
 
-/// Where the frames of a pack lie, for a caller that knows where in it to read.
-/// It keeps no file open. Rule: docs/formats.md `packed_frames`.
-#[derive(Clone)]
-pub struct Table {
-    frames: Arc<[Frame]>,
-}
-
-impl Table {
-    pub fn read(file: &File) -> Result<Self> {
-        let frames = frames(file)?;
-        Ok(Self { frames })
+    /// The shared borrow lets callers check the manifest while holding the record.
+    pub fn slice(&mut self, range: Range<u64>) -> (&Self, io::Result<&[u8]>) {
+        let record = match self.hold(range.start) {
+            Err(e) => Err(e),
+            Ok(frame) if range.end > frame.end => {
+                let mut line = mem::take(&mut self.buffers.line);
+                line.resize((range.end - range.start) as usize, 0);
+                let read = self.at(range.start, u64::MAX).read_exact(&mut line);
+                self.buffers.line = line;
+                read.map(|()| &*self.buffers.line)
+            }
+            Ok(frame) => {
+                let range =
+                    (range.start - frame.start) as usize..(range.end - frame.start) as usize;
+                Ok(&self.buffers.data[range])
+            }
+        };
+        (self, record)
     }
 
-    /// Reads `file`, which has to be the one that the table was read from.
-    pub fn reader(&self, file: File) -> Reader {
-        Reader::new(Arc::new(file), self.frames.clone())
-    }
-
-    /// The frame that holds the byte at `offset`, or the number of frames when
-    /// none does.
-    pub fn frame(&self, offset: u64) -> usize {
-        frame_at(&self.frames, offset)
-    }
-
-    /// What a frame holds of the decoded pack.
-    pub fn range(&self, frame: usize) -> Range<u64> {
-        self.frames.get(frame).map_or(0..0, |f| f.start..f.end())
-    }
-}
-
-fn frame_at(frames: &[Frame], offset: u64) -> usize {
-    frames.partition_point(|frame| frame.end() <= offset)
-}
-
-/// Reads the decoded pack, holding one frame of it at a time.
-pub struct Reader {
-    file: Arc<File>,
-    frames: Arc<[Frame]>,
-    position: u64,
-    decoder: Decoder,
-    /// The index of the frame decoded last, and why it does not decode if so,
-    /// so that a damaged one is not decoded again for each of its records.
-    decoded: Option<(usize, Result<(), String>)>,
-    /// How many frames were decoded whole.
-    pub decodes: usize,
-}
-
-impl Reader {
-    fn new(file: Arc<File>, frames: Arc<[Frame]>) -> Self {
-        Self {
-            decoder: Decoder::new(&frames),
-            file,
-            frames,
-            position: 0,
-            decoded: None,
-            decodes: 0,
+    /// Check whole frames even when only a record's last byte lies in one.
+    pub fn sound(&mut self, offset: u64, length: u64) -> io::Result<()> {
+        let mut at = offset;
+        while at < offset + length {
+            at = self.hold(at)?.end;
         }
+        Ok(())
     }
 
-    /// Decodes the frame that holds the byte at `offset`, unless it is the one
-    /// decoded last.
-    pub fn hold(&mut self, offset: u64) {
-        let index = frame_at(&self.frames, offset);
-        if let Some(frame) = self.frames.get(index)
-            && self.decoded.as_ref().is_none_or(|(i, _)| *i != index)
-        {
-            self.decodes += 1;
-            let decoded = self.decoder.decode(&self.file, frame);
-            self.decoded = Some((index, decoded.map_err(|e| e.to_string())));
-        }
-    }
-
-    /// What the frame that is held has of `range`, which can begin before it and
-    /// go on behind it. Rule: docs/formats.md `packed_frames`.
-    pub fn held(&self, range: Range<u64>) -> io::Result<&[u8]> {
-        let (index, decoded) = (self.decoded.as_ref()).ok_or(io::ErrorKind::UnexpectedEof)?;
-        if let Err(e) = decoded {
-            return Err(io::Error::other(e.clone()));
-        }
-        let frame = &self.frames[*index];
-        let (from, to) = (range.start.max(frame.start), range.end.min(frame.end()));
-        if from >= to {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        Ok(&self.decoder.data[(from - frame.start) as usize..(to - frame.start) as usize])
-    }
-
-    /// The bytes of one member, for which only the frames that hold them are
-    /// decoded.
-    pub fn member(&mut self, member: &Member) -> impl Read {
-        self.range(member.offset, member.digest.length)
-    }
-
-    pub fn range(&mut self, offset: u64, length: u64) -> impl Read {
+    pub fn at(&mut self, offset: u64, length: u64) -> Take<&mut Self> {
         self.position = offset;
         self.take(length)
     }
 }
 
+impl BufRead for Reader {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.frames.last().is_none_or(|f| f.end() <= self.position) {
+            return Ok(&[]);
+        }
+        let start = self.hold(self.position)?.start;
+        Ok(&self.buffers.data[(self.position - start) as usize..])
+    }
+
+    fn consume(&mut self, read: usize) {
+        self.position += read as u64;
+    }
+}
+
 impl Read for Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if frame_at(&self.frames, self.position) == self.frames.len() {
-            return Ok(0);
-        }
-        self.hold(self.position);
-        let read = self.held(self.position..u64::MAX)?.read(buf)?;
-        self.position += read as u64;
+        let read = self.fill_buf()?.read(buf)?;
+        self.consume(read);
         Ok(read)
     }
 }
 
-pub fn copy(data: impl Read, mut out: impl Write) -> io::Result<Digest> {
-    let mut data = Hashing::new(data);
-    io::copy(&mut data, &mut out)?;
-    Ok(data.finish().1)
+pub fn digest(mut data: impl Read) -> io::Result<Digest> {
+    let mut hash = Hashing::default();
+    io::copy(&mut data, &mut hash)?;
+    Ok(hash.digest())
 }
 
-pub fn digest(data: impl Read) -> io::Result<Digest> {
-    copy(data, io::sink())
-}
-
-pub struct Hashing<R> {
-    data: R,
+#[derive(Clone, Default)]
+pub struct Hashing {
     hash: sha2::Sha256,
     length: u64,
 }
 
-impl<R: Read> Hashing<R> {
-    pub fn new(data: R) -> Self {
-        Self {
-            data,
-            hash: sha2::Digest::new(),
-            length: 0,
-        }
-    }
-
-    pub fn finish(self) -> (R, Digest) {
-        let digest = Digest {
+impl Hashing {
+    pub fn digest(self) -> Digest {
+        Digest {
             length: self.length,
             sha256: hex::encode(sha2::Digest::finalize(self.hash)),
-        };
-        (self.data, digest)
+        }
     }
 }
 
-impl<R: Read> Read for Hashing<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let read = self.data.read(buf)?;
-        sha2::Digest::update(&mut self.hash, &buf[..read]);
-        self.length += read as u64;
-        Ok(read)
+impl Write for Hashing {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        sha2::Digest::update(&mut self.hash, data);
+        self.length += data.len() as u64;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }

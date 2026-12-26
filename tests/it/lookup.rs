@@ -145,8 +145,8 @@ fn transcript_path_access_is_indexed_and_counts_stay_per_transcript() {
         .db
         .execute_batch(
             "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50000)
-             INSERT INTO files(id,path,source,dev,inode,size,stamp,parser,status)
-             SELECT 1000+i,'/synthetic/bulk-'||i||'.jsonl','codex',0,i,0,'',1,'ready' FROM n;
+             INSERT INTO files(id,path,key,source,dev,inode,size,stamp,parser,status)
+             SELECT 1000+i,'/synthetic/bulk-'||i||'.jsonl','bulk-'||i||'.jsonl','codex',0,i,0,'',1,'ready' FROM n;
              INSERT INTO transcripts(id,file_id,path,agent,session_id,session_kind,cwd,started_at)
              SELECT id,id,path,source,'bulk-'||id,'main','/synthetic','2020-01-01' FROM files WHERE id>1000;",
         )
