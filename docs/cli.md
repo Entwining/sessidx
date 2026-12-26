@@ -196,7 +196,19 @@ A session matches when each term of an alternative occurs in some text of its tr
 1. Sessions where one text holds all terms of an alternative, by the relevance (BM25) of the best such text, then newest first.
 2. Sessions that hold the terms only across several texts, by the sum of the best score of each term, then newest first. They are looked for when the first group has fewer than `--limit` sessions, and a page that did not look for them says so. `matched_across` counts them, and is null when they were not looked for.
 
-Each result gives its place among those found, the agent, the kind of session, the times of its first and last record, its directory, and its number of messages, then what it was first asked (`about`), its reference, and up to three excerpts. A page first gives every session its best excerpt and then fills what room is left with further ones, from the first session on; a session says how many of its matches it shows. `about` is the first 160 characters of the first user message that no program injected or, without one, of the first message from another agent. An excerpt is at most 512 bytes around the matches of a text, with `OR` those of an alternative that it holds, under the reference of its record with its speaker, tool, and time; in the second group it is the best text of a term and says `has: TERM`, the rarest term first, and the session says how many of the terms it shows. Where a user's message goes on after its excerpt, `ends:` gives how it ends (`ending` in `--json`): what follows the excerpt, on one line, or the last 80 characters of that behind a `…`. The excerpt can lie in text that the user pasted, and what they say about it mostly stands at the end. A message whose end the log does not hold has none.
+Each result gives the session's rank, agent, kind, first and last record times, directory and message count. `about` shows the start of the first user message that no program injected. If there is none, it uses the first message from another agent.
+
+Each session gets its best excerpt before any gets a second. The page adds up to two more per session in rank order as space allows. Excerpts show text around matches, with the record reference, speaker, tool and time. With `OR`, only matching alternatives guide the excerpt. In the second group, `has: TERM` lists the terms for which that text ranked best, rarest first.
+
+| Limits per ranked session | `about` | Best excerpt | Each additional excerpt |
+| --- | --- | --- | --- |
+| Text, ranks 1–4 | 160 characters | 512 bytes | 160 bytes |
+| Text, rank 5 onward | 80 bytes | 160 bytes | None |
+| `--json`, all ranks | 160 characters | 512 bytes | 512 bytes |
+
+In text, ranks 1–4 include a `session` line with the session reference. When the page omits matches, this line gives the number shown and the total. It counts matching texts in the first group and terms in the second. A note under the status marks where this line and its counts stop. The excerpt's reference still identifies the session.
+
+If a user message continues past the excerpt, `ends:` (`ending` in JSON) shows the rest on one line, or its last 80 characters after `…`. This can reveal the user's own words after a paste. It is absent if the log omits the ending.
 
 Search covers redacted messages, tool inputs, and the first 2 KiB of tool results (`tool_output_prefix_bytes`). It does not cover text that an agent's own program put into the user's role, such as a reminder, an instruction file, or a skill, nor the requests in a Codex review thread, which quote the session under review; `grep`, `show`, and `sql` read them. `search` and `grep` also pass over a tool call that runs `sessidx` until its result is in the log, so a lookup does not find itself.
 

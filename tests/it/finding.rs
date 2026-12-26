@@ -702,7 +702,7 @@ fn a_page_shows_every_session_before_a_second_excerpt_of_one() {
             (id, log)
         })
         .collect();
-    let apart = ["pool", "lemon", "gizmo"].iter().enumerate();
+    let apart = ["pool", "lemon", "gizmo", "quartz"].iter().enumerate();
     let apart =
         apart.map(|(n, term)| said("apart", 5 + n as u32, "user", &format!("{term} {filler}")));
     sessions.push(("apart".into(), apart.collect()));
@@ -740,23 +740,120 @@ fn a_page_shows_every_session_before_a_second_excerpt_of_one() {
     }
 
     let guard = serial();
-    let page = text(&guard, &store.path, &roots, &["search", "kumquat"]).0;
-    assert!(page.contains(" · the best 1 of 4 matches\n"), "{page}");
-    // One excerpt of a session found across messages shows one of its terms.
-    let query = "kumquat OR pool lemon gizmo";
-    let page = text(
-        &guard,
-        &store.path,
-        &roots,
-        &["search", query, "--limit", "21"],
-    )
-    .0;
-    assert!(
-        page.contains(" · no message holds every term, 1 of 3 terms shown\n"),
-        "{page}"
-    );
-    let page = text(&guard, &store.path, &roots, &["search", "pool lemon gizmo"]).0;
+    let find = |query: &str, limit: &str| {
+        let args = ["search", query, "--limit", limit];
+        text(&guard, &store.path, &roots, &args).0
+    };
+    let page = find("kumquat", "20");
+    assert!(page.contains(" · the best 3 of 4 matches\n"), "{page}");
+    let page = find("pool lemon gizmo quartz", "20");
+    let some = " · no message holds every term, 3 of 4 terms shown\n";
+    assert!(page.contains(some), "{page}");
+    let page = find("pool lemon gizmo", "20");
     assert!(page.contains(" · no message holds every term\n"), "{page}");
+    let page = find("kumquat OR pool lemon gizmo", "21");
+    let last = page.split("\n21/21 ").nth(1).unwrap();
+    assert!(last.contains(" · has: "), "{last}");
+}
+
+// Rules: search_short_ranks
+#[test]
+fn a_page_of_text_shows_the_sessions_below_the_fourth_in_short() {
+    let filler = "无关的长段文字 ".repeat(60);
+    let answer = |id: &str| format!("{filler} kumquat {id} {filler}");
+    let sessions: Vec<(String, String)> = (0..12)
+        .map(|n| {
+            let id = format!("s{n:02}");
+            let long = answer(&id);
+            let answers = (1..5).map(|at| said(&id, at, "assistant", &long));
+            let log = answers.fold(said(&id, 0, "user", &filler), |log, record| log + &record);
+            (id, log)
+        })
+        .collect();
+    let sessions: Vec<(&str, &str)> = sessions.iter().map(|(id, log)| (&**id, &**log)).collect();
+    let (_dir, store, roots) = indexed_files(&CLAUDE, &sessions);
+    let guard = serial();
+    let find = |limit: &str| {
+        let args = ["search", "kumquat", "--limit", limit];
+        text(&guard, &store.path, &roots, &args).0
+    };
+    let page = find("10");
+    let (status, lines) = framed(&page);
+    assert!(
+        status.starts_with("sessidx search: 10 of 12 sessions · more: sessidx search kumquat ")
+    );
+    assert!(status.ends_with(" --limit 20"), "{status}");
+    assert_eq!(
+        lines[0],
+        "from 5/12 on, one short excerpt each · `sessidx show REFERENCE`"
+    );
+    let ranked = |line: &&str| line.contains("/12 claude · ");
+    let shown: Vec<&[&str]> = lines[2..].chunk_by(|_, next| !ranked(next)).collect();
+    assert_eq!(shown.len(), 10, "{page}");
+    let args = ["search", "kumquat", "--limit", "10"];
+    let out = sessidx(&guard, &store.path, &roots, &args)
+        .output()
+        .unwrap();
+    let found = stream(&out, 0);
+    for (rank, session) in (1usize..).zip(shown) {
+        assert!(session[0].starts_with(&format!("{rank}/12 ")), "{page}");
+        let about = session[1].strip_prefix("  about: 无关").unwrap();
+        let named = session[2].starts_with("  session ");
+        assert_eq!(named, rank <= 4, "{page}");
+        let bytes = |line: &&str| line.contains("kumquat").then(|| line.trim().len());
+        let texts: Vec<_> = session.iter().filter_map(bytes).collect();
+        let references: Vec<_> = session
+            .iter()
+            .filter_map(|line| line.trim().split_once(" · assistant · ").map(|(r, _)| r))
+            .collect();
+        assert_eq!(references.len(), texts.len(), "{page}");
+        let row = &found[rank - 1];
+        assert_eq!(row["hits"][0]["ref"], references[0]);
+        if rank == 5 {
+            let whole = text(&guard, &store.path, &roots, &["show", references[0]]).0;
+            let id = row["session_id"].as_str().unwrap();
+            assert!(whole.contains(answer(id).trim()), "{whole}");
+        }
+        // Each `…` adds three bytes outside the window.
+        let short = |&bytes: &usize| (160..=166).contains(&bytes);
+        if rank > 4 {
+            assert!(about.ends_with('…') && about.len() < 80, "{about}");
+            assert!(texts.len() == 1 && short(&texts[0]), "{texts:?}");
+        } else {
+            assert!(about.len() > 160, "{about}");
+            assert!(texts.len() == 3 && texts[0] > 500, "{texts:?}");
+            assert!(texts[1..].iter().all(short), "{texts:?}");
+        }
+    }
+    assert!(!find("4").contains("one short excerpt"));
+    let last = found
+        .iter()
+        .rfind(|record| record["type"] == "session")
+        .unwrap();
+    assert_eq!(last["rank"], 10);
+    assert_eq!(last["hits"].as_array().unwrap().len(), 1);
+    assert!(last["cut"][0]["kept"].as_u64() > Some(500), "{last}");
+}
+
+// Rules: search_short_ranks, search_excerpt
+#[test]
+fn only_a_short_excerpt_falls_back_to_the_start_of_a_long_match() {
+    // FTS5 merges all the overlapping pairs into one span longer than 512 bytes.
+    let body = format!("{}{}kumquat", "prefix ".repeat(80), "0 ".repeat(300));
+    let log = said("s", 1, "assistant", &body) + &said("s", 2, "assistant", &body);
+    let (_dir, mut store, roots) = indexed_files(&CLAUDE, &[("s", &log)]);
+    let guard = serial();
+    let query = r#""0 0""#;
+    let page = text(&guard, &store.path, &roots, &["search", query]).0;
+    let mut excerpts = page.lines().filter_map(|line| line.strip_prefix("    "));
+    assert!(excerpts.next().unwrap().starts_with("prefix"), "{page}");
+    assert!(excerpts.next().unwrap().starts_with("…0 0"), "{page}");
+    let json = search(&mut store.db, query, &Filters::default(), 1).unwrap();
+    assert_eq!(json.sessions[0].hits[1].cut[0].offset, 0);
+
+    let args = ["search", r#""0 0" kumquat"#];
+    let page = text(&guard, &store.path, &roots, &args).0;
+    assert_eq!(page.matches("kumquat").count(), 2, "{page}");
 }
 
 /// Whether sessions across texts were looked for does not follow from what
@@ -765,7 +862,7 @@ fn a_page_shows_every_session_before_a_second_excerpt_of_one() {
 #[test]
 fn a_full_page_says_that_sessions_across_messages_were_not_looked_for() {
     let filler = "unrelated words of a long text ".repeat(20);
-    let mut sessions: Vec<(String, String)> = (0..40)
+    let mut sessions: Vec<(String, String)> = (0..80)
         .map(|n| {
             let id = format!("one{n}");
             let texts = (1..4).map(|at| {
@@ -787,19 +884,19 @@ fn a_full_page_says_that_sessions_across_messages_were_not_looked_for() {
         let args = ["search", "kumquat pool", "--limit", limit];
         text(&guard, &store.path, &roots, &args).0
     };
-    let note = "were not looked for, which a --limit above 40 does";
-    let page = find("40");
+    let note = "were not looked for, which a --limit above 80 does";
+    let page = find("80");
     let (status, lines) = framed(&page);
     assert!(
-        status.contains(" of 40 sessions · more: the page is full"),
+        status.contains(" of 80 sessions · more: the page is full"),
         "{status}"
     );
     assert!(lines[0].ends_with(note), "{page}");
-    let page = find("41");
+    let page = find("81");
     assert!(
         framed(&page)
             .0
-            .contains(" of 41 sessions · more: the page is full")
+            .contains(" of 81 sessions · more: the page is full")
     );
     assert!(!page.contains("not looked for"));
 }
