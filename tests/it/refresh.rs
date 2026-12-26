@@ -679,6 +679,8 @@ fn a_replaced_log_keeps_its_rows_up_to_the_first_difference() {
         (&["a", "b", "c", "d"][..], 4, 0),
         (&["a", "b", "c", "d", "e"], 4, 1),
         (&["a", "b", "C", "d", "e"], 2, 3),
+        // Longer, with the same first and last record as the one before.
+        (&["a", "b", "c", "d", "e", "f"], 2, 4),
         (&["a", "b"], 2, 0),
         (&["A", "b"], 0, 2),
     ] {
