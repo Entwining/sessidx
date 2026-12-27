@@ -1009,6 +1009,9 @@ fn a_refresh_works_on_what_changed_and_not_on_what_stayed() {
         let words: Vec<String> = (0..records).map(|i| format!("word{i}")).collect();
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
         let (_dir, mut store, roots) = indexed(&CLAUDE, &log(&words));
+        // A short log can finish indexing before its directory is old enough to cache.
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(!store.refresh(&roots, false, None).unwrap().stale);
         // As many more sessions, as in a file that holds several.
         store
             .db
@@ -1027,16 +1030,18 @@ fn a_refresh_works_on_what_changed_and_not_on_what_stayed() {
                 }),
             )
             .unwrap();
-        let mut work = || {
+        let mut work = |added| {
             count.store(0, Ordering::Relaxed);
             // As before a query: an unbudgeted refresh also maintains the index.
             let budget = Some(Duration::from_secs(60));
-            assert!(!store.refresh(&roots, false, budget).unwrap().stale);
+            let report = store.refresh(&roots, false, budget).unwrap();
+            assert!(!report.stale);
+            assert_eq!(report.records, added);
             count.load(Ordering::Relaxed)
         };
-        let unchanged = work();
+        let unchanged = work(0);
         append(&path, &log(&["appended"]));
-        [unchanged, work()]
+        [unchanged, work(1)]
     };
     let (short, long) = (steps(20), steps(1000));
     assert_eq!(short, long);
