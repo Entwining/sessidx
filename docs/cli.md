@@ -319,6 +319,8 @@ A query that ran out of time fails with the causes that SQLite's counters and th
 
 Query `sessions`, `events`, `commands`, `denials`, `requests`, `request_passes`, `request_errors`, `compactions`, and `typed_commands`, defined in [`src/schema.sql`](../src/schema.sql), and words through [`fts`](#full-text-matching). The other tables and the `_base` views are index storage. [Questions for `sessidx sql`](../skills/sessidx/references/sql.md) lists every column and shows how to use them; what follows are the exact values and the edges.
 
+Sessidx aims to keep the documented SQL names, meanings, join keys, [JSON Lines](#json-lines) format and [exit codes](#output-and-exit-codes) stable. New columns and status fields can appear, so scripts should select columns by name, qualify them in joins and ignore extra status fields. When scripts need to change, the release notes explain how.
+
 #### One session
 
 `--bind-session` takes a [session](#sessions) and binds `:session_id` to its ID and `:transcript_id` to its transcript, in the snapshot that the query reads. It does not filter: the query has to use them. Either one without the option fails, as does the option without either, and any other parameter.
@@ -351,6 +353,8 @@ What an agent's records do not state is NULL, except that `compactions.trigger` 
 #### Sessions and events
 
 `sessions` has one row for each transcript. `min_ts` and `max_ts` are the times of its earliest and latest indexed records, so `max_ts` does not show that a session ended. `archived` is 1 when the file at `path` is gone and the [archive](#archive) holds the log.
+
+`transcript_id`, `events.id` and `call_event_id` are integer join keys when present. Their values can change when Sessidx refreshes or rebuilds the index.
 
 `events` has one row for each event:
 

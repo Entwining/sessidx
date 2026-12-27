@@ -1,4 +1,7 @@
-use crate::common::{classify, denials, indexed, items, parse_one, results, transcript};
+use crate::common::{
+    classify, denials, indexed, indexed_files, items, parse_one, results, serial, sessidx, stream,
+    transcript,
+};
 use sessidx::adapters::{CLAUDE, CODEX, PI};
 use sessidx::discovery::RootKind;
 use sessidx::{
@@ -647,35 +650,56 @@ fn markers_read_at_slot_starts_and_win_over_frozen_sentences() {
     }
 }
 
+// Rules: sql_scripts, bare_rows, canonical_first_copy, call_pairing
 #[test]
-fn marker_and_legacy_denial_rows_reach_the_sql_table() {
-    let (_, store, _) = indexed(
-        &CLAUDE,
-        concat!(
-            "{\"type\":\"assistant\",\"uuid\":\"marker-call\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"m\",\"name\":\"Bash\",\"input\":{\"command\":\"rg word\"}}]}}\n",
-            "{\"type\":\"user\",\"uuid\":\"marker-result\",\"toolDenialKind\":\"permission-rule\",\"permissionDecision\":{\"decision\":\"reject\",\"source\":\"hook\"},\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"m\",\"is_error\":true,\"content\":\"PreToolUse:Bash hook error: [policy:example-guard/credential_file] this reads a credential file.\"}]}}\n",
-            "{\"type\":\"user\",\"uuid\":\"legacy-result\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"is_error\":true,\"content\":\"DENIED: rg has no --include flag.\"}]}}\n",
-        ),
+fn a_script_can_export_each_denial_once_with_its_session_and_call() {
+    let guard = serial();
+    let log = concat!(
+        "{\"type\":\"assistant\",\"uuid\":\"marker-call\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"other\",\"name\":\"Read\",\"input\":{}},{\"type\":\"tool_use\",\"id\":\"m\",\"name\":\"Bash\",\"input\":{\"command\":\"rg word\"}}]}}\n",
+        "{\"type\":\"user\",\"uuid\":\"marker-result\",\"toolDenialKind\":\"permission-rule\",\"permissionDecision\":{\"decision\":\"reject\",\"source\":\"hook\"},\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"m\",\"is_error\":true,\"content\":\"PreToolUse:Bash hook error: [policy:example-guard/credential_file] this reads a credential file.\"}]}}\n",
+        "{\"type\":\"user\",\"uuid\":\"legacy-result\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"unmatched\",\"is_error\":true,\"content\":\"DENIED: rg has no --include flag.\"}]}}\n",
     );
-    let rows: Vec<(String, String, Option<String>, String)> = store
-        .db
-        .prepare("SELECT source,class,producer,reason_id FROM denials ORDER BY event_id")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
+    let (_dir, store, roots) = indexed_files(&CLAUDE, &[("first", log), ("second", log)]);
+    let sql = |query: &str| {
+        let out = sessidx(&guard, &store.path, &roots, &["sql", query])
+            .output()
+            .unwrap();
+        let mut rows = stream(&out, 0);
+        assert_eq!(rows.pop().unwrap()["complete"], true);
+        rows
+    };
+
+    // Agent Guard reads integer keys from JSON for its next two queries.
+    // A single SQL join would also accept a key returned as a string.
+    let rows = sql(
+        "SELECT d.class, e.call_event_id AS call, e.transcript_id AS file, e.line_no AS line,
+                d.reason_id AS reason, d.producer, d.source
+         FROM denials d JOIN events e ON e.id = d.event_id
+         WHERE e.canonical = 1 ORDER BY e.line_no",
+    );
+    let (Some(file), Some(call)) = (rows[0]["file"].as_i64(), rows[0]["call"].as_i64()) else {
+        panic!("expected integer file and call keys in {}", rows[0]);
+    };
     assert_eq!(
         rows,
         [
-            (
-                "hook".into(),
-                "policy".into(),
-                Some("example-guard".into()),
-                "credential_file".into()
-            ),
-            ("guard".into(), "policy".into(), None, "rg_include".into()),
+            serde_json::json!({"source":"hook", "class":"policy", "producer":"example-guard",
+                "reason":"credential_file", "line":2, "file":file, "call":call}),
+            serde_json::json!({"source":"guard", "class":"policy", "producer":null,
+                "reason":"rg_include", "line":3, "file":file, "call":null}),
         ]
+    );
+    assert_eq!(
+        sql(&format!(
+            "SELECT transcript_id AS file, session_id FROM sessions WHERE transcript_id = {file}"
+        )),
+        [serde_json::json!({"file":file, "session_id":"first"})]
+    );
+    assert_eq!(
+        sql(&format!(
+            "SELECT id AS call, tool FROM events WHERE id = {call}"
+        )),
+        [serde_json::json!({"call":call, "tool":"Bash"})]
     );
 }
 
