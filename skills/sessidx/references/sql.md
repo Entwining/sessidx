@@ -74,17 +74,19 @@ A query over text also matches your own running call, which `search` leaves out.
 What a person asked in a project in the last seven days:
 
 ```sh
-sessidx sql "SELECT session_id || ':' || line_no AS ref, ts, substr(text, 1, 300) AS text FROM events WHERE kind = 'message' AND role = 'user' AND synthetic = 0 AND session_kind = 'main' AND canonical = 1 AND cwd = '/Users/me/Code/acme' AND ts >= date('now', '-7 days') ORDER BY ts LIMIT 50"
+sessidx sql "SELECT path || ':' || line_no AS ref, ts, substr(text, 1, 300) AS text FROM events WHERE kind = 'message' AND role = 'user' AND synthetic = 0 AND session_kind = 'main' AND canonical = 1 AND cwd = '/Users/me/Code/acme' AND ts >= date('now', '-7 days') ORDER BY ts LIMIT 50"
 ```
 
 The commits that agents made there:
 
 ```sh
-sessidx sql "SELECT session_id || ':' || line_no AS ref, ts, ok, argv_json FROM commands WHERE program = 'git' AND canonical = 1 AND cwd = '/Users/me/Code/acme' AND EXISTS (SELECT 1 FROM json_each(argv_json) WHERE value = 'commit') ORDER BY ts DESC LIMIT 20"
+sessidx sql "SELECT path || ':' || line_no AS ref, ts, ok, argv_json FROM commands WHERE program = 'git' AND canonical = 1 AND cwd = '/Users/me/Code/acme' AND EXISTS (SELECT 1 FROM json_each(argv_json) WHERE value = 'commit') ORDER BY ts DESC LIMIT 20"
 ```
 
-The failed calls of one session. `--bind-session` takes a session ID, a reference, a path or a `codex://threads/` link, and binds `:transcript_id` and `:session_id`. For an ID with several transcripts, `:session_id` covers them all and `:transcript_id` fails with their paths:
+For failed calls across a session, pass its ID or `codex://threads/` link. Order by time because each transcript numbers its own lines.
 
 ```sh
-sessidx sql --bind-session SESSION "SELECT line_no, tool, substr(text, 1, 200) AS input FROM events WHERE transcript_id = :transcript_id AND kind = 'tool_call' AND ok = 0 ORDER BY line_no LIMIT 50"
+sessidx sql --bind-session SESSION "SELECT path || ':' || line_no AS ref, tool, substr(text, 1, 200) AS input FROM events WHERE session_id = :session_id AND kind = 'tool_call' AND ok = 0 ORDER BY ts, path, line_no, ordinal LIMIT 50"
 ```
+
+For one transcript, pass its path or `PATH:LINE` to `--bind-session` and use `WHERE transcript_id = :transcript_id`. With that filter, an ID naming several transcripts fails and lists their paths. `session_id = :session_id` matches them all even when you pass a path.
