@@ -1,5 +1,4 @@
-//! `sql` errors name what a caller needs for its next query. Rules:
-//! docs/formats.md `sql_timeout_cause` and `sql_missing_name`.
+//! `sql` errors name what a caller needs for its next query.
 
 use crate::common::{indexed, indexed_files, serial, sessidx, stream};
 use sessidx::adapters::CODEX;
@@ -332,6 +331,26 @@ fn a_recovery_by_index_is_for_the_index_that_was_read() {
     );
 }
 
+// Rules: sql_json_path
+#[test]
+fn a_bad_json_path_shows_how_to_read_an_argument_without_shell_expansion() {
+    let guard = serial();
+    let (_dir, store, roots) = indexed_files(&CODEX, &[]);
+    let out = sessidx(
+        &guard,
+        &store.path,
+        &roots,
+        &["sql", "SELECT json_extract('[10,20]', '1')"],
+    )
+    .output()
+    .unwrap();
+    let end = stream(&out, 2).remove(0);
+    let error = end["error"].as_str().unwrap();
+    assert!(error.starts_with("bad JSON path: '1'"), "{error}");
+    assert!(error.contains("`$[1]`"), "{error}");
+    assert!(error.contains("`argv_json ->> 1`"), "{error}");
+}
+
 // Rules: sql_missing_name
 #[test]
 fn a_name_that_does_not_exist_is_answered_with_every_relation_and_column() {
@@ -363,7 +382,7 @@ fn a_name_that_does_not_exist_is_answered_with_every_relation_and_column() {
         }
         assert!(error.ends_with("run `sessidx skill show sql`"), "{error}");
     }
-    // Any other error stays SQLite's own.
+    // Unrelated errors stay SQLite's own.
     let other = fail("SELECT abs(-9223372036854775808)");
     assert!(!other.contains("skill"), "{other}");
     // The documented relations are the ones `docs/cli.md` lists for `sql`.
