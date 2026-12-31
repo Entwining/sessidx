@@ -48,7 +48,7 @@ For `archive pack`, point each custom agent `--root` at a directory. Use the dir
 
 ## Report
 
-Give the agent, the session ID and each `SESSION:LINE` you read, and say when the answer rests on an incomplete result.
+In plain text, give the agent and the printed `SESSION:LINE` for only the records needed to verify the answer. Say when the answer rests on an incomplete result.
 
 ## Analyze or count
 
