@@ -4,7 +4,7 @@ For someone about to change Sessidx: the terms the code and the documents share,
 
 ## Terms
 
-- A **session** is one conversation of one agent, named by the agent's session ID.
+- A **session** for lookup is a conversation identified by the recorded agent, session ID and parent ID. Two absent parents agree. A transcript with an empty session ID stands alone.
 - A **transcript** is that session as its source stores it. A session can have several, because Codex continues a thread in a new rollout. One ID can also name different sessions, because a Claude Code subagent's ID can repeat under another parent.
 - A **record** is one unit of a transcript as the agent numbers it, for a log a line.
 - An **event** is one thing a record says that Sessidx understands, such as a message, a tool call, or its result. A record can give several or none.
@@ -12,7 +12,7 @@ For someone about to change Sessidx: the terms the code and the documents share,
 
 A transcript's session ID, parent, kind, starting directory, and first timestamp come from its own header or name, never from history copied into it. An event therefore belongs to the transcript it appears in, not to the session it was copied from.
 
-A log is the evidence, and the index is derived from it. The archive is a second place for the evidence and not a second index.
+A log is the evidence. The index points into it and the archive can preserve it. `search` ranks sessions and shows possible leads. `show` opens the records behind them. The caller decides whether those records answer the question, including whether a later decision superseded an earlier one.
 
 ## What a change costs users
 
@@ -66,7 +66,7 @@ A query refreshes the index first, with a budget; `sessidx index` has none. New 
 
 **No record is printed that is not the one indexed.** What `show` and `grep` read from a log or a pack must have the digest in the index. One that was replaced, cut, or moved is unavailable, and the answer is incomplete (`grep_source_check`).
 
-**`search`** walks every match of a term in the whole history before filters apply, so its work grows with how often the terms occur, and a filter does not shorten it. It returns one page and no cursor, because appended records change the scores and two rankings must not mix (`search_matched_sessions`). Sessions that hold the terms only across several texts are looked for last, and only when the others are fewer than `--limit`, with part of the time kept back for reading the page (`search_across`).
+**`search`** walks every match of a term in the whole history before filters apply, so its work grows with how often the terms occur, and a filter does not shorten it. It groups eligible hits by session before ranking. Within the snapshot, the lowest transcript key identifies the group even if that transcript supplies no hit. Records keep their own paths and line numbers. It returns one page and no cursor, because appended records change the scores and two rankings must not mix (`search_matched_sessions`). Sessions that hold the terms only across several texts are looked for last, and only when the others are fewer than `--limit`, with part of the time kept back for reading the page (`search_across`).
 
 **`grep`** reads ahead with several threads, but one thread hands out the hits in transcript and line order (`grep_traversal`), so a page can go on from a cursor. Later pages end where the first would have, but show records as they are now. A cursor stays valid until a transcript still to be read is deleted or cut below that end, or the index is rebuilt (`cursor_bound`).
 

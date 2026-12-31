@@ -98,9 +98,10 @@ exclude_re = [
   # The second step of a search then gets a twelfth of the time and not three
   # quarters, a calibration; a search that this ends early says so.
   'src/query/search\.rs:\d+:\d+: replace \* with / in search$',
-  # An alternative of one term finds only sessions that hold it in one text, which
-  # are left out as already found: more work, the same sessions.
-  'src/query/search\.rs:\d+:\d+: replace > with >= in across_texts$',
+  # The page enforces the limit. A larger second pass only reads more hit metadata.
+  'src/query/search\.rs:\d+:\d+: replace - with \+ in search$',
+  # Input positions are unique, so (score, position) cannot tie across alternatives.
+  'src/query/search\.rs:\d+:\d+: replace < with <= in across_texts$',
   # A page that goes on inside the named record looks for neighbors from its line
   # to the one before it, which is none.
   'src/query/show\.rs:\d+:\d+: replace < with <= in Page<._>::record$',

@@ -438,11 +438,12 @@ fn the_error_for_the_start_of_an_id_names_the_only_session_that_begins_so() {
             "{page}"
         );
         assert!(page.contains(named), "{page}");
+        assert!(page.contains("pass the path of the one you mean"), "{page}");
     }
     let page = find(&["show", "b1-one:1", "a1-o:1"], 0);
     assert!(page.contains(named), "{page}");
-    // Two begin so, or none does.
-    for start in ["b1", "b1-p"] {
+    // Two begin so, or none does for that agent.
+    for start in ["b1", "b1-p", "codex://threads/a1-o"] {
         let page = find(&["show", start], 2);
         assert!(!page.contains("begins with it"), "{page}");
         assert!(page.contains("not a prefix"), "{page}");

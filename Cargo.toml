@@ -41,6 +41,10 @@ name = "measure"
 test = true
 
 [[example]]
+name = "answers"
+test = true
+
+[[example]]
 name = "leaks"
 test = true
 

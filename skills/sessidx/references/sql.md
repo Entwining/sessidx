@@ -23,14 +23,15 @@ One JSON object per row stands between two status lines.
 | `compactions` | a context compaction | `trigger`, `tokens_before`, `tokens_after`, `request_id` |
 | `typed_commands` | a command a person typed in a shell | `line_no`, `day`, `command`, `subcommand`, `exit_code`, `dir` |
 
-All but `sessions` and `typed_commands` also have `agent`, `session_id`, `session_kind`, `transcript_id`, `path`, `cwd`, `line_no`, `ts` and `model`, so join `sessions` only for `parent_session_id` and a session's times.
+All but `sessions` and `typed_commands` also have `agent`, `session_id`, `session_kind`, `transcript_id`, `path`, `cwd`, `line_no`, `ts` and `model`, so join `sessions` for `parent_session_id`, transcript times or `archived`.
 
 Times are UTC text such as `2026-12-01T09:30:00.000Z`; `ts >= '2026-12-01'` and `ts >= date('now', '-7 days')` compare as they read.
 
 ## Sessions
 
-- One session ID can name several transcripts. Join by `transcript_id`, count conversations with `count(DISTINCT session_id)`, and write a reference as `path || ':' || line_no` where the ID alone could mean another transcript.
-- `cwd` is where the session started. `max_ts` is its latest indexed record, not proof that it ended.
+- Join by `transcript_id` and write a reference as `path || ':' || line_no`. Each transcript numbers its own lines.
+- To [count conversations](#words), group by `agent`, `session_id` and `parent_session_id`. One conversation can span transcripts, and different parents can reuse an ID. Group an empty ID by `transcript_id` instead.
+- `cwd` is where the transcript started. `max_ts` is its latest indexed record, not proof that the session ended.
 - `archived = 1` means that the file at `path` is gone. `sessidx show` and `sessidx grep` still read the log.
 - `canonical = 1` leaves out history that a fork copied. Use it across sessions and in counts, not when you read one transcript, whose agent saw the copy.
 
@@ -57,10 +58,10 @@ Times are UTC text such as `2026-12-01T09:30:00.000Z`; `ts >= '2026-12-01'` and 
 
 ## Words
 
-Match words through the index:
+Count conversations with a matching event, by agent.
 
 ```sh
-sessidx sql "SELECT agent, count(DISTINCT session_id) AS sessions FROM events WHERE id IN (SELECT rowid FROM fts WHERE fts MATCH fts_query('\"connection refused\" OR ECONNREFUSED')) GROUP BY agent"
+sessidx sql "SELECT agent, count(*) AS sessions FROM (SELECT s.agent FROM events e JOIN sessions s USING (transcript_id) WHERE e.id IN (SELECT rowid FROM fts WHERE fts MATCH fts_query('\"connection refused\" OR ECONNREFUSED')) GROUP BY s.agent, s.session_id, s.parent_session_id, CASE WHEN s.session_id = '' THEN s.transcript_id END) GROUP BY agent"
 ```
 
 `fts_query` reads terms as `search` does, with `OR`, parentheses and quoted phrases, but an event matches only when its own text holds every term. Do not write the MATCH string yourself: unspaced Chinese in one matches nothing and the result still says `complete`. It matches whole words, so `deny` does not find `denied`, and it covers what `search` covers, without injected text. `fts.text` is NULL: read `events.text`.
@@ -83,10 +84,10 @@ The commits that agents made there:
 sessidx sql "SELECT path || ':' || line_no AS ref, ts, ok, argv_json FROM commands WHERE program = 'git' AND canonical = 1 AND cwd = '/Users/me/Code/acme' AND EXISTS (SELECT 1 FROM json_each(argv_json) WHERE value = 'commit') ORDER BY ts DESC LIMIT 20"
 ```
 
-For failed calls across a session, pass its ID or `codex://threads/` link. Order by time because each transcript numbers its own lines.
+For failed calls across a session, pass its whole, unambiguous ID. Order by time because each transcript numbers its own lines.
 
 ```sh
 sessidx sql --bind-session SESSION "SELECT path || ':' || line_no AS ref, tool, substr(text, 1, 200) AS input FROM events WHERE session_id = :session_id AND kind = 'tool_call' AND ok = 0 ORDER BY ts, path, line_no, ordinal LIMIT 50"
 ```
 
-For one transcript, pass its path or `PATH:LINE` to `--bind-session` and use `WHERE transcript_id = :transcript_id`. With that filter, an ID naming several transcripts fails and lists their paths. `session_id = :session_id` matches them all even when you pass a path.
+For one transcript, pass its path or `PATH:LINE` to `--bind-session` and use `WHERE transcript_id = :transcript_id`. With that filter, an ID naming several transcripts fails and lists their paths. `session_id = :session_id` matches every use of that ID across agents and parents, even when you bind a path or a `codex://threads/` link.

@@ -9,7 +9,9 @@ use crate::{
     adapters::{self, Transcript},
     model::{Item, State, name},
     normalize::output_text,
-    output::{Print, Room, counted, directory, first_chars, number, one_line, push_block, time},
+    output::{
+        Print, Room, counted, directory, first_chars, number, one_line, push_block, quoted, time,
+    },
     redaction::{Label, redact},
     store::MAX_RECORD,
 };
@@ -110,6 +112,8 @@ pub enum Block {
 pub struct Opened {
     #[serde(flatten)]
     pub head: Head,
+    #[serde(skip)]
+    id_opens_more: bool,
     pub model: Option<String>,
     /// The number of its last record.
     pub last_line: i64,
@@ -264,7 +268,11 @@ impl Print for Block {
 impl Opened {
     fn text(&self, out: &mut String) {
         let head = &self.head;
-        *out += &format!("{} · {}\n", head.reference, head.line());
+        if self.id_opens_more {
+            *out += &format!("session {} · {}\n", quoted(&head.session_id), head.line());
+        } else {
+            *out += &format!("{} · {}\n", head.reference, head.line());
+        }
         let model = self.model.as_deref().unwrap_or("no model recorded");
         let archived = if head.archived {
             " (archived: this file is gone, and only show and grep read it)"
@@ -948,10 +956,12 @@ impl Page<'_> {
             )?
             .query_row([source.id], |r| r.get(0))
             .optional()?;
+        let head = Head::read(self.db, source.id)?;
         Ok(Opened {
+            id_opens_more: head.reference != source.selector,
             head: Head {
-                about: None,
-                ..Head::read(self.db, source.id)?
+                reference: source.selector.clone(),
+                ..head
             },
             model,
             last_line: source.last_line,

@@ -6,7 +6,8 @@ The caller is almost always an agent with a shell, on the machine that wrote the
 
 ## Judging a change
 
-- **Start from that caller.** What matters is what an agent can observe: a wrong answer, a result that passes for complete, a secret in the output, a wait, an extra call, an error that does not say what to do next. Count the turns a question takes and the text the agent reads, not only the time one call takes.
+- **Start from the question.** Can the agent find the right [session](docs/design.md#terms), open the evidence and see what was left out? Check what the agent can observe, including exposed secrets and errors that give no next step. Compare answer accuracy first, then turns, tokens and elapsed time through the answer or timeout. Say what the caller saves and what they lose. A shorter page or less code alone proves neither.
+- **Try the simpler design.** For each extra step, name the real caller, contract or past failure that needs it. Check whether an existing path passes the same cases. Remove repeated work and text at their source.
 - **Ship what is reasonable and useful in real use.** A reproduced defect or a claim nobody measured holds a change back; a risk that could exist does not. A gain every call pays for is worth taking when it is found, without waiting for a budget to be exceeded.
 - **Sort a concern by whether the logs agents write and the calls agents make can produce it.** Agents append to logs and compress, archive, or move a finished file. OpenCode 2 updates records in SQLite and can undo turns. The index can always be rebuilt from these sources. Skip a condition only a constructed input reaches, unless covering it is small, and say in the rule what stays uncovered.
 - **Improve what every query uses before adding a shape for one query.** Correct plans, relations an agent reads without guessing, honest status, and errors that name the cause serve questions nobody predicted. Add a verb or flag where a real lookup failed without it or where the SQL workaround loses selector safety, bounded paging, or honest completeness.
@@ -67,5 +68,5 @@ Change the owner, not a copy. A CLI contract change, which includes renaming or 
 
 Open, in the order real use suggests:
 
-- What a right answer costs in turns, tokens, and seconds, and which result left the agent without a next step. The repository has no measure for it.
+- Which results leave the agent without a next step? The [`answers` example](examples/answers/main.rs) summarizes the cost of graded lookup attempts. It does not collect them or grade answers.
 - Waiting for a count or lookup that needs them: Codex rate-limit snapshots, a `count usage --by route` grouping, and Claude Code workflow run files.
