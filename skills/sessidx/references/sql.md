@@ -45,7 +45,7 @@ Times are UTC text such as `2026-12-01T09:30:00.000Z`; `ts >= '2026-12-01'` and 
 ## Shell commands
 
 - `commands` has the shell commands of every agent. Its `event_id` is the call, an `events.id`, and its `ok` is that of the whole call. A row does not prove that the command ran: read the call's result.
-- `argv_json` holds the words as typed, with their quotes, the program first. Options can precede a subcommand, as in `git -C DIR commit`, so find it with `json_each`, as in the example of commits below, and not at `$[1]`.
+- `argv_json` holds the words as typed, with their quotes, the program first. For a fixed position, `argv_json ->> 1` reads the second word without a `$` for the shell to expand. To find a subcommand, use `json_each` as in the example below. Options can come first, as in `git -C DIR commit`.
 - Count calls with `count(DISTINCT event_id)`. Count commands without the rows whose `argv_json` is `[]`, which mark syntax that did not parse.
 
 ## Denials and requests

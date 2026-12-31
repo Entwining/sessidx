@@ -551,7 +551,7 @@ pub fn sql(db: &mut Connection, sql: &str, bind_session: Option<&str>) -> Result
             "{}",
             timeout(db, sql, work.get().unwrap_or_default())
         )),
-        Err(e) => Err(with_relations(db, e)),
+        Err(e) => Err(with_sql_hint(db, e)),
     };
     if substituted.get() {
         join_views::restore(db)?;
@@ -638,11 +638,14 @@ pub const RELATIONS: [&str; 9] = [
     "typed_commands",
 ];
 
-/// A statement that names a relation or column that does not exist fails
-/// before it runs, and the caller's next call would only look for the right
-/// one, so the error lists them all. Rule: docs/formats.md `sql_missing_name`.
-fn with_relations(db: &Connection, error: anyhow::Error) -> anyhow::Error {
+/// Rules: docs/formats.md `sql_json_path` and `sql_missing_name`.
+fn with_sql_hint(db: &Connection, error: anyhow::Error) -> anyhow::Error {
     let message = error.to_string();
+    if message.starts_with("bad JSON path: ") {
+        return ErrorText::new(&message)
+            .and(". JSON paths start with `$`. In double-quoted SQL, bash and zsh expand `$[1]` to `1`. For the second command word, use `argv_json ->> 1`.")
+            .into();
+    }
     let unknown_name = [
         "no such column: ",
         "no such table: ",
