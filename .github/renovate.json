@@ -7,20 +7,17 @@
       "matchManagers": ["github-actions", "custom.regex"],
       "matchPackageNames": ["!actions/create-github-app-token", "!macos"],
       "matchUpdateTypes": ["major"],
-      "groupName": "CI major updates",
       "automerge": true
     },
     {
-      "description": "With warnings denied, a new Clippy, linter, or cargo-about release can fail CI. Keep these updates out of the routine group so a failure blocks only them; CI runs these tools on the pull request, so their majors and breaking updates also merge once checks pass.",
+      "description": "CI runs the toolchain and linters on the pull request with warnings denied, so it also covers majors and breaking updates.",
       "matchPackageNames": ["rust", "cargo-deny", "cargo-about", "github.com/rhysd/actionlint"],
-      "groupName": "Rust toolchain and linters",
       "automerge": true
     },
     {
-      "description": "Shell parse trees decide which commands are counted; review parser upgrades separately.",
+      "description": "Shell parse trees decide which commands are counted.",
       "matchManagers": ["cargo"],
       "matchPackageNames": ["brush-parser"],
-      "groupName": null,
       "automerge": false
     }
   ],
