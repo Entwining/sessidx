@@ -5,7 +5,7 @@ license: MIT
 allowed-tools: Bash(sessidx:*) Bash(jq:*) Read
 ---
 
-`sessidx` finds and opens past sessions of Claude Code, Codex, Pi, Antigravity CLI (`agy`), GitHub Copilot CLI and OpenCode 2 on this machine, from an index of their logs. The text it prints is redacted; never rebuild a credential from it. It covers this machine only: when the history may be on another machine you can reach, run the same command there, and otherwise say that machine was not searched. This page describes Sessidx 0.0.28 and newer; when `sessidx -V` is older, ask for an upgrade.
+`sessidx` finds and opens past sessions of Claude Code, Codex, Pi, Antigravity CLI (`agy`), GitHub Copilot CLI and OpenCode 2 on this machine, from an index of their logs. The text it prints is redacted; never rebuild a credential from it. It covers this machine only: when the history may be on another machine you can reach, run the same command there, and otherwise say that machine was not searched. If `sessidx -V` shows a version older than 0.0.28, ask for an upgrade. Before 0.0.32, `search` matches and ranks each transcript separately.
 
 Read the output as printed, without `jq`, `head` or `grep`: a page is at most 24 KiB, and its first and last line say whether it is the whole answer and how to get the rest.
 
@@ -17,9 +17,9 @@ sessidx search 'deploy (timeout OR "timed out" OR 超时)' --cwd ~/Code/acme --s
 sessidx search --cwd ~/Code/acme               # no terms: the newest sessions there
 ```
 
-Search with the most distinctive words of the request: identifiers, error text, file names. A session matches when it holds every term, in one message or across several. Quote a phrase to keep its order. Put `OR` between alternatives, such as a synonym or the same word in another language, and parentheses around them when another term goes with each: `A B OR C` is `(A B) OR C`. Chinese matches as written, so put spaces between words. Add a filter only when the request states it: `--cwd DIR`, `--since` and `--until` (a UTC date or time), `--agent`, `--role user` for what the user said (in a subagent's session, what its parent asked), `--session-kind main|subagent`.
+Search with the most distinctive words of the request: identifiers, error text, file names. A session must hold every term, even if they occur in different messages or transcripts. Quote a phrase to keep it in order in one message. Group synonyms or translations with `OR`. Write `A (B OR C)` for a shared term because `A B OR C` means `(A B) OR C`. Three groups of four choices reach the limit of 64 combinations. Chinese matches as written, so put spaces between words. Add a filter only when the request states it: `--cwd DIR`, `--since` and `--until` (a UTC date or time), `--agent`, `--role user` for what the user said (in a subagent's session, what its parent asked), `--session-kind main|subagent`.
 
-Each result says when and where the session ran and what it was first asked, then shows excerpts, each under its reference `SESSION:LINE`; from the fifth result on, only the best one, in short. `ends:` under one is how that message of the user ends: when the excerpt lies in something they pasted, their own words are there.
+Each session gets one rank. The times, directory, message count and opening request (`about`) belong to the transcript of the first excerpt, or the newest matching transcript in a listing. Each excerpt has its own `SESSION:LINE`. From the fifth result on, only the best one appears, in short. `ends:` under one is how that message of the user ends: when the excerpt lies in something they pasted, their own words are there. `other transcript:` points to a record in another part that may hold just one term.
 
 When nothing fits, change the words before you conclude: fewer terms, a synonym, the other language, an identifier instead of prose. `search` reads messages, tool inputs and the first 2 KiB of each tool output, and not the text an agent's program injected. For an exact string or regular expression anywhere in the logs, run `sessidx grep 'REGEX'`; `(?i)` ignores case. It reads the logs for up to five seconds a page, so add `--session`, `--cwd`, `--since` or `--agent` where you can, to let it finish.
 
@@ -34,7 +34,7 @@ sessidx show SESSION:410-431         # everything between two lines, tool calls 
 sessidx show SESSION:412 SESSION:498 # these records whole
 ```
 
-Pass a session ID whole. Its first characters open nothing, and when only one ID begins so, the error names it.
+Pass a session ID whole. Its first characters open nothing, and when only one ID begins so, the error names it. A path opens one transcript. Keep the path in `PATH:LINE` because line numbers restart.
 
 An excerpt is not the message, nor is a text whose heading says how much of it is shown: open its reference before you quote it or rest an answer on it. A text in `show` without such a heading is whole. Where `show` says that a session is archived, the file at its path is gone and no other tool opens it; `show` and `grep` read it like any other. To trace a decision, read the request, the reasons, later objections and the outcome, then search again with the words that came up, and tell a proposal from what happened.
 

@@ -1371,7 +1371,7 @@ fn an_archived_session_is_said_to_be_one_and_every_command_reads_it() {
     let grep = hint(&read(&["search", "encrypted_content"]), "grep does: ");
     let page = follow(&guard, &db, &new(&grep)).0;
     assert!(page.contains("1 matching record "), "{page}");
-    let show = hint(&read(&["search", "c1"]), "is a session: ");
+    let show = hint(&read(&["search", "c1"]), "is a session ID: ");
     let page = follow(&guard, &db, &new(&show)).0;
     assert!(page.contains("codexword"), "{page}");
 

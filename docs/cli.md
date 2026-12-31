@@ -116,7 +116,7 @@ Without `--root`, Sessidx reads these places below the home directory:
 
 A root that is a symbolic link is followed; links inside a root are not.
 
-`--root SOURCE=PATH` replaces all defaults, so pass both Codex directories to keep archived threads, and `shell=PATH` to keep a shell log. Give later commands the same `--root` and `--db`. On an ordinary refresh, rows from a root that a call does not name stay in the index and in its answers and are not checked for changes, so use a database of its own (`--db`) for an answer about one root alone. An `--agent` for which no `--root` was given, and a `sql` statement that reads `typed_commands` without a shell root, are errors.
+`--root SOURCE=PATH` replaces all defaults, so pass both Codex directories to keep archived threads, and `shell=PATH` to keep a shell log. Give later commands the same `--root` and `--db`. On an ordinary refresh, Sessidx keeps sessions from omitted agent roots in the index and in its answers without checking them for changes. It drops rows from omitted shell logs. For an answer about one root alone, use a separate database (`--db`). An `--agent` for which no `--root` was given, and a `sql` statement that reads `typed_commands` without a shell root, are errors.
 
 The default database is `~/.cache/sessidx/index.db`.
 
@@ -165,7 +165,7 @@ Every command that opens a database written by a newer Sessidx or another progra
 
 ## Sessions
 
-- A **session** is one conversation under the ID its agent gave it.
+- A **session** groups transcripts with the same agent, nonempty session ID and parent ID. Two absent parents agree. Each transcript without an ID stands alone.
 - A **transcript** is that session as stored at one `path`. A session can have several, as when Codex goes on with a thread in a new file.
 - A **record** is one entry in a transcript: a line of a log, or a numbered record of a database. Its number is its line.
 - An **event** is one thing Sessidx understood in a record, such as a message, a tool call, or its result. A record can hold several or none.
@@ -174,13 +174,13 @@ A reference names a record as `SESSION:LINE` and several as `SESSION:A-B`, where
 
 For OpenCode 2, the path is `<database>#<session ID>` and the line is the message's `seq`, which can start at zero and have gaps. An undone turn or a deleted session can invalidate a reference.
 
-`--session`, `sql --bind-session`, and a `show` target take a whole ID, a path, or a `codex://threads/` link, never a prefix; the error for one names the session when only one ID begins so. The first two take a reference too and use its session.
+`--session`, `sql --bind-session`, and a `show` target take a whole ID, a path, or a `codex://threads/` link, never a prefix. When only one ID begins with the prefix, the error names it. The first two also accept a reference and ignore its line numbers.
 
 - A path names one transcript.
-- An ID or a link that names several transcripts with the same parent reads them all, in the order they began. With different parents they are different sessions, as when the ID of a Claude Code subagent repeats: the command fails and lists their paths.
+- An ID names every transcript of the session, in the order they began. A link looks only among Codex transcripts. If several sessions match, the command fails and lists their paths.
 - One that names none fails. The transcript is not indexed yet, was deleted, or moved, as Codex moves a rollout when a thread is archived; its session ID finds it wherever it is.
 
-`session_kind` is `main` for a session started on its own, `subagent` for one that a session of the same agent spawned, and `unknown` where the log does not say. `parent_session_id` is the session that spawned it or that it was forked from. A subagent of Copilot CLI has no session of its own and is recorded in its parent's. `cwd` is the directory where the session started, and `started_at` its first timestamp.
+`session_kind` is `main` for a session started on its own, `subagent` for one that a session of the same agent spawned, and `unknown` where the log does not say. `parent_session_id` is the session that spawned it or that it was forked from. A subagent of Copilot CLI has no session of its own and is recorded in its parent's. `cwd` is the transcript's starting directory and `started_at` its first timestamp.
 
 ## Commands
 
@@ -193,14 +193,20 @@ For OpenCode 2, the path is `<database>#<session ID>` and the line is the messag
 - Parentheses group only in a query with a bare `OR`, and only where a term can start. Everywhere else, as in `main()` or a pasted `(NOT NULL constraint failed)`, they are punctuation. In a query with `OR`, a group that is not closed, and a `)` that closes nothing, are errors.
 - The status says how a query with `OR` was read, and `read_as` in JSON. For the form `A B OR C`, a line under the status gives the command for `A (B OR C)`, and `other_reading` in JSON.
 
-A session matches when each term of an alternative occurs in some text of its transcript that passes every filter. Results come in two groups:
+Every term of one alternative must occur in a text that passes every filter. The texts can be in different transcripts of the same session. A phrase must occur in one event. Results come in two groups.
 
 1. Sessions where one text holds all terms of an alternative, by the relevance (BM25) of the best such text, then newest first.
 2. Sessions that hold the terms only across several texts, by the sum of the best score of each term, then newest first. They are looked for when the first group has fewer than `--limit` sessions, and a page that did not look for them says so. `matched_across` counts them, and is null when they were not looked for.
 
-Each result gives the session's rank, agent, kind, first and last record times, directory and message count. `about` shows the start of the first user message that no program injected. If there is none, it uses the first message from another agent.
+Each session has one rank. The path, kind, times, directory, message count and `about` describe the transcript of the first hit, or the newest eligible transcript in a listing. `about` shows the start of the first user message that no program injected. If there is none, it uses the first message from another agent.
 
-Each session gets its best excerpt before any gets a second. The page adds up to two more per session in rank order as space allows. Excerpts show text around matches, with the record reference, speaker, tool and time. With `OR`, only matching alternatives guide the excerpt. In the second group, `has: TERM` lists the terms for which that text ranked best, rarest first.
+When a session spans several transcripts, `transcripts` counts all its indexed parts. The session's `ref` opens them all by ID when unambiguous. Otherwise it opens only the displayed transcript. Each hit's `ref` opens its own record.
+
+Each session gets its best excerpt before any gets a second. It can get two more excerpts as space permits, in rank order. In the first group the best hit of each matching transcript comes before a second from any of them. Excerpts show text around matches, with the record reference, speaker, tool and time. With `OR`, only matching alternatives guide the excerpt. In the second group, `has: TERM` lists the terms for which that text ranked best, rarest first.
+
+From rank 5 on, text replaces additional excerpts from other transcripts with one `other transcript: PATH:LINE` per such transcript. JSON keeps the excerpts.
+
+When the second group is searched, the remaining transcripts of a session in the first group may together match a multi-term alternative. If space remains after that session's excerpts, it gets one more `other transcript:` reference for the rarest term (`other_refs` in JSON). The record can hold just that term. The reference adds nothing to `hits` or `matched_hits`.
 
 | Limits per ranked session | `about` | Best excerpt | Each additional excerpt |
 | --- | --- | --- | --- |
@@ -208,7 +214,7 @@ Each session gets its best excerpt before any gets a second. The page adds up to
 | Text, rank 5 onward | 80 bytes | 160 bytes | None |
 | `--json`, all ranks | 160 characters | 512 bytes | 512 bytes |
 
-In text, ranks 1–4 include a `session` line with the session reference. When the page omits matches, this line gives the number shown and the total. It counts matching texts in the first group and terms in the second. A note under the status marks where this line and its counts stop. The excerpt's reference still identifies the session.
+In text, use the part before `:LINE` to open the transcript. A separate `session` line gives the ID when it opens more parts than that path. Listings without excerpts always give the session reference. At ranks 1–4 the heading reports omitted matches, counting texts in the first group and terms in the second.
 
 If a user message continues past the excerpt, `ends:` (`ending` in JSON) shows the rest on one line, or its last 80 characters after `…`. This can reveal the user's own words after a paste. It is absent if the log omits the ending.
 
@@ -225,11 +231,11 @@ A search that cannot rank its first group in time fails, since a ranked page can
 A search that finds nothing says why, as far as it can tell:
 
 - `unknown_terms`: the terms that no indexed text holds.
-- `session_ids`: the terms that are the ID of a session, with the command that reads it.
+- `session_ids` lists terms that are session IDs. The suggested `show` command opens the session or, for an ambiguous ID, lists the paths to choose from.
 - `filtered_out`: how many sessions match without the filters, and without each one, as `{"sessions":N,"without":{"--cwd":A}}`. It is absent when counting takes too long.
 - What `search` does not read, with the `grep` command for the same scope.
 
-`search` without terms lists the sessions that pass the filters, newest last record first, without excerpts. A time filter keeps those that began or have a record in it, and `--role` those with an event of that role. With `--until`, a session that went on afterwards counts as ending then. Subagents' sessions are left out unless `--session-kind` or `--session` asks for them; `subagents_left_out` counts them.
+`search` without terms lists each session once, newest last record first, without excerpts. A time filter requires a record in the window. With `--role`, the transcript must have an event of that role within any time bounds. With `--until`, a transcript that went on afterwards counts as ending then. Subagents' sessions are left out unless `--session-kind` or `--session` asks for them; `subagents_left_out` counts them.
 
 ### show
 
@@ -238,6 +244,8 @@ A search that finds nothing says why, as far as it can tell:
 - `show SESSION` prints the conversation: the messages of the user, the assistant, and other agents, without injected text. The tool calls between two messages are one line with the number of calls of each tool, how many failed, and the range that opens them. `--full` prints messages whole.
 - `show SESSION:A-B` prints everything between two lines: messages, injected text marked as such, tool calls, and results. An output is at most the 2 KiB that the index holds; `--full` reads it whole from the log.
 - `show SESSION:LINE` prints that record whole, tool output included. A result names its call, and a call its results; `asked` is the last user message before the record. `--around N` adds N records on each side, cut as in a range. It counts records and not numbers, which can have gaps.
+
+`show PATH` reads only that transcript. For sessions with several transcripts, conversation and range headers show the session ID if it opens all parts. In JSON the header's `ref` always names one transcript.
 
 `--raw` prints the redacted records in the agent's own JSON shape instead. An option that a target has no use for, such as `--around` with a session, is an error.
 
@@ -325,7 +333,7 @@ Sessidx aims to keep the documented SQL names, meanings, join keys, [JSON Lines]
 
 `--bind-session` takes a [session](#sessions) and binds `:session_id` to its ID and `:transcript_id` to its transcript, in the snapshot that the query reads. It does not filter: the query has to use them. Either one without the option fails, as does the option without either, and any other parameter.
 
-When the session has several transcripts, a query that uses only `:session_id` runs over them, and one that uses `:transcript_id` fails and lists their paths in the order they began. The ID of a Claude Code subagent can repeat under another parent, where `:session_id` matches both, so select a path's rows by `:transcript_id`.
+When the selector names several transcripts, a query that uses `:transcript_id` fails and lists their paths in the order they began. `:session_id` is the raw ID. Equality on it alone matches every agent and parent that uses it, even when the selector is a path or a link. Select a path's rows by `:transcript_id`.
 
 ```sh
 sessidx sql --bind-session ID "SELECT line_no, ordinal, substr(text, 1, 500) AS preview FROM events WHERE transcript_id = :transcript_id AND kind = 'message' AND role = 'user' AND synthetic = 0 ORDER BY line_no, ordinal LIMIT 20"

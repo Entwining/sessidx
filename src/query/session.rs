@@ -1,4 +1,4 @@
-use super::page::{SELECTOR, is_false};
+use super::page::is_false;
 use crate::output::{counted, directory, first_chars, one_line, span};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
@@ -6,6 +6,18 @@ use serde::Serialize;
 
 /// How much of its first message says what a session is about.
 const ABOUT_CHARS: usize = 160;
+
+/// Transcripts `s` and `n` of one session. Rule: docs/formats.md `session_selector`.
+pub(super) const SAME_SESSION: &str = "n.session_id=s.session_id AND n.agent=s.agent
+    AND n.parent_session_id IS s.parent_session_id AND (s.session_id<>'' OR n.id=s.id)";
+
+/// Use the lowest transcript key in this snapshot, even when a filter leaves
+/// that transcript out. Usually the session ID index has no earlier entry.
+pub(super) fn key() -> String {
+    format!(
+        "coalesce((SELECT min(n.id) FROM transcripts n WHERE {SAME_SESSION} AND n.id<s.id),s.id)"
+    )
+}
 
 /// A session as one transcript holds it, for a caller who is to recognize it.
 /// Rule: docs/formats.md `session_topic`.
@@ -33,6 +45,9 @@ pub struct Head {
     /// What names it in a command.
     #[serde(rename = "ref")]
     pub reference: String,
+    /// How many transcripts share this session, when it continues in another.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcripts: Option<usize>,
 }
 
 /// The user's messages of transcript `?1`, counted from the index that holds
@@ -47,32 +62,36 @@ pub(super) const ARCHIVED: &str = "(SELECT pack_id IS NOT NULL FROM files WHERE 
 
 impl Head {
     pub(super) fn read(db: &Connection, transcript: i64) -> Result<Self> {
-        let mut head = db
-            .prepare_cached(&format!(
-                "SELECT s.agent,s.session_id,s.session_kind,s.parent_session_id,s.path,s.cwd,s.started_at,s.max_ts,{USER_MESSAGES}+{ASSISTANT_MESSAGES}+{AGENT_MESSAGES},{SELECTOR},{ARCHIVED}
-                 FROM transcripts s WHERE s.id=?1"
-            ))?
-            .query_row([transcript], |r| {
-                Ok(Self {
-                    agent: r.get(0)?,
-                    session_id: r.get(1)?,
-                    session_kind: r.get(2)?,
-                    parent_session_id: r.get(3)?,
-                    path: r.get(4)?,
-                    archived: r.get(10)?,
-                    cwd: r.get::<_, Option<String>>(5)?.filter(|cwd| !cwd.is_empty()),
-                    started_at: r.get(6)?,
-                    max_ts: r.get(7)?,
-                    messages: r.get(8)?,
-                    about: None,
-                    reference: r.get(9)?,
-                })
-            })?;
-        head.about = Self::topic(db, transcript)?;
-        Ok(head)
+        Ok(db.prepare_cached(&format!(
+            "SELECT s.agent,s.session_id,s.session_kind,s.parent_session_id,s.path,s.cwd,s.started_at,s.max_ts,
+                    {USER_MESSAGES}+{ASSISTANT_MESSAGES}+{AGENT_MESSAGES},{ARCHIVED},
+                    count(*) FILTER (WHERE {SAME_SESSION}),count(*)
+             FROM transcripts s CROSS JOIN transcripts n ON n.session_id=s.session_id
+             WHERE s.id=?1 GROUP BY s.id"
+        ))?
+        .query_row([transcript], |r| {
+            let session_id: String = r.get(1)?;
+            let parts: usize = r.get(10)?;
+            let all: usize = r.get(11)?;
+            Ok(Self {
+                agent: r.get(0)?,
+                reference: r.get(if !session_id.is_empty() && parts == all { 1 } else { 4 })?,
+                session_id,
+                session_kind: r.get(2)?,
+                parent_session_id: r.get(3)?,
+                path: r.get(4)?,
+                cwd: r.get::<_, Option<String>>(5)?.filter(|cwd| !cwd.is_empty()),
+                started_at: r.get(6)?,
+                max_ts: r.get(7)?,
+                messages: r.get(8)?,
+                archived: r.get(9)?,
+                about: None,
+                transcripts: (parts > 1).then_some(parts),
+            })
+        })?)
     }
 
-    fn topic(db: &Connection, transcript: i64) -> Result<Option<String>> {
+    pub(super) fn with_topic(db: &Connection, transcript: i64) -> Result<Self> {
         let first = |condition: &str| -> Result<Option<String>> {
             Ok(db
                 .prepare_cached(&format!(
@@ -86,7 +105,10 @@ impl Head {
             Some(text) => Some(text),
             None => first("e.kind='communication'")?,
         };
-        Ok(text.map(|text| start(&text, ABOUT_CHARS)))
+        Ok(Self {
+            about: text.map(|text| start(&text, ABOUT_CHARS)),
+            ..Self::read(db, transcript)?
+        })
     }
 
     /// Whose session it is, when and where it ran, and how long it is.
@@ -97,14 +119,18 @@ impl Head {
             (kind, _) => kind.to_owned(),
         };
         let cwd = self.cwd.as_deref();
-        format!(
+        let mut line = format!(
             "{} · {} · {} · {} · {}",
             self.agent,
             one_line(&kind),
             span(self.started_at.as_deref(), self.max_ts.as_deref()),
             cwd.map_or_else(|| "no directory recorded".into(), directory),
             counted(self.messages, "message", "messages")
-        )
+        );
+        if let Some(n) = self.transcripts {
+            line += &format!(" · one of {n} transcripts");
+        }
+        line
     }
 }
 

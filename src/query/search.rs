@@ -1,7 +1,7 @@
 use super::{
     Filters, IN_FLIGHT_LOOKUP,
     page::{COLUMN_COUNT, Cut, Hit, columns, hit},
-    session::Head,
+    session::{self, Head, SAME_SESSION},
     terms::{Terms, phrase},
     with_deadline,
 };
@@ -40,7 +40,7 @@ const PIECE_BYTES: usize = 8 * EXCERPT_BYTES;
 /// How much of a user's message is shown from its end.
 const ENDING_CHARS: usize = 80;
 
-/// How many texts of a session a page shows at most.
+/// How many excerpts a session can have on a page.
 const EXCERPTS: usize = 3;
 
 /// Only these ranks can show multiple excerpts in text.
@@ -66,6 +66,8 @@ pub struct Session {
     /// No text holds all terms; each hit names the ones it was chosen for.
     pub across: bool,
     pub hits: Vec<Hit>,
+    /// Records to open in other transcripts. A record can hold just one term.
+    pub other_refs: Vec<String>,
     pub transcript_id: i64,
     pub short: bool,
 }
@@ -98,6 +100,8 @@ impl Serialize for Session {
             matched_hits: usize,
             across: bool,
             hits: Vec<Listed<'a>>,
+            #[serde(skip_serializing_if = "<[String]>::is_empty")]
+            other_refs: &'a [String],
             #[serde(skip_serializing_if = "Vec::is_empty")]
             cut: Vec<Cut>,
         }
@@ -119,6 +123,7 @@ impl Serialize for Session {
             matched_hits: self.matched_hits,
             across: self.across,
             hits: self.hits.iter().map(listed).collect(),
+            other_refs: &self.other_refs,
             cut: (self.hits.iter().enumerate())
                 .flat_map(|(j, hit)| hit.cut.iter().map(move |cut| (j, cut)))
                 .map(|(j, cut)| Cut {
@@ -137,7 +142,28 @@ impl Print for Session {
     }
 
     fn text(&self, out: &mut String) {
-        *out += &format!("{}/{} {}\n", self.rank, self.of, self.head.line());
+        *out += &format!("{}/{} {}", self.rank, self.of, self.head.line());
+        if !self.short {
+            if self.across {
+                *out += " · no message holds every term";
+                let shown: usize = self.hits.iter().map(|hit| hit.has.len()).sum();
+                if shown < self.matched_hits {
+                    *out += &format!(", {shown} of {} terms shown", self.matched_hits);
+                }
+            } else if self.matched_hits > self.hits.len() {
+                let best = if self.head.transcripts.is_some() {
+                    ""
+                } else {
+                    "the best "
+                };
+                *out += &format!(
+                    " · {best}{} of {} matches",
+                    self.hits.len(),
+                    self.matched_hits
+                );
+            }
+        }
+        out.push('\n');
         if let Some(about) = &self.head.about {
             let end = if self.short {
                 SHORT_ABOUT_BYTES
@@ -148,23 +174,10 @@ impl Print for Session {
             let mark = if shown == about { "" } else { "…" };
             *out += &format!("  about: {shown}{mark}\n");
         }
-        // The excerpt's reference already includes the session ID or path.
-        if !self.short {
-            *out += &format!("  session {}", self.head.reference);
-            if self.across {
-                *out += " · no message holds every term";
-                let shown: usize = self.hits.iter().map(|hit| hit.has.len()).sum();
-                if shown < self.matched_hits {
-                    *out += &format!(", {shown} of {} terms shown", self.matched_hits);
-                }
-            } else if self.matched_hits > self.hits.len() {
-                *out += &format!(
-                    " · the best {} of {} matches",
-                    self.hits.len(),
-                    self.matched_hits
-                );
-            }
-            out.push('\n');
+        if self.hits.is_empty()
+            || self.head.transcripts.is_some() && self.head.reference == self.head.session_id
+        {
+            *out += &format!("  session {}\n", self.head.reference);
         }
         let day = self.head.started_at.as_deref().and_then(|ts| ts.get(..10));
         for hit in &self.hits {
@@ -173,6 +186,9 @@ impl Print for Session {
             if let Some(ending) = &hit.ending {
                 *out += &format!("  ends: {ending}\n");
             }
+        }
+        for reference in &self.other_refs {
+            *out += &format!("  other transcript: {reference}\n");
         }
         out.push('\n');
     }
@@ -242,10 +258,12 @@ pub struct FilteredOut {
 
 /// A session before its page is known.
 struct Found {
-    transcript: i64,
+    key: i64,
     matched: usize,
     across: bool,
     hits: Vec<Hit>,
+    /// An alternative matched outside the transcripts already shown.
+    other_ref: Option<String>,
 }
 
 /// Ranks the sessions that hold the terms and returns the first `limit` of
@@ -272,10 +290,9 @@ pub fn search(
     if in_one < limit && terms.across() {
         // What is left after this is enough to read a page of texts.
         let stop = start + budget * 3 / 4;
-        let taken = found.iter().map(|f| f.transcript).collect();
         let left = limit - in_one;
         match with_deadline(db, stop, |db| {
-            across_texts(db, terms, filters, &taken, left)
+            across_texts(db, terms, filters, &mut found, left)
         })? {
             Some((sessions, total)) => {
                 found.extend(sessions);
@@ -344,29 +361,35 @@ fn in_one_text(
     let (clause, mut args) = filters.sql(db)?;
     args.push(Value::Text(terms.expression()));
     args.push(Value::Integer(limit as i64 + 1));
-    // Materialize FTS scores before grouping: bm25 requires the original FTS cursor.
-    // The final join starts from the ranked hits. Rule: docs/formats.md
-    // `search_hit_lookup`.
+    // Materialize scores before grouping because bm25 requires the original FTS cursor.
+    // Look up siblings once per matching transcript.
+    // Rules: docs/formats.md `search_hit_lookup` and `session_search`.
     let sql = format!(
         "WITH matches AS MATERIALIZED (
           SELECT e.transcript_id,e.id,e.ts,bm25(fts) AS score
           FROM event_rows e JOIN transcripts s ON s.id=e.transcript_id
           JOIN fts ON fts.rowid=e.id WHERE {clause} AND fts MATCH ?
             AND NOT {IN_FLIGHT_LOOKUP}
+        ), parts AS MATERIALIZED (
+          SELECT p.*,{} AS session FROM (
+            SELECT transcript_id,min(score) AS score,max(ts) AS ts,count(*) AS n
+            FROM matches GROUP BY transcript_id
+          ) p CROSS JOIN transcripts s ON s.id=p.transcript_id
         ), all_heads AS MATERIALIZED (
-          SELECT transcript_id,min(score) AS score,max(ts) AS ts,count(*) AS n
-          FROM matches GROUP BY transcript_id
+          SELECT session,min(score) AS score,max(ts) AS ts,sum(n) AS n
+          FROM parts GROUP BY session
         ), heads AS MATERIALIZED (
-          SELECT * FROM all_heads ORDER BY score,ts DESC,transcript_id LIMIT ?
+          SELECT * FROM all_heads ORDER BY score,ts DESC,session LIMIT ?
         ), ranked AS (
-          SELECT m.id,row_number() OVER (
+          SELECT m.id,m.score,m.ts,p.session,row_number() OVER (
             PARTITION BY m.transcript_id ORDER BY m.score,m.ts DESC,m.id DESC
-          ) AS n FROM matches m JOIN heads h USING(transcript_id)
+          ) AS n FROM matches m JOIN parts p USING(transcript_id) JOIN heads h USING(session)
         )
-        SELECT {},h.n,(SELECT count(*) FROM all_heads)
+        SELECT {},h.n,(SELECT count(*) FROM all_heads),h.session
         FROM ranked r CROSS JOIN event_rows e ON e.id=r.id CROSS JOIN transcripts s ON s.id=e.transcript_id
-        JOIN heads h ON h.transcript_id=e.transcript_id
-        WHERE r.n<={EXCERPTS} ORDER BY h.score,h.ts DESC,h.transcript_id,r.n",
+        JOIN heads h ON h.session=r.session
+        WHERE r.n<={EXCERPTS} ORDER BY h.score,h.ts DESC,h.session,r.n>1,r.score,r.ts DESC,r.id DESC",
+        session::key(),
         columns()
     );
     let mut stmt = db.prepare(&sql)?;
@@ -375,15 +398,19 @@ fn in_one_text(
     let mut rows = stmt.query(params_from_iter(args))?;
     while let Some(r) = rows.next()? {
         total = r.get(COLUMN_COUNT + 1)?;
-        let hit = hit(r)?;
-        let transcript = hit.position.0;
+        let key = r.get(COLUMN_COUNT + 2)?;
         match sessions.last_mut() {
-            Some(s) if s.transcript == transcript => s.hits.push(hit),
+            Some(s) if s.key == key => {
+                if s.hits.len() < EXCERPTS {
+                    s.hits.push(hit(r)?);
+                }
+            }
             _ => sessions.push(Found {
-                transcript,
+                key,
                 matched: r.get(COLUMN_COUNT)?,
                 across: false,
-                hits: vec![hit],
+                hits: vec![hit(r)?],
+                other_ref: None,
             }),
         }
     }
@@ -397,108 +424,153 @@ struct Best {
     event: i64,
 }
 
+struct Candidate<'t> {
+    order: usize,
+    key: i64,
+    score: f64,
+    ts: Option<String>,
+    /// Each term with its best event, rarest term first.
+    texts: Vec<(&'t str, i64)>,
+}
+
+impl Candidate<'_> {
+    fn read(self, stmt: &mut rusqlite::Statement<'_>) -> Result<Found> {
+        let matched = self.texts.len();
+        let mut hits: Vec<Hit> = Vec::new();
+        // One text can be the best of several terms.
+        for (term, event) in self.texts {
+            if let Some(hit) = hits.iter_mut().find(|hit| hit.event_id == event) {
+                hit.has.push(term.to_owned());
+            } else if hits.len() < EXCERPTS {
+                let mut hit = stmt.query_row([event], hit)?;
+                hit.has.push(term.to_owned());
+                hits.push(hit);
+            }
+        }
+        Ok(Found {
+            key: self.key,
+            matched,
+            across: true,
+            hits,
+            other_ref: None,
+        })
+    }
+}
+
 /// The best `limit` sessions, and one more, that hold the terms of an
 /// alternative only across their texts, and how many there are: by the sum of
-/// the best score of each term, then the newest. `taken` are those where one
-/// text holds them all. Rule: docs/formats.md `search_across`.
+/// the best score of each term, then the newest. A session in `in_one` can
+/// gain a reference but no second rank. Rule: docs/formats.md `search_across`.
 fn across_texts(
     db: &Connection,
     terms: &Terms,
     filters: &Filters,
-    taken: &HashSet<i64>,
+    in_one: &mut [Found],
     limit: usize,
 ) -> Result<(Vec<Found>, usize)> {
-    struct Candidate {
-        transcript: i64,
-        score: f64,
-        ts: Option<String>,
-        /// Each term with its best text, the rarest first.
-        texts: Vec<(String, i64)>,
-    }
     let (clause, args) = filters.sql(db)?;
-    let mut candidates: HashMap<i64, Candidate> = HashMap::new();
-    for alternative in terms.alternatives.iter().filter(|terms| terms.len() > 1) {
-        let mut held: Vec<(&str, HashMap<i64, Best>)> = Vec::new();
-        for term in rarest_first(db, alternative)? {
+    let covered = in_one
+        .iter()
+        .flat_map(|s| s.hits.iter().map(|h| h.position.0))
+        .collect();
+    let mut candidates: HashMap<i64, Candidate<'_>> = HashMap::new();
+    // One chain suffices because alternatives with a common prefix are adjacent.
+    let mut ordered = rarest_first(db, terms)?;
+    ordered.retain(|(alternative, _)| alternative.len() > 1);
+    ordered.sort_unstable();
+    let mut held: Vec<(&str, HashMap<i64, Best>)> = Vec::new();
+    for (alternative, order) in ordered {
+        let shared = held
+            .iter()
+            .zip(&alternative)
+            .take_while(|((term, _), next)| term == *next)
+            .count();
+        held.truncate(shared);
+        for term in alternative.into_iter().skip(shared) {
             let within = held.last().map(|(_, best)| best);
-            let best = best_texts(db, term, &clause, &args, within)?;
-            let none = best.is_empty();
-            held.push((term, best));
-            if none {
+            if within.is_some_and(HashMap::is_empty) {
                 break;
             }
+            let best = best_texts(db, term, &clause, &args, within, &covered)?;
+            held.push((term, best));
         }
-        let Some((_, all)) = held.last() else {
-            continue;
-        };
-        for &transcript in all.keys().filter(|transcript| !taken.contains(transcript)) {
-            let best: Vec<(&str, &Best)> = held
-                .iter()
-                .filter_map(|(term, best)| Some((*term, best.get(&transcript)?)))
-                .collect();
-            let candidate = Candidate {
-                transcript,
-                score: best.iter().map(|(_, best)| best.score).sum(),
-                ts: best.iter().filter_map(|(_, best)| best.ts.clone()).max(),
-                texts: best
-                    .iter()
-                    .map(|(term, best)| ((*term).to_owned(), best.event))
-                    .collect(),
-            };
-            match candidates.get(&transcript) {
-                Some(other) if other.score <= candidate.score => {}
-                _ => {
-                    candidates.insert(transcript, candidate);
-                }
+        let (_, all) = held.last().expect("a multi-term alternative");
+        for &key in all.keys() {
+            let mut score = 0.0;
+            let mut latest = None;
+            let mut texts = Vec::with_capacity(held.len());
+            for (term, matches) in &held {
+                let best = &matches[&key];
+                score += best.score;
+                latest = latest.max(best.ts.as_ref());
+                texts.push((*term, best.event));
+            }
+            if candidates
+                .get(&key)
+                .is_none_or(|other| (score, order) < (other.score, other.order))
+            {
+                candidates.insert(
+                    key,
+                    Candidate {
+                        order,
+                        key,
+                        score,
+                        ts: latest.cloned(),
+                        texts,
+                    },
+                );
             }
         }
     }
-    let total = candidates.len();
-    let mut ranked: Vec<Candidate> = candidates.into_values().collect();
-    ranked.sort_by(|a, b| {
-        (a.score.total_cmp(&b.score))
-            .then_with(|| b.ts.cmp(&a.ts))
-            .then_with(|| a.transcript.cmp(&b.transcript))
-    });
-    ranked.truncate(limit + 1);
     let mut stmt = db.prepare(&format!(
         "SELECT {} FROM event_rows e CROSS JOIN transcripts s ON s.id=e.transcript_id WHERE e.id=?",
         columns()
     ))?;
-    let mut found = Vec::new();
-    for candidate in ranked {
-        // One text can be the best of several terms.
-        let mut hits: Vec<Hit> = Vec::new();
-        for (term, event) in &candidate.texts {
-            if let Some(hit) = hits.iter_mut().find(|hit| hit.event_id == *event) {
-                hit.has.push(term.clone());
-            } else if hits.len() < EXCERPTS {
-                let mut hit = stmt.query_row([event], hit)?;
-                hit.has.push(term.clone());
-                hits.push(hit);
-            }
+    let mut other = Vec::new();
+    for session in in_one {
+        if let Some(candidate) = candidates.remove(&session.key) {
+            let event = candidate.texts[0].1;
+            other.push((session, stmt.query_row([event], hit)?.reference));
         }
-        found.push(Found {
-            transcript: candidate.transcript,
-            matched: candidate.texts.len(),
-            across: true,
-            hits,
-        });
+    }
+    let total = candidates.len();
+    let mut ranked: Vec<_> = candidates.into_values().collect();
+    ranked.sort_by(|a, b| {
+        (a.score.total_cmp(&b.score))
+            .then_with(|| b.ts.cmp(&a.ts))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    ranked.truncate(limit + 1);
+    let found = ranked
+        .into_iter()
+        .map(|candidate| candidate.read(&mut stmt))
+        .collect::<Result<_>>()?;
+    // A timeout discards this pass, including references to other parts.
+    for (session, reference) in other {
+        session.other_ref = Some(reference);
     }
     Ok((found, total))
 }
 
-/// The terms by how many texts hold them, so that the first bounds what is
-/// read of the others.
-fn rarest_first<'t>(db: &Connection, terms: &'t [String]) -> Result<Vec<&'t str>> {
+/// The rarest term bounds the work on the rest. Original order breaks ties
+/// when alternatives are visited out of order.
+fn rarest_first<'t>(db: &Connection, terms: &'t Terms) -> Result<Vec<(Vec<&'t str>, usize)>> {
     let mut count = db.prepare_cached("SELECT count(*) FROM fts WHERE fts MATCH ?")?;
-    let mut counted = Vec::new();
-    for term in terms {
-        let texts: i64 = count.query_row([phrase(term)], |r| r.get(0))?;
-        counted.push((texts, term.as_str()));
+    let mut counts = HashMap::<&str, usize>::new();
+    let mut ordered = Vec::new();
+    for (order, terms) in terms.alternatives.iter().enumerate() {
+        let mut sorted: Vec<_> = terms.iter().map(String::as_str).collect();
+        if sorted.len() > 1 {
+            for &term in &sorted {
+                if let std::collections::hash_map::Entry::Vacant(slot) = counts.entry(term) {
+                    slot.insert(count.query_row([phrase(term)], |r| r.get(0))?);
+                }
+            }
+            sorted.sort_by_key(|term| counts[term]);
+        }
+        ordered.push((sorted, order));
     }
-    counted.sort_by_key(|(texts, _)| *texts);
-    Ok(counted.into_iter().map(|(_, term)| term).collect())
+    Ok(ordered)
 }
 
 /// The best text of a term in each session, or in each of those `within`. A
@@ -509,12 +581,14 @@ fn best_texts(
     clause: &str,
     args: &[Value],
     within: Option<&HashMap<i64, Best>>,
+    covered: &HashSet<i64>,
 ) -> Result<HashMap<i64, Best>> {
     let (restricted, transcripts) = selected(within.map(HashMap::keys))?;
     let mut stmt = db.prepare(&format!(
-        "SELECT e.transcript_id,e.id,e.ts,bm25(fts)
+        "SELECT {},e.id,e.ts,bm25(fts),e.transcript_id
          FROM fts CROSS JOIN event_rows e ON e.id=fts.rowid CROSS JOIN transcripts s ON s.id=e.transcript_id
-         WHERE fts MATCH ? AND {restricted} AND {clause} AND NOT {IN_FLIGHT_LOOKUP}"
+         WHERE fts MATCH ? AND {restricted} AND {clause} AND NOT {IN_FLIGHT_LOOKUP}",
+        session::key()
     ))?;
     let bound = std::iter::once(Value::Text(phrase(term)))
         .chain(transcripts)
@@ -522,34 +596,39 @@ fn best_texts(
     let mut rows = stmt.query(params_from_iter(bound))?;
     let mut found: HashMap<i64, Best> = HashMap::new();
     while let Some(row) = rows.next()? {
+        if covered.contains(&row.get::<_, i64>(4)?) {
+            continue;
+        }
+        let key = row.get(0)?;
         let text = Best {
             event: row.get(1)?,
             ts: row.get(2)?,
             score: row.get(3)?,
         };
-        match found.get(&row.get(0)?) {
+        match found.get(&key) {
             Some(best) if (best.score, &text.ts) <= (text.score, &best.ts) => {}
             _ => {
-                found.insert(row.get(0)?, text);
+                found.insert(key, text);
             }
         }
     }
     Ok(found)
 }
 
-/// The condition that keeps the events `e` of these transcripts, with its
-/// argument.
+/// Keep every transcript of the sessions that held the rarer terms. The
+/// caller still applies the filters to each event.
 fn selected<'a>(
-    transcripts: Option<impl Iterator<Item = &'a i64>>,
-) -> Result<(&'static str, Option<Value>)> {
-    Ok(match transcripts {
+    sessions: Option<impl Iterator<Item = &'a i64>>,
+) -> Result<(String, Option<Value>)> {
+    Ok(match sessions {
         Some(ids) => (
-            "e.transcript_id IN (SELECT value FROM json_each(?))",
+            format!("e.transcript_id IN (SELECT n.id FROM json_each(?) j
+                CROSS JOIN transcripts s ON s.id=j.value CROSS JOIN transcripts n ON {SAME_SESSION})"),
             Some(Value::Text(serde_json::to_string(
                 &ids.collect::<Vec<_>>(),
             )?)),
         ),
-        None => ("1=1", None),
+        None => ("1=1".into(), None),
     })
 }
 
@@ -595,14 +674,20 @@ fn filtered_out(db: &Connection, terms: &Terms, filters: &Filters) -> Result<Opt
     // For each session, the filters whose removal alone lets it match, as
     // bits; every session here matches without all of them.
     let mut sessions: HashMap<i64, usize> = HashMap::new();
-    for alternative in &terms.alternatives {
+    for (alternative, _) in rarest_first(db, terms)? {
         let mut held: Option<HashMap<i64, usize>> = None;
-        for term in rarest_first(db, alternative)? {
+        for term in alternative {
+            if held.as_ref().is_some_and(HashMap::is_empty) {
+                break;
+            }
             let (restricted, transcripts) = selected(held.as_ref().map(HashMap::keys))?;
             let mut stmt = db.prepare(&format!(
-                "SELECT DISTINCT e.transcript_id,{failed}
-                 FROM fts CROSS JOIN event_rows e ON e.id=fts.rowid CROSS JOIN transcripts s ON s.id=e.transcript_id
-                 WHERE fts MATCH ? AND {restricted} AND NOT {IN_FLIGHT_LOOKUP}"
+                "SELECT {},p.failed FROM (
+                   SELECT DISTINCT e.transcript_id,{failed} AS failed
+                   FROM fts CROSS JOIN event_rows e ON e.id=fts.rowid CROSS JOIN transcripts s ON s.id=e.transcript_id
+                   WHERE fts MATCH ? AND {restricted} AND NOT {IN_FLIGHT_LOOKUP}
+                 ) p CROSS JOIN transcripts s ON s.id=p.transcript_id",
+                session::key()
             ))?;
             let bound = (args.iter().cloned())
                 .chain([Value::Text(phrase(term))])
@@ -618,8 +703,8 @@ fn filtered_out(db: &Connection, terms: &Terms, filters: &Filters) -> Result<Opt
                 };
             }
             if let Some(held) = &held {
-                lets.retain(|transcript, bits| {
-                    held.get(transcript).is_some_and(|before| {
+                lets.retain(|key, bits| {
+                    held.get(key).is_some_and(|before| {
                         *bits &= before;
                         true
                     })
@@ -627,8 +712,8 @@ fn filtered_out(db: &Connection, terms: &Terms, filters: &Filters) -> Result<Opt
             }
             held = Some(lets);
         }
-        for (transcript, bits) in held.into_iter().flatten() {
-            *sessions.entry(transcript).or_default() |= bits;
+        for (key, bits) in held.into_iter().flatten() {
+            *sessions.entry(key).or_default() |= bits;
         }
     }
     let without = |i: usize| {
@@ -695,25 +780,34 @@ pub fn newest(
         let newest = "min(coalesce(s.max_ts,''),coalesce(?,'~'))";
         args.push(filters.until().map_or(Value::Null, Value::Text));
         let mut stmt = db.prepare(&format!(
-            "SELECT s.id,s.session_kind='subagent' FROM transcripts s WHERE {} ORDER BY {newest} DESC,s.id DESC",
+            "SELECT s.id,s.session_kind='subagent',{} FROM transcripts s WHERE {} ORDER BY {newest} DESC,s.id DESC",
+            session::key(),
             conditions.join(" AND ")
         ))?;
-        let rows = stmt.query_map(params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let passed: Vec<(i64, bool)> = rows.collect::<rusqlite::Result<_>>()?;
+        let mut rows = stmt.query(params_from_iter(args))?;
         let asked = filters.session_kind.is_some() || filters.session.is_some();
-        let (listed, subagents): (Vec<_>, Vec<_>) =
-            (passed.into_iter()).partition(|(_, subagent)| asked || !subagent);
-        let matched_sessions = listed.len();
+        let (mut seen, mut subagents) = (HashSet::new(), HashSet::new());
+        let mut listed = Vec::new();
+        while let Some(row) = rows.next()? {
+            let key: i64 = row.get(2)?;
+            if !asked && row.get(1)? {
+                subagents.insert(key);
+            } else if seen.insert(key) && listed.len() < limit {
+                listed.push(row.get::<_, i64>(0)?);
+            }
+        }
+        let matched_sessions = seen.len();
         let mut sessions = Vec::new();
         let mut used = 0;
-        for (i, (transcript, _)) in listed.into_iter().take(limit).enumerate() {
+        for (i, transcript) in listed.into_iter().enumerate() {
             let session = Session {
-                head: Head::read(db, transcript)?,
+                head: Head::with_topic(db, transcript)?,
                 rank: i + 1,
                 of: matched_sessions,
                 matched_hits: 0,
                 across: false,
                 hits: Vec::new(),
+                other_refs: Vec::new(),
                 transcript_id: transcript,
                 short: false,
             };
@@ -733,7 +827,7 @@ pub fn newest(
         Ok(Listing {
             sessions,
             matched_sessions,
-            subagents_left_out: subagents.len(),
+            subagents_left_out: subagents.difference(&seen).count(),
             ended_by,
         })
     })?
@@ -778,14 +872,16 @@ fn page(
     let mut full = false;
     for (i, mut found) in found.into_iter().enumerate() {
         let rest = found.hits.split_off(1);
+        let transcript = found.hits[0].position.0;
         let mut session = Session {
-            head: Head::read(db, found.transcript)?,
+            head: Head::with_topic(db, transcript)?,
             rank: i + 1,
             of,
             matched_hits: found.matched,
             across: found.across,
             hits: found.hits,
-            transcript_id: found.transcript,
+            other_refs: Vec::new(),
+            transcript_id: transcript,
             short: i >= full_ranks,
         };
         let width = if session.short {
@@ -799,26 +895,50 @@ fn page(
             full = true;
             break;
         }
+        // The extra rank tells whether the limit or the page ended first.
+        if i == limit {
+            break;
+        }
         used += size;
         sessions.push(session);
-        further.push(rest);
+        further.push((size, rest, found.other_ref));
     }
-    // The one past the limit tells whether that or the page ended first, and
-    // takes no room.
-    for session in sessions.drain(limit.min(sessions.len())..) {
-        used -= room.len(&session);
-    }
-    for (session, mut rest) in sessions.iter_mut().zip(further).take(full_ranks) {
-        read(&mut rest, short_width)?;
-        for hit in rest {
-            let before = room.len(session);
-            session.hits.push(hit);
-            used += room.len(session);
-            used -= before;
-            if used > room.bytes {
-                session.hits.pop();
-                return Ok((sessions, full));
+    let mut more_text = true;
+    for (session, (size, mut rest, other)) in sessions.iter_mut().zip(further) {
+        let base = used - size;
+        let mut refs = Vec::new();
+        if session.short {
+            if session.head.transcripts.is_none() {
+                continue;
             }
+            let mut seen = vec![session.transcript_id];
+            for hit in rest {
+                if !seen.contains(&hit.position.0) {
+                    seen.push(hit.position.0);
+                    refs.push(hit.reference);
+                }
+            }
+        } else if more_text && !rest.is_empty() {
+            read(&mut rest, short_width)?;
+            for hit in rest {
+                session.hits.push(hit);
+                let size = base + room.len(session);
+                if size > room.bytes {
+                    session.hits.pop();
+                    more_text = false;
+                    break;
+                }
+                used = size;
+            }
+        }
+        for reference in refs.into_iter().chain(other) {
+            session.other_refs.push(reference);
+            let size = base + room.len(session);
+            if size > room.bytes {
+                session.other_refs.pop();
+                break;
+            }
+            used = size;
         }
     }
     Ok((sessions, full))
@@ -1098,4 +1218,102 @@ fn dense_hits_keep_each_highlight_small() {
     let ranges = pieces(&text);
     assert!(ranges.iter().all(|r| r.len() <= 4096 + EXCERPT_BYTES));
     assert_eq!(ranges.last().unwrap().end, text.len());
+}
+
+// Rules: search_filtered_out
+#[test]
+fn repeated_filter_masks_share_one_session_lookup_per_transcript() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("../schema.sql")).unwrap();
+    db.execute_batch(include_str!("../../tests/fixtures/session-paths.sql"))
+        .unwrap();
+    db.execute_batch(
+        "UPDATE event_rows SET role='user' WHERE transcript_id=2;
+         WITH RECURSIVE n(i) AS (VALUES(10) UNION ALL SELECT i+1 FROM n WHERE i<509)
+         INSERT INTO event_rows(transcript_id,line_no,ordinal,ts,role,kind,canonical)
+         SELECT 2,i,0,'2026-10-03','assistant','message',1 FROM n;
+         INSERT INTO fts(rowid,text) SELECT id,'common' FROM event_rows;",
+    )
+    .unwrap();
+    let filters = Filters {
+        role: Some(super::Role::User),
+        since: Some("2026-10-02T00:00Z".parse().unwrap()),
+        ..Filters::default()
+    };
+    let terms = Terms::parse("common").unwrap();
+    // Enough steps to check every text, too few to look up its session each time.
+    db.progress_handler(25_000, Some(|| true)).unwrap();
+    let hidden = filtered_out(&db, &terms, &filters).unwrap().unwrap();
+    assert_eq!(hidden.sessions, 2);
+    assert_eq!(
+        hidden.without,
+        BTreeMap::from([("--role", 1), ("--since", 1)])
+    );
+}
+
+// Rules: search_hit_lookup, search_across
+#[test]
+fn a_rare_term_bounds_the_work_of_finding_the_other_transcripts() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("../schema.sql")).unwrap();
+    db.execute_batch(include_str!("../../tests/fixtures/session-paths.sql"))
+        .unwrap();
+    db.execute_batch(
+        "INSERT INTO fts(rowid,text) VALUES (1,'rare'),(2,'mixed common'),(3,'common'),(4,'mixed');
+         WITH RECURSIVE n(i) AS (VALUES(10) UNION ALL SELECT i+1 FROM n WHERE i<50000)
+         INSERT INTO transcripts(id,file_id,path,agent,session_id,session_kind)
+         SELECT i,3,'/other/'||i,(SELECT agent FROM transcripts WHERE id=3),'other-'||i,'main' FROM n;
+         INSERT INTO event_rows(id,transcript_id,line_no,ordinal,role,kind,canonical)
+         SELECT id,id,1,0,'user','message',1 FROM transcripts WHERE id BETWEEN 10 AND 1010;
+         INSERT INTO fts(rowid,text) SELECT id,'common' FROM event_rows WHERE id>=10;",
+    )
+    .unwrap();
+    let all = Filters::default();
+    let rare = Terms::parse("rare").unwrap();
+    let both = Terms::parse("common rare").unwrap();
+    let mixed = Terms::parse("common mixed").unwrap();
+    let hidden = Filters {
+        role: Some(super::Role::Assistant),
+        ..all.clone()
+    };
+    for analyze in [false, true] {
+        if analyze {
+            db.execute_batch("ANALYZE").unwrap();
+        }
+        let (restricted, _) = selected(Some([1_i64].iter())).unwrap();
+        let plan = crate::join_views::query_plan(
+            &db,
+            &format!(
+                "SELECT {} FROM event_rows e
+                 CROSS JOIN transcripts s ON s.id=e.transcript_id WHERE {restricted}",
+                session::key()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.iter()
+                .filter(|step| step
+                    .detail
+                    .contains("SEARCH n USING INDEX transcripts_session"))
+                .count(),
+            2,
+            "{plan:?}"
+        );
+        // Enough VM steps to walk the common postings, too few to score
+        // them all or to scan the unrelated transcripts.
+        db.progress_handler(30_000, Some(|| true)).unwrap();
+        assert_eq!(in_one_text(&db, &rare, &all, 1).unwrap().1, 1);
+        assert_eq!(across_texts(&db, &both, &all, &mut [], 1).unwrap().1, 1);
+        let (mut ranked, _) = in_one_text(&db, &mixed, &all, 2).unwrap();
+        assert_eq!(
+            across_texts(&db, &mixed, &all, &mut ranked, 1).unwrap().1,
+            0
+        );
+        assert!(ranked[0].other_ref.is_some());
+        assert_eq!(
+            filtered_out(&db, &both, &hidden).unwrap().unwrap().sessions,
+            1
+        );
+        db.progress_handler(0, None::<fn() -> bool>).unwrap();
+    }
 }

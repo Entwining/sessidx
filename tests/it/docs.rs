@@ -100,6 +100,42 @@ fn skill_examples_run() {
     assert!(ran > 10, "examples not found");
 }
 
+// Rules: session_search, sql_fts_query
+#[test]
+fn the_sql_example_counts_one_conversation_per_parent_even_when_a_session_continues() {
+    let logs = ["first", "first", "second"].map(|parent| {
+        let message = serde_json::json!({"type":"user","agentId":"worker","sessionId":parent,
+            "message":{"role":"user","content":"connection refused"}});
+        format!("{message}\n")
+    });
+    let (home, store, roots) = crate::common::indexed_files(
+        &sessidx::adapters::CLAUDE,
+        &[("one", &logs[0]), ("two", &logs[1]), ("three", &logs[2])],
+    );
+    let example = SQL.lines().find(|line| line.contains("fts MATCH")).unwrap();
+    let command = format!(r#"{example} --db "$HOME/index.db" --root claude="$HOME/logs""#);
+    let guard = serial();
+    let check = |sessions| {
+        let sql = stream(&run(&guard, home.path(), &command), 0);
+        assert_eq!(
+            sql[0],
+            serde_json::json!({"agent":"claude","sessions":sessions})
+        );
+        let search = sessidx(&guard, &store.path, &roots, &["search", "connection"])
+            .output()
+            .unwrap();
+        let rows = stream(&search, 0);
+        assert_eq!(rows.last().unwrap()["matched_sessions"], sql[0]["sessions"]);
+    };
+    check(2);
+    store
+        .db
+        .execute("UPDATE transcripts SET session_id=''", [])
+        .unwrap();
+    check(3);
+    assert!(sessidx::query::session_transcripts(&store.db, "").is_err());
+}
+
 /// An agent that reads the table writes its first query without looking the
 /// columns up.
 #[test]

@@ -167,7 +167,7 @@ fn limit() -> RangedU64ValueParser<usize> {
 enum Command {
     /// Find sessions by words, best match first, or list the newest
     Search {
-        /// Words and "quoted phrases" that a session holds, in one message or across several; OR separates alternatives, so A B OR C is (A and B) or C, and A (B OR C) is A with either; without any, the newest sessions
+        /// Words and "quoted phrases" in one session, even in different transcripts. Each phrase stays in one message. OR separates alternatives, so A B OR C is (A and B) or C, and A (B OR C) is A with either. Without terms, list the newest sessions
         #[arg(value_name = "TERMS")]
         query: Option<String>,
         #[command(flatten)]
@@ -651,7 +651,7 @@ fn nothing(command: &Invocation, terms: &Terms, why: Option<&query::Nothing>) ->
     for id in why.iter().flat_map(|why| &why.session_ids) {
         let show = command.clone().operands(vec![id.clone()]);
         lines.push(format!(
-            "{} is a session: {}",
+            "{} is a session ID: {}",
             shown(id),
             show.verb("show", &[])
         ));

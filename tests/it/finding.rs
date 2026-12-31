@@ -7,8 +7,8 @@ use crate::common::{
 use serde_json::{Value, json};
 use sessidx::{
     adapters::{CLAUDE, CODEX},
-    discovery::Root,
-    output::Room,
+    discovery::{Root, RootKind},
+    output::{Format, Room},
     query::{self, EndedBy, Filters, Role, Session, Terms},
 };
 use std::{fs, time::Duration};
@@ -24,6 +24,457 @@ fn ids(sessions: &[Session]) -> Vec<&str> {
     (sessions.iter())
         .map(|s| s.head.session_id.as_str())
         .collect()
+}
+
+fn rollout(id: &str, hour: u8, role: &str, messages: &[&str]) -> String {
+    let ts = format!("2026-10-01T{hour:02}:00:00Z");
+    let meta = json!({"type":"session_meta","timestamp":ts,
+        "payload":{"id":id,"source":"cli","cwd":format!("/part/{hour}")}});
+    let mut log = format!("{meta}\n");
+    for (i, text) in messages.iter().enumerate() {
+        let event = json!({"type":"response_item","timestamp":ts,
+            "payload":{"type":"message","id":format!("{hour}-{i}"),"role":role,
+                "content":[{"type":"input_text","text":text}]}});
+        log += &format!("{event}\n");
+    }
+    log
+}
+
+// Rules: session_search, session_listing, reference, session_topic, search_short_ranks
+#[test]
+fn a_split_session_keeps_one_rank_and_the_best_hit_of_each_part() {
+    let guard = serial();
+    let first = rollout("thread", 1, "user", &["quince", "quince", "quince"]);
+    let later = rollout("thread", 3, "user", &["quince revised"]);
+    let other = rollout("other", 2, "user", &["quince with more words"]);
+    let (_dir, store, roots) = indexed_files(
+        &CODEX,
+        &[("first", &first), ("later", &later), ("other", &other)],
+    );
+    let run = |args: &[&str]| {
+        stream(
+            &sessidx(&guard, &store.path, &roots, args).output().unwrap(),
+            0,
+        )
+    };
+    let path = |name| roots[0].path.join(name).display().to_string();
+    let (first, later) = (path("first.jsonl"), path("later.jsonl"));
+    let rows = run(&["search", "quince", "--limit", "2"]);
+    let (best, end) = (&rows[0], &rows[2]);
+    assert_eq!(end["matched_sessions"], 2);
+    assert_eq!(end["complete"], true);
+    assert_eq!(rows[1]["session_id"], "other");
+    assert_eq!(best["ref"], "thread");
+    assert_eq!(best["transcripts"], 2);
+    assert_eq!(best["path"], first);
+    assert_eq!(best["messages"], 3);
+    assert_eq!(best["matched_hits"], 4);
+    assert_eq!(best["hits"].as_array().unwrap().len(), 3);
+    for (i, expected) in [
+        format!("{first}:4"),
+        format!("{later}:2"),
+        format!("{first}:3"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let hit = &best["hits"][i];
+        assert_eq!(&hit["ref"], expected);
+        assert_eq!(run(&["show", expected])[1]["text"], hit["text"]);
+    }
+    let limited = run(&["search", "quince", "--limit", "1"]);
+    assert_eq!(limited[1]["matched_sessions"], 2);
+    assert_eq!(limited[1]["ended_by"], "limit");
+    let list = run(&["search"]);
+    assert_eq!(list[2]["matched_sessions"], 2);
+    assert_eq!(list[0]["ref"], "thread");
+    assert_eq!(list[0]["path"], later);
+    assert_eq!(list[0]["messages"], 1);
+    assert_eq!(list[0]["cwd"], "/part/3");
+    assert_eq!(list[0]["about"], "quince revised");
+    let selected = run(&["search", "--cwd", "/part/1"]);
+    assert_eq!(selected[0]["path"], first);
+    assert_eq!(selected[0]["about"], "quince");
+    let part = run(&["search", "quince", "--session", &later]);
+    assert_eq!(part[0]["matched_hits"], 1);
+    assert_eq!(part[0]["path"], later);
+    assert_eq!(run(&["show", &later])[0]["ref"], later);
+    let (page, _) = text(&guard, &store.path, &roots, &["search", "quince"]);
+    assert!(
+        page.contains("one of 2 transcripts") && page.contains("  session thread"),
+        "{page}"
+    );
+    assert!(page.contains(&format!("{later}:2")), "{page}");
+    assert!(page.contains(" · 3 of 4 matches"), "{page}");
+
+    for hour in 4..8 {
+        let id = format!("newer-{hour}");
+        let log = rollout(&id, hour, "user", &["quince"]);
+        fs::write(roots[0].path.join(format!("{id}.jsonl")), log).unwrap();
+    }
+    let (page, _) = text(
+        &guard,
+        &store.path,
+        &roots,
+        &["search", "quince", "--limit", "5"],
+    );
+    let last = page.split_once("\n5/6 ").unwrap().1;
+    assert!(last.contains("  session thread\n"), "{last}");
+    assert!(
+        last.contains(&format!("  other transcript: {later}:2\n")),
+        "{last}"
+    );
+    assert_eq!(last.matches(&first).count(), 1, "{last}");
+    assert!(!last.contains("revised"), "{last}");
+}
+
+// Rules: session_selector, next_command, reference
+#[test]
+fn a_path_and_a_continuation_name_the_session_without_restarting_it() {
+    let long = "quince ".repeat(80);
+    let first = rollout("thread", 1, "user", &[long.as_str(); 50]);
+    let later = rollout("thread", 2, "user", &["revised"]);
+    let (_dir, store, roots) = indexed_files(&CODEX, &[("first", &first), ("later", &later)]);
+    let path = |name| roots[0].path.join(name).display().to_string();
+    let (first, later) = (path("first.jsonl"), path("later.jsonl"));
+    let guard = serial();
+    let (start, _) = text(&guard, &store.path, &roots, &["show", "thread"]);
+    let command = more(framed(&start).0).unwrap();
+    assert!(command.contains("--from "), "{command}");
+    let (rest, code) = follow(&guard, &store.path, command);
+    assert_eq!(code, Some(0));
+    assert!(framed(&rest).0.ends_with(" · complete"));
+    let (part, _) = text(&guard, &store.path, &roots, &["show", &later]);
+    for (page, count) in [(&rest, 2), (&start, 1), (&part, 1)] {
+        assert!(!page.contains("show thread"));
+        assert_eq!(page.matches("\nsession thread · ").count(), count);
+        assert_eq!(page.matches("one of 2 transcripts").count(), count);
+    }
+    assert!(!part.contains(&first));
+    assert!(part.contains(&format!("show {later}:N")));
+    for path in [first, later] {
+        assert!(rest.contains(&format!("show {path}:N")));
+    }
+}
+
+// Rules: session_search, search_across, reference
+#[test]
+fn an_across_match_in_another_part_adds_a_reference_without_a_hit_or_rank() {
+    let first = rollout("branch", 1, "user", &["lime leaf"; 3]);
+    let later = rollout("branch", 2, "user", &["lime revised", "leaf"]);
+    let partial = rollout("branch", 3, "user", &["leaf"]);
+    let hidden = rollout("branch", 4, "assistant", &["lime", "leaf"]);
+    let (_dir, store, roots) = indexed_files(
+        &CODEX,
+        &[
+            ("first", &first),
+            ("later", &later),
+            ("partial", &partial),
+            ("hidden", &hidden),
+        ],
+    );
+    let guard = serial();
+    let args = ["search", "lime leaf", "--role", "user"];
+    let run = |args: &[&str]| {
+        stream(
+            &sessidx(&guard, &store.path, &roots, args).output().unwrap(),
+            0,
+        )
+    };
+    let rows = run(&args);
+    let (session, end) = (&rows[0], &rows[1]);
+    assert_eq!(end["matched_sessions"], 1);
+    assert_eq!(end["matched_across"], 0);
+    assert_eq!(end["complete"], true);
+    assert_eq!(session["across"], false);
+    assert_eq!(session["matched_hits"], 3);
+    let hits = session["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 3);
+    assert!(
+        hits.iter()
+            .all(|h| h["text"] == "lime leaf" && h.get("has").is_none())
+    );
+    let reference = format!("{}:2", roots[0].path.join("later.jsonl").display());
+    assert_eq!(session["other_refs"], json!([reference]));
+    assert_eq!(run(&["show", &reference])[1]["text"], "lime revised");
+    let (page, _) = text(&guard, &store.path, &roots, &args);
+    assert!(
+        page.contains(&format!("  other transcript: {reference}\n")),
+        "{page}"
+    );
+    assert!(!page.contains("revised"), "{page}");
+    let limited = run(&[&args[..], &["--limit", "1"]].concat());
+    assert!(limited[0].get("other_refs").is_none());
+    assert_eq!(limited[0]["hits"], session["hits"]);
+    assert!(limited[1]["matched_across"].is_null());
+    assert_eq!(limited[1]["ended_by"], "limit");
+    assert_eq!(limited[1]["complete"], false);
+}
+
+// Rules: search_across
+#[test]
+fn shared_terms_save_work_without_changing_which_tied_alternative_is_shown() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let words = ["zulu", "alpha", "stem", "leaf"];
+    let (_dir, mut store, roots) = indexed_files(
+        &CODEX,
+        &[
+            ("first", &rollout("thread", 1, "user", &["direct"])),
+            ("later", &rollout("thread", 2, "user", &words)),
+            ("other", &rollout("other", 3, "user", &words)),
+        ],
+    );
+    let scans = Arc::new(AtomicUsize::new(0));
+    let counter = scans.clone();
+    store
+        .db
+        .trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move |event: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(_, sql) = event
+                    && sql.contains("fts MATCH")
+                {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        )
+        .unwrap();
+    let page = search(
+        &mut store.db,
+        "direct OR zulu stem OR alpha stem OR zulu leaf OR alpha leaf OR missing (stem OR leaf)",
+        &Filters::default(),
+        3,
+    )
+    .unwrap();
+    assert_eq!(ids(&page.sessions), ["thread", "other"]);
+    let later = format!("{}:2", roots[0].path.join("later.jsonl").display());
+    assert_eq!(page.sessions[0].other_refs, [later]);
+    let hits = &page.sessions[1].hits;
+    assert_eq!(hits[0].has, ["zulu"]);
+    assert_eq!(hits[1].has, ["stem"]);
+    // One whole expression, five frequencies, three first terms and four nonempty continuations.
+    let scans = scans.load(Ordering::Relaxed);
+    assert!((1..=13).contains(&scans), "{scans} searches");
+}
+
+// Rules: search_short_ranks, search_page_room, search_across, search_body_work
+#[test]
+fn short_ranks_keep_other_transcripts_only_in_the_room_after_all_heads() {
+    let first = rollout("branch", 1, "user", &["lime leaf again"]);
+    let later = rollout("branch", 2, "user", &["lime leaf revised again"]);
+    let last = rollout("branch", 3, "user", &["lime leaf now revised again"]);
+    let extra = rollout("branch", 10, "user", &["lime leaf now revised once again"]);
+    let left = rollout("twig", 4, "user", &["lime"]);
+    let right = rollout("twig", 5, "user", &["leaf"]);
+    let long = format!("lime leaf {}", "more ".repeat(60));
+    let (_dir, mut store, _) = indexed_files(
+        &CODEX,
+        &[
+            ("first", &first),
+            ("later", &later),
+            ("last", &last),
+            ("extra", &extra),
+            ("left", &left),
+            ("right", &right),
+            ("a", &rollout("a", 6, "user", &["lime leaf", &long])),
+            ("b", &rollout("b", 7, "user", &["lime leaf"])),
+            ("c", &rollout("c", 8, "user", &["lime leaf"])),
+            ("d", &rollout("d", 9, "user", &["lime leaf"])),
+        ],
+    );
+    // A read of a second body in either short result would find no row.
+    store
+        .db
+        .execute_batch(
+            "CREATE TEMP VIEW events_text_base AS
+             SELECT * FROM main.events_text_base WHERE event_id NOT IN
+                (SELECT e.id FROM event_rows e JOIN transcripts s ON s.id=e.transcript_id
+                 WHERE s.cwd IN ('/part/2','/part/3','/part/5','/part/10'))",
+        )
+        .unwrap();
+    let mut find = |bytes| {
+        query::search(
+            &mut store.db,
+            &Terms::parse("lime leaf").unwrap(),
+            &Filters::default(),
+            6,
+            Room {
+                format: Format::Text,
+                bytes,
+            },
+            Duration::from_secs(2),
+        )
+        .unwrap()
+    };
+    let mut page = find(ROOM.bytes);
+    let (one, across) = (&page.sessions[4], &page.sessions[5]);
+    assert_eq!(one.matched_hits, 4);
+    assert_eq!(one.hits.len(), 1);
+    assert_eq!(one.other_refs.len(), 3);
+    assert!(one.other_refs[0].ends_with("later.jsonl:2"));
+    assert!(one.other_refs[1].ends_with("last.jsonl:2"));
+    assert!(one.other_refs[2].ends_with("extra.jsonl:2"));
+    assert!(across.across);
+    assert_eq!(across.hits.len(), 1);
+    assert_eq!(across.other_refs.len(), 1);
+    assert!(across.other_refs[0].ends_with("right.jsonl:2"));
+    let first_ref = format!("  other transcript: {}\n", one.other_refs[0]);
+    for session in &mut page.sessions {
+        session.hits.truncate(1);
+        session.other_refs.clear();
+    }
+    let bytes = page
+        .sessions
+        .iter()
+        .map(|s| Format::Text.render(s).len())
+        .sum::<usize>();
+    let exact = find(bytes);
+    assert_eq!(exact.sessions.len(), 6);
+    assert_eq!(exact.ranked.ended_by, None);
+    assert!(exact.sessions.iter().all(|s| s.other_refs.is_empty()));
+    let spare = find(bytes + first_ref.len());
+    assert_eq!(spare.sessions[4].other_refs.len(), 1);
+    assert!(Format::Text.render(&spare.sessions[4]).contains(&first_ref));
+    assert_eq!(find(bytes - 1).ranked.ended_by, Some(EndedBy::PageSize));
+}
+
+// Rules: search_across, search_filtered_out
+#[test]
+fn terms_can_cross_transcripts_only_after_each_text_passes_the_filters() {
+    let first = rollout("thread", 1, "user", &["orchard"]);
+    let later = rollout("thread", 2, "assistant", &["plum"]);
+    let both = rollout("single", 3, "user", &["orchard plum"]);
+    let extra = rollout("single", 4, "user", &["orchard", "plum", "orchard plum"]);
+    let (_dir, mut store, roots) = indexed_files(
+        &CODEX,
+        &[
+            ("first", &first),
+            ("later", &later),
+            ("both", &both),
+            ("extra", &extra),
+        ],
+    );
+    let all = Filters::default();
+    let mut find = |terms, filters: &Filters| search(&mut store.db, terms, filters, 2).unwrap();
+    let page = find("orchard plum", &all);
+    assert_eq!(ids(&page.sessions), ["single", "thread"]);
+    assert_eq!(page.sessions[0].matched_hits, 2);
+    assert_eq!(page.ranked.matched_across, Some(1));
+    assert_eq!(page.ranked.ended_by, None);
+    let second = &page.sessions[1];
+    assert_eq!(second.head.path, second.hits[0].path);
+    assert_eq!(second.matched_hits, 2);
+    assert_eq!(second.hits[0].has, ["orchard"]);
+    assert_eq!(second.hits[1].has, ["plum"]);
+    assert_ne!(second.hits[0].path, second.hits[1].path);
+    assert_eq!(ids(&find("\"orchard plum\"", &all).sessions), ["single"]);
+    assert!(find("orchard apple OR pear plum", &all).sessions.is_empty());
+    let link = "codex://threads/thread";
+    let selected = Filters {
+        session: Some(link.into()),
+        ..all.clone()
+    };
+    assert_eq!(ids(&find("orchard plum", &selected).sessions), ["thread"]);
+    let guard = serial();
+    let first = format!("{}:2", roots[0].path.join("first.jsonl").display());
+    for (filters, restored) in [
+        (&["--session", &first][..], 2),
+        (&["--cwd", "/part/2"], 2),
+        (&["--role", "user", "--session", link], 1),
+        (&["--until", "2026-10-01T02:00", "--session", link], 1),
+    ] {
+        let args = [&["search", "orchard plum"], filters].concat();
+        let output = sessidx(&guard, &store.path, &roots, &args)
+            .output()
+            .unwrap();
+        let rows = stream(&output, 1);
+        let hidden = &rows.last().unwrap()["filtered_out"];
+        assert_eq!(hidden["sessions"], 2);
+        assert_eq!(hidden["without"][filters[0]], restored, "{filters:?}");
+    }
+}
+
+// Rules: session_selector, session_listing, search_filtered_out, sql_bind_session
+#[test]
+fn a_reused_id_never_combines_agents_or_parents() {
+    let child = |parent, word| {
+        let record = json!({"type":"user","agentId":"sprout","sessionId":parent,
+            "message":{"role":"user","content":format!("peach {word}")}});
+        format!("{record}\n")
+    };
+    let (dir, mut store, mut roots) = indexed_files(
+        &CLAUDE,
+        &[
+            ("first", &child("one", "apricot")),
+            ("later", &child("one", "pear")),
+            ("other", &child("two", "plum")),
+            ("sprout", &said("sprout", 1, "user", "peach kiwi")),
+        ],
+    );
+    let path = dir.path().join("codex.jsonl");
+    fs::write(&path, rollout("sprout", 2, "user", &["peach fig"])).unwrap();
+    roots.push(Root {
+        source: RootKind::Agent(&CODEX),
+        path,
+    });
+    store.refresh(&roots, false, None).unwrap();
+    let all = Filters::default();
+    let list = query::newest(&mut store.db, &all, 10, ROOM, Duration::from_secs(2)).unwrap();
+    assert_eq!((list.matched_sessions, list.subagents_left_out), (2, 2));
+    let page = search(&mut store.db, "peach", &all, 10).unwrap();
+    assert_eq!(page.ranked.matched_sessions, 4);
+    for session in &page.sessions {
+        let head = &session.head;
+        assert_eq!(head.reference, head.path);
+        if head.parent_session_id.as_deref() == Some("one") {
+            assert_eq!(head.transcripts, Some(2));
+            let (shown, _) = text(&serial(), &store.path, &roots, &["show", &head.path]);
+            assert!(!shown.contains("show sprout") && !shown.contains("session sprout"));
+        } else {
+            assert!(head.transcripts.is_none());
+        }
+    }
+    for words in ["apricot plum", "kiwi fig", "pear kiwi"] {
+        let page = search(&mut store.db, words, &all, 10).unwrap();
+        assert!(page.nothing.unwrap().session_ids.is_empty(), "{words}");
+    }
+    let guard = serial();
+    let hidden = Filters {
+        role: Some(Role::Assistant),
+        ..all
+    };
+    let page = search(&mut store.db, "peach", &hidden, 10).unwrap();
+    assert_eq!(page.nothing.unwrap().filtered_out.unwrap().sessions, 4);
+    let link = "codex://threads/sprout";
+    let db = &store.db;
+    let error = query::session_transcripts(db, "codex://threads/spr").unwrap_err();
+    assert!(error.to_string().contains(link), "{error}");
+    let selected = query::session_transcripts(db, link).unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(
+        crate::common::texts(&crate::common::show(db, link).unwrap()),
+        ["peach fig"]
+    );
+    assert!(query::session_transcripts(db, "sprout").is_err());
+    assert!(query::session_binding(db, "sprout").is_err());
+    assert_eq!(
+        query::session_binding(db, link).unwrap().1.unwrap(),
+        selected[0]
+    );
+    let path = dir.path().join("continued.jsonl");
+    fs::write(&path, rollout("sprout", 3, "user", &["continued"])).unwrap();
+    roots.push(Root {
+        source: RootKind::Agent(&CODEX),
+        path,
+    });
+    let (shown, _) = text(&guard, &store.path, &roots, &["show", link]);
+    assert_eq!(shown.matches("one of 2 transcripts").count(), 2, "{shown}");
+    assert!(!shown.contains("session sprout"), "{shown}");
 }
 
 // Rules: search_across
@@ -122,7 +573,11 @@ fn a_session_that_holds_the_terms_across_messages_follows_those_that_hold_them_i
     let (rest, _) = follow(&guard, &store.path, more(status).unwrap());
     let (status, lines) = framed(&rest);
     assert_eq!(status, "sessidx search: 3 sessions · complete");
-    assert!(lines.contains(&"  session newer · no message holds every term"));
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.ends_with(" · no message holds every term"))
+    );
     assert!(
         lines.contains(&"  newer:4 · assistant · 08:04Z · has: pool")
             || lines.contains(&"  newer:2 · assistant · 08:04Z · has: pool"),
@@ -413,7 +868,7 @@ fn a_search_that_finds_nothing_names_the_commands_that_find_more() {
     let (page, _) = text(&guard, &store.path, &roots, &["search", "b"]);
     let (_, lines) = framed(&page);
     let command = (lines.iter())
-        .find_map(|line| line.strip_prefix("b is a session: "))
+        .find_map(|line| line.strip_prefix("b is a session ID: "))
         .unwrap();
     let (session, _) = follow(&guard, &store.path, command);
     assert!(
@@ -798,8 +1253,7 @@ fn a_page_of_text_shows_the_sessions_below_the_fourth_in_short() {
     for (rank, session) in (1usize..).zip(shown) {
         assert!(session[0].starts_with(&format!("{rank}/12 ")), "{page}");
         let about = session[1].strip_prefix("  about: 无关").unwrap();
-        let named = session[2].starts_with("  session ");
-        assert_eq!(named, rank <= 4, "{page}");
+        assert!(!session[2].starts_with("  session "), "{page}");
         let bytes = |line: &&str| line.contains("kumquat").then(|| line.trim().len());
         let texts: Vec<_> = session.iter().filter_map(bytes).collect();
         let references: Vec<_> = session

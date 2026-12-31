@@ -61,11 +61,11 @@ pub struct Filters {
     /// Only events before this time, written as for --since
     #[arg(long, value_name = "TIME", value_parser = date)]
     pub until: Option<Timestamp>,
-    /// Only sessions that started in DIR or below it
+    /// Only transcripts that started in DIR or below it
     #[arg(long, value_name = "DIR", value_parser = directory)]
     pub cwd: Option<String>,
-    /// Only this session, by its whole ID, transcript path, codex://threads/ID link, or a reference
-    /// to one of its records
+    /// A whole ID or codex://threads/ID link selects a session. A path selects
+    /// one transcript. A record reference selects the same as its ID or path
     #[arg(long, value_name = "ID|PATH")]
     pub session: Option<String>,
 }
@@ -223,7 +223,7 @@ struct Named {
     id: i64,
     session_id: String,
     path: String,
-    parent: Option<String>,
+    key: i64,
 }
 
 /// What a target names and, behind a colon, the line or the two lines of a
@@ -246,37 +246,60 @@ pub(crate) fn split_reference(target: &str) -> (&str, Option<(i64, i64)>) {
     }
 }
 
-/// The transcripts a session selector names, in the order they began. A
-/// reference to a record names the session that holds it.
+/// The transcripts a session selector names, in the order they began.
 fn named(db: &Connection, selector: &str) -> Result<Vec<Named>> {
     let (selector, _) = split_reference(selector);
-    let id = adapters::ADAPTERS
+    let (id, agent, link) = adapters::ADAPTERS
         .iter()
-        .flat_map(|a| a.links)
-        .find_map(|link| selector.strip_prefix(link))
-        .unwrap_or(selector);
-    let named: Vec<Named> = db
-        .prepare_cached(
-            "SELECT id,session_id,path,parent_session_id FROM transcripts WHERE session_id=? OR path=? ORDER BY started_at,path",
-        )?
-        .query_map([id, selector], |r| {
+        .find_map(|a| {
+            a.links.iter().find_map(|&link| {
+                selector
+                    .strip_prefix(link)
+                    .map(|id| (id, Some(a.name), link))
+            })
+        })
+        .unwrap_or((selector, None, ""));
+    let named = matching(db, id, agent)?;
+    if !named.is_empty() {
+        return Ok(named);
+    }
+    let Some(whole) = only_begun(db, id)? else {
+        return Err(unmatched(selector));
+    };
+    let parts = matching(db, &whole, agent)?;
+    if parts.is_empty() {
+        return Err(unmatched(selector));
+    }
+    let mut message = format!(
+        "session selector {selector} names no indexed transcript, because a selector is a whole session ID; the only indexed one that begins with it is {link}{whole}"
+    );
+    if !one_session(&parts) {
+        message += &format!(", but {}", ambiguous(&whole, &parts));
+    }
+    anyhow::bail!(message)
+}
+
+fn matching(db: &Connection, id: &str, agent: Option<&str>) -> Result<Vec<Named>> {
+    let selector = if id.starts_with('/') && agent.is_none() {
+        "s.path=?1"
+    } else {
+        "s.session_id=?1 AND ?1<>''"
+    };
+    Ok(db
+        .prepare_cached(&format!(
+            "SELECT s.id,s.session_id,s.path,{} FROM transcripts s
+             WHERE {selector} AND (?2 IS NULL OR s.agent=?2) ORDER BY s.started_at,s.path",
+            session::key()
+        ))?
+        .query_map([Some(id), agent], |r| {
             Ok(Named {
                 id: r.get(0)?,
                 session_id: r.get(1)?,
                 path: r.get(2)?,
-                parent: r.get(3)?,
+                key: r.get(3)?,
             })
         })?
-        .collect::<rusqlite::Result<_>>()?;
-    if named.is_empty() {
-        if let Some(whole) = only_begun(db, id)? {
-            anyhow::bail!(
-                "session selector {selector} names no indexed transcript, because a selector is a whole session ID; the only indexed one that begins with it is {whole}"
-            );
-        }
-        return Err(unmatched(selector));
-    }
-    Ok(named)
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// The session ID that begins with `start`, if only one does. Rule:
@@ -311,29 +334,27 @@ fn named_one(db: &Connection, selector: &str) -> Result<i64> {
 fn ambiguous(selector: &str, named: &[Named]) -> anyhow::Error {
     let paths: Vec<&str> = named.iter().map(|t| t.path.as_str()).collect();
     let (count, paths) = (paths.len(), paths.join(", "));
-    if of_one_parent(named) {
+    if one_session(named) {
         anyhow::anyhow!(
             "session ID {selector} names {count} transcripts, parts of one session; read them one after the other by path, in the order they began: {paths}"
         )
     } else {
         anyhow::anyhow!(
-            "session ID {selector} names {count} transcripts of different sessions, whose parents differ; pass the path of the one you mean: {paths}"
+            "session ID {selector} names {count} transcripts of different sessions, whose agents or parents differ; pass the path of the one you mean: {paths}"
         )
     }
 }
 
-fn of_one_parent(named: &[Named]) -> bool {
-    named.iter().all(|t| t.parent == named[0].parent)
+fn one_session(named: &[Named]) -> bool {
+    named.iter().all(|t| t.key == named[0].key)
 }
 
 /// The transcripts a session selector opens, in the order they began: a
-/// session that goes on in another file has one for each. Claude Code's
-/// subagent IDs are unique only within their parent session, so an ID whose
-/// transcripts name different parents is refused with their paths rather than
-/// merged. Rule: docs/formats.md `session_selector`.
+/// session that goes on in another file has one for each. Rule:
+/// docs/formats.md `session_selector`.
 pub fn session_transcripts(db: &Connection, selector: &str) -> Result<Vec<i64>> {
     let named = named(db, selector)?;
-    if !of_one_parent(&named) {
+    if !one_session(&named) {
         return Err(ambiguous(selector, &named));
     }
     Ok(named.into_iter().map(|t| t.id).collect())
@@ -344,7 +365,7 @@ pub fn session_transcripts(db: &Connection, selector: &str) -> Result<Vec<i64>> 
 /// reads `:transcript_id` when there are several.
 pub fn session_binding(db: &Connection, selector: &str) -> Result<(String, Result<i64>)> {
     let named = named(db, selector)?;
-    if !of_one_parent(&named) {
+    if !one_session(&named) {
         return Err(ambiguous(selector, &named));
     }
     let transcript = match named.as_slice() {
