@@ -36,7 +36,7 @@ brew upgrade sessidx
 
 This updates the program and the linked skill together. Sessidx never updates itself.
 
-When upgrading to 0.0.30, run `sessidx index` once on each Mac before querying. Use your usual sources and keep all [existing packs](cli.md#reading-archived-sessions) in place. Sessidx can [reuse rows for unchanged logs](cli.md#refresh) from 0.0.28 or 0.0.29. Rebuilding an older index can take as long as the first index. If interrupted, repeat the same command without adding `--full`.
+If you are upgrading from a version before 0.0.30, run `sessidx index` once on each Mac before querying. Use your usual sources and keep all [existing packs](cli.md#reading-archived-sessions) in place. Sessidx can [reuse rows for unchanged logs](cli.md#refresh) from 0.0.28 or 0.0.29. Rebuilding an older index can take as long as the first index. If interrupted, repeat the same command without adding `--full`.
 
 Nothing runs in the background. Each query refreshes the index with a two-second budget. After a change to how Sessidx reads logs, answers stay incomplete until it catches up. `sessidx index` finishes the work without that time limit.
 
